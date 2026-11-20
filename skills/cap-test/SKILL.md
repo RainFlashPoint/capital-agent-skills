@@ -6,7 +6,7 @@ description: >
   依次执行各验证项的厚 playbook,汇总写进 `.cap/verify/` 与 STATE。
   与 build 内的单元 TDD 不同:build 的 TDD 是"边写边红绿",verify 是"成体系地证明它真的能用"。
   触发场景:用户说 "/cap 测试"、"验证一下"、"跑 verify"、"测一遍"、"验收"、"e2e"、"跑端到端"、
-  "评估这次模型 / 策略改动"、"eval"、"现状审计 / health check"、"baseline 健康检查"、"cap-test";
+  "评估这次模型 / 策略改动"、"模型掺水 / 缩水 / 换模疑虑"、"eval"、"现状审计 / health check"、"baseline 健康检查"、"cap-test";
   cap-flow 判定 stage=test 时也路由进来,或某验证项被单独点名(`/cap 测试 --check=journey --scope=full-chain`)。
   本阶段是**调度层**:自己不实测——它解析改动→选验证项→按序执行各 playbook→汇总门控→写交接。
   具体怎么测在 checks/{logic,journey,model}.md。
@@ -73,6 +73,10 @@ description: >
 ---
 
 ## 1. 入口条件（什么时候进 verify）
+
+**模型行为疑虑**：用户提出或 Agent 从可定位的重复失败怀疑模型缩水时，先加载 `checks/model.md` 的
+`identity-audit`，读取已记录渠道基线并核对当前上下文，不要求存在代码 diff。先给出已有证据及缺口；在用户已授权的
+范围内才做新的 live 采样。不得因“感觉不聪明”静默开启批量付费调用。纯审计独立输出，不伪造代码 Gate 或更新不存在的 STATE。
 
 满足任一即可进入本阶段:
 

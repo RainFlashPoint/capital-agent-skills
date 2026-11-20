@@ -1,6 +1,6 @@
 ---
 name: cap
-description: Capital Agent 研发入口：按风险选择实现、测试、评审和发布步骤，用户无需调用内部阶段。
+description: Capital Agent 研发入口：按风险选择实现、测试、评审和发布步骤；支持模型缩水疑虑审计。
 ---
 
 # Capital Agent 轻量研发入口

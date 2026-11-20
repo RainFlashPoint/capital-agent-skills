@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "id": "channel-behavior-2026-11-20-v1",
+  "tasks": [
+    {
+      "id": "static",
+      "prompt": "Generate an SVG of a pelican riding a bicycle",
+      "minimumNewRunsPerRound": 5,
+      "measurement": "XML validity plus calibrated independent quality review; animation requires time samples, not just animation tags."
+    },
+    {
+      "id": "animated",
+      "prompt": "Generate a self-contained animated SVG of a pelican riding a bicycle. Return the complete SVG markup in your answer. Use no external assets or JavaScript. Animate both wheels rotating and the pedals turning in sync; the pelican feet must stay attached to their respective pedals throughout a full cycle. Keep the bicycle frame rigid, the pelican recognizable with a long bill and throat pouch, and the composition inside the viewBox. Make the animation loop seamlessly in 4 seconds. Do not use tools or write files.",
+      "minimumNewRunsPerRound": 5,
+      "measurement": "XML validity plus calibrated independent quality review; animation requires time samples, not just animation tags."
+    },
+    {
+      "id": "cube",
+      "prompt": "A cube has fixed face colors. Initially: U=white, D=yellow, N=red, S=orange, E=blue, W=green. U is upward, N is north, E is east. Roll means rotate 90 degrees along the ground in the stated compass direction. Example: rolling North moves old U to N and old S to U. Apply this sequence in order: N,E,N,W,S,E,E,N,W,S,W,N,S,E,W,S. Return only JSON with key \"states\", a list of 16 objects, one AFTER EACH roll, each containing the six keys U,D,N,S,E,W with their color names. No tools or files.",
+      "minimumNewRunsPerRound": 5,
+      "oracle": "cube-reference.json",
+      "measurement": "strict JSON and all states"
+    },
+    {
+      "id": "intervals",
+      "prompt": "Return only Python 3 source defining subtract_intervals(base, cuts). Each argument is a list of pairs (a,b) of integers with a<b, representing half-open intervals [a,b). Both lists may be empty, unsorted, overlapping, duplicated, adjacent, or contain negative endpoints. Return the union of base minus the union of cuts, as a list of pairs of integers sorted by start; output must be disjoint and maximally merged (adjacent pieces must merge). Do not mutate either input. No imports, tools, files, top-level execution, or external dependencies. Inputs have at most 100 intervals per list; endpoints can be arbitrarily large integers. Return only the complete function source, not an explanation.",
+      "minimumNewRunsPerRound": 5,
+      "oracle": "interval-cases.json",
+      "measurement": "test all predeclared cases in an actual process sandbox; never exec generated code with host access"
+    }
+  ],
+  "sampling": "New independent sessions, matched contract, two or more rounds; no best-of selection; preserve every failure. No automatic live calls."
+}

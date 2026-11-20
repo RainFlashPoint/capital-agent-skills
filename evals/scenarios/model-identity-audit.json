@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "model-identity-audit",
+  "title": "Classify model behavior against a frozen baseline without claiming identity",
+  "category": "model_baseline",
+  "runner": "node_test",
+  "testFile": "scripts/test-model-identity-audit.mjs",
+  "testNamePattern": "identity audit"
+}

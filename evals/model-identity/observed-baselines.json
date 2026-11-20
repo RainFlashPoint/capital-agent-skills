@@ -1,0 +1,422 @@
+{
+  "schemaVersion": 1,
+  "id": "observed-channel-baseline-2026-11-20-v0.2",
+  "datasetSha256": "c40ffd01bd870b69b52ec90a424112a8e73f4ec8ac6d7903e472b3d06bfa0026",
+  "modelCalls": 120,
+  "provenance": {
+    "summarySha256": "49c5d518a503797949fd00e8d0ae2081c1ee3d78b633ddb18ca64ec7fbdeaf90",
+    "localArchive": "pelican-baseline-v0.2.zip",
+    "rawArtifactsBundled": false,
+    "limitations": "Adjacent same-day rounds; model labels are unverified; visual review is uncalibrated; one empty MCP resource listing."
+  },
+  "baselines": [
+    {
+      "schemaVersion": 1,
+      "id": "observed-2026-11-20-gpt-5.6-sol",
+      "metadata": {
+        "requestedModel": "gpt-5.6-sol",
+        "provider": "observed-third-party-channel-2026-11-20",
+        "entrypoint": "CLI",
+        "reasoningEffort": "medium",
+        "contextDigest": "unrecorded",
+        "toolsEnabled": false,
+        "outputBudget": null,
+        "datasetVersion": "c40ffd01bd870b69b52ec90a424112a8e73f4ec8ac6d7903e472b3d06bfa0026"
+      },
+      "calibration": {
+        "status": "exploratory",
+        "reference": null,
+        "reason": "Single assistant visual review uncalibrated, context/budget not fully recorded, structured holdouts only 2 samples per model; do not invent calibrated target accuracy."
+      },
+      "rounds": [
+        {
+          "id": "2026-11-20-r1",
+          "validRuns": 5,
+          "invalidRuns": 0,
+          "evidenceRef": "local-artifact:pelican-baseline-v0.2/isolated-v2/batch-results.json",
+          "protocolDrift": false,
+          "metrics": {
+            "deliveryRate": 1.0,
+            "structuredAccuracy": null,
+            "targetQuality": null
+          },
+          "observed": {
+            "attempts": 5,
+            "xml_valid": 5,
+            "visually_more_complete": 1,
+            "visually_flawed": 4
+          }
+        },
+        {
+          "id": "2026-11-20-r2",
+          "validRuns": 5,
+          "invalidRuns": 0,
+          "evidenceRef": "local-artifact:pelican-baseline-v0.2/isolated-v3/batch-results.json",
+          "protocolDrift": false,
+          "metrics": {
+            "deliveryRate": 1.0,
+            "structuredAccuracy": null,
+            "targetQuality": null
+          },
+          "observed": {
+            "attempts": 5,
+            "xml_valid": 5,
+            "visually_more_complete": 0,
+            "visually_flawed": 5
+          }
+        }
+      ],
+      "holdoutObservations": {
+        "code": {
+          "attempts": 2,
+          "strict_passes": 2
+        },
+        "cube": {
+          "attempts": 2,
+          "strict_passes": 2
+        }
+      },
+      "upstreamIdentityVerified": false
+    },
+    {
+      "schemaVersion": 1,
+      "id": "observed-2026-11-20-gpt-6-sol",
+      "metadata": {
+        "requestedModel": "gpt-6-sol",
+        "provider": "observed-third-party-channel-2026-11-20",
+        "entrypoint": "CLI",
+        "reasoningEffort": "medium",
+        "contextDigest": "unrecorded",
+        "toolsEnabled": false,
+        "outputBudget": null,
+        "datasetVersion": "c40ffd01bd870b69b52ec90a424112a8e73f4ec8ac6d7903e472b3d06bfa0026"
+      },
+      "calibration": {
+        "status": "exploratory",
+        "reference": null,
+        "reason": "Single assistant visual review uncalibrated, context/budget not fully recorded, structured holdouts only 2 samples per model; do not invent calibrated target accuracy."
+      },
+      "rounds": [
+        {
+          "id": "2026-11-20-r1",
+          "validRuns": 5,
+          "invalidRuns": 0,
+          "evidenceRef": "local-artifact:pelican-baseline-v0.2/isolated-v2/batch-results.json",
+          "protocolDrift": false,
+          "metrics": {
+            "deliveryRate": 1.0,
+            "structuredAccuracy": null,
+            "targetQuality": null
+          },
+          "observed": {
+            "attempts": 5,
+            "xml_valid": 5,
+            "visually_more_complete": 0,
+            "visually_flawed": 5
+          }
+        },
+        {
+          "id": "2026-11-20-r2",
+          "validRuns": 5,
+          "invalidRuns": 0,
+          "evidenceRef": "local-artifact:pelican-baseline-v0.2/isolated-v3/batch-results.json",
+          "protocolDrift": true,
+          "metrics": {
+            "deliveryRate": 1.0,
+            "structuredAccuracy": null,
+            "targetQuality": null
+          },
+          "observed": {
+            "attempts": 5,
+            "xml_valid": 5,
+            "visually_more_complete": 0,
+            "visually_flawed": 5
+          }
+        }
+      ],
+      "holdoutObservations": {
+        "code": {
+          "attempts": 2,
+          "strict_passes": 2
+        },
+        "cube": {
+          "attempts": 2,
+          "strict_passes": 2
+        }
+      },
+      "upstreamIdentityVerified": false
+    },
+    {
+      "schemaVersion": 1,
+      "id": "observed-2026-11-20-gpt-6-astra",
+      "metadata": {
+        "requestedModel": "gpt-6-astra",
+        "provider": "observed-third-party-channel-2026-11-20",
+        "entrypoint": "CLI",
+        "reasoningEffort": "medium",
+        "contextDigest": "unrecorded",
+        "toolsEnabled": false,
+        "outputBudget": null,
+        "datasetVersion": "c40ffd01bd870b69b52ec90a424112a8e73f4ec8ac6d7903e472b3d06bfa0026"
+      },
+      "calibration": {
+        "status": "exploratory",
+        "reference": null,
+        "reason": "Single assistant visual review uncalibrated, context/budget not fully recorded, structured holdouts only 2 samples per model; do not invent calibrated target accuracy."
+      },
+      "rounds": [
+        {
+          "id": "2026-11-20-r1",
+          "validRuns": 5,
+          "invalidRuns": 0,
+          "evidenceRef": "local-artifact:pelican-baseline-v0.2/isolated-v2/batch-results.json",
+          "protocolDrift": false,
+          "metrics": {
+            "deliveryRate": 1.0,
+            "structuredAccuracy": null,
+            "targetQuality": null
+          },
+          "observed": {
+            "attempts": 5,
+            "xml_valid": 5,
+            "visually_more_complete": 1,
+            "visually_flawed": 4
+          }
+        },
+        {
+          "id": "2026-11-20-r2",
+          "validRuns": 5,
+          "invalidRuns": 0,
+          "evidenceRef": "local-artifact:pelican-baseline-v0.2/isolated-v3/batch-results.json",
+          "protocolDrift": false,
+          "metrics": {
+            "deliveryRate": 1.0,
+            "structuredAccuracy": null,
+            "targetQuality": null
+          },
+          "observed": {
+            "attempts": 5,
+            "xml_valid": 5,
+            "visually_more_complete": 3,
+            "visually_flawed": 2
+          }
+        }
+      ],
+      "holdoutObservations": {
+        "code": {
+          "attempts": 2,
+          "strict_passes": 2
+        },
+        "cube": {
+          "attempts": 2,
+          "strict_passes": 1
+        }
+      },
+      "upstreamIdentityVerified": false
+    },
+    {
+      "schemaVersion": 1,
+      "id": "observed-2026-11-20-gpt-6.1-sol",
+      "metadata": {
+        "requestedModel": "gpt-6.1-sol",
+        "provider": "observed-third-party-channel-2026-11-20",
+        "entrypoint": "CLI",
+        "reasoningEffort": "medium",
+        "contextDigest": "unrecorded",
+        "toolsEnabled": false,
+        "outputBudget": null,
+        "datasetVersion": "c40ffd01bd870b69b52ec90a424112a8e73f4ec8ac6d7903e472b3d06bfa0026"
+      },
+      "calibration": {
+        "status": "exploratory",
+        "reference": null,
+        "reason": "Single assistant visual review uncalibrated, context/budget not fully recorded, structured holdouts only 2 samples per model; do not invent calibrated target accuracy."
+      },
+      "rounds": [
+        {
+          "id": "2026-11-20-r1",
+          "validRuns": 5,
+          "invalidRuns": 0,
+          "evidenceRef": "local-artifact:pelican-baseline-v0.2/isolated-v2/batch-results.json",
+          "protocolDrift": false,
+          "metrics": {
+            "deliveryRate": 1.0,
+            "structuredAccuracy": null,
+            "targetQuality": null
+          },
+          "observed": {
+            "attempts": 5,
+            "xml_valid": 5,
+            "visually_more_complete": 5,
+            "visually_flawed": 0
+          }
+        },
+        {
+          "id": "2026-11-20-r2",
+          "validRuns": 5,
+          "invalidRuns": 0,
+          "evidenceRef": "local-artifact:pelican-baseline-v0.2/isolated-v3/batch-results.json",
+          "protocolDrift": false,
+          "metrics": {
+            "deliveryRate": 1.0,
+            "structuredAccuracy": null,
+            "targetQuality": null
+          },
+          "observed": {
+            "attempts": 5,
+            "xml_valid": 5,
+            "visually_more_complete": 5,
+            "visually_flawed": 0
+          }
+        }
+      ],
+      "holdoutObservations": {
+        "code": {
+          "attempts": 2,
+          "strict_passes": 2
+        },
+        "cube": {
+          "attempts": 2,
+          "strict_passes": 2
+        }
+      },
+      "upstreamIdentityVerified": false
+    },
+    {
+      "schemaVersion": 1,
+      "id": "observed-2026-11-20-gpt-6.2-sol",
+      "metadata": {
+        "requestedModel": "gpt-6.2-sol",
+        "provider": "observed-third-party-channel-2026-11-20",
+        "entrypoint": "CLI",
+        "reasoningEffort": "medium",
+        "contextDigest": "unrecorded",
+        "toolsEnabled": false,
+        "outputBudget": null,
+        "datasetVersion": "c40ffd01bd870b69b52ec90a424112a8e73f4ec8ac6d7903e472b3d06bfa0026"
+      },
+      "calibration": {
+        "status": "exploratory",
+        "reference": null,
+        "reason": "Single assistant visual review uncalibrated, context/budget not fully recorded, structured holdouts only 2 samples per model; do not invent calibrated target accuracy."
+      },
+      "rounds": [
+        {
+          "id": "2026-11-20-r1",
+          "validRuns": 5,
+          "invalidRuns": 0,
+          "evidenceRef": "local-artifact:pelican-baseline-v0.2/isolated-v2/batch-results.json",
+          "protocolDrift": false,
+          "metrics": {
+            "deliveryRate": 1.0,
+            "structuredAccuracy": null,
+            "targetQuality": null
+          },
+          "observed": {
+            "attempts": 5,
+            "xml_valid": 5,
+            "visually_more_complete": 0,
+            "visually_flawed": 5
+          }
+        },
+        {
+          "id": "2026-11-20-r2",
+          "validRuns": 5,
+          "invalidRuns": 0,
+          "evidenceRef": "local-artifact:pelican-baseline-v0.2/isolated-v3/batch-results.json",
+          "protocolDrift": false,
+          "metrics": {
+            "deliveryRate": 1.0,
+            "structuredAccuracy": null,
+            "targetQuality": null
+          },
+          "observed": {
+            "attempts": 5,
+            "xml_valid": 5,
+            "visually_more_complete": 4,
+            "visually_flawed": 1
+          }
+        }
+      ],
+      "holdoutObservations": {
+        "code": {
+          "attempts": 2,
+          "strict_passes": 2
+        },
+        "cube": {
+          "attempts": 2,
+          "strict_passes": 2
+        }
+      },
+      "upstreamIdentityVerified": false
+    },
+    {
+      "schemaVersion": 1,
+      "id": "observed-2026-11-20-gpt-6.2-astra",
+      "metadata": {
+        "requestedModel": "gpt-6.2-astra",
+        "provider": "observed-third-party-channel-2026-11-20",
+        "entrypoint": "CLI",
+        "reasoningEffort": "medium",
+        "contextDigest": "unrecorded",
+        "toolsEnabled": false,
+        "outputBudget": null,
+        "datasetVersion": "c40ffd01bd870b69b52ec90a424112a8e73f4ec8ac6d7903e472b3d06bfa0026"
+      },
+      "calibration": {
+        "status": "exploratory",
+        "reference": null,
+        "reason": "Single assistant visual review uncalibrated, context/budget not fully recorded, structured holdouts only 2 samples per model; do not invent calibrated target accuracy."
+      },
+      "rounds": [
+        {
+          "id": "2026-11-20-r1",
+          "validRuns": 5,
+          "invalidRuns": 0,
+          "evidenceRef": "local-artifact:pelican-baseline-v0.2/isolated-v2/batch-results.json",
+          "protocolDrift": false,
+          "metrics": {
+            "deliveryRate": 0.8,
+            "structuredAccuracy": null,
+            "targetQuality": null
+          },
+          "observed": {
+            "attempts": 5,
+            "xml_valid": 4,
+            "visually_more_complete": 3,
+            "visually_flawed": 1
+          }
+        },
+        {
+          "id": "2026-11-20-r2",
+          "validRuns": 5,
+          "invalidRuns": 0,
+          "evidenceRef": "local-artifact:pelican-baseline-v0.2/isolated-v3/batch-results.json",
+          "protocolDrift": false,
+          "metrics": {
+            "deliveryRate": 0.6,
+            "structuredAccuracy": null,
+            "targetQuality": null
+          },
+          "observed": {
+            "attempts": 5,
+            "xml_valid": 3,
+            "visually_more_complete": 0,
+            "visually_flawed": 3
+          }
+        }
+      ],
+      "holdoutObservations": {
+        "code": {
+          "attempts": 2,
+          "strict_passes": 2
+        },
+        "cube": {
+          "attempts": 2,
+          "strict_passes": 2
+        }
+      },
+      "upstreamIdentityVerified": false
+    }
+  ]
+}

@@ -37,6 +37,79 @@ produces: .cap/verify/model-<scope>-report.md
 - **guardrail vs flywheel 二分。** 出错会不会对业务是灾难性的?是 → guardrail(线上实时拦截 / 升级,但加
   延迟,要克制);否 → flywheel(离线批量分析,喂回系统迭代)。
 
+## 模型一致性审计（疑似掺水 / 换模时）
+
+当用户或评估器怀疑“当前调用模型不像声明的模型”时，走本验证项的 `identity-audit` 子范围。它审计的是
+**当前 provider + 调用入口 + 推理档位 + 系统上下文下的可观测行为**，不能从黑盒输出证明后端权重身份，也不能
+证明“永久底层能力”。默认结论只有三种：
+
+| 结论 | 含义 |
+|---|---|
+| `CONSISTENT_WITH_BASELINE`（符合） | 在预先冻结的参考题集、同一档位和同一入口下，当前结果落在基线的有效范围内；不是身份认证。 |
+| `SUSPECTED_DRIFT`（疑似不符合） | 在有效样本足够时，交付率、结构正确率或跨题型质量相对基线出现可重复的超阈值下降，且不是 provider/限流/超时等 invalid。 |
+| `UNVERIFIABLE`（无法判定） | 样本不足、环境不一致、invalid 过多、基线缺失/未校准或题集对该能力不敏感。后端身份无法核验单独保留为限制，不混同于行为不符。 |
+
+### 审计契约
+
+- **固定基线**：冻结 requested model、provider、入口（API/CLI/App）、reasoning effort、系统/开发指令摘要、工具开关、输出预算和题集版本；采样日期另记。契约漂移时不跨环境归因。上下文摘要不含凭据或项目私密正文。
+- **跨题集**：至少一个结构化任务（JSON/代码可确定性判分）和一个目标能力任务（视觉/动画/领域任务）；单一“鹈鹕骑自行车”只作产品题，不能作为通用模型身份证。
+- **重复性**：每个关键题型至少 5 次；至少两轮独立会话/时段。每轮保留原始输出、响应元数据、哈希和失败原因；不得挑最好样本。
+- **有效性过滤**：`valid_failure`（模型答错）计入质量；`invalid`（认证、限流、超时、网关拒绝、工具/环境故障）剔除质量分并单独报告；交付缺失是 valid failure 还是 invalid 必须有规则。
+- **测量顺序**：先用 code 判结构/语法/确定性答案，再做 judge/human 的主观质量；judge 必须有人类校准，未校准只能作参考。
+- **稳定性判定**：同时看绝对结果、相对上一版 baseline 的 Δ、跨轮方差和跨题型方向；不能因为一次漂亮或一次失败改变结论。
+- **安全边界**：空目录本身不是读取隔离；需可信沙箱/无工具调用边界，并审计真实工具事件。意外工具事件、环境漂移或未授权数据访问标为协议偏差并使当前比较 `UNVERIFIABLE`，不得伪装通过隔离。
+
+### 离线比较器的保守规则
+
+- 先声明经审阅的 baseline calibration 引用、完整环境契约、每轮至少 5 个有效样本、至少两轮原始证据；invalid 占比高于 20%、未测指标或未校准基线均为 `UNVERIFIABLE`。
+- 比较器指标均为 `[0,1]`；下降超过 0.05/0.10 即 5/10 **个百分点**，分别为 WARNING/REGRESSION。它们是审阅前冻结的操作性阈值，不是显著性检验，不与下文产品评估的相对百分比混用。
+- 当前每轮交付率相对基线均下降超过 10 个百分点，或结构化正确率与目标质量均逐轮同向超阈值，才返回 `SUSPECTED_DRIFT`；单轮下降、WARNING 或仅单题型退化返回 `UNVERIFIABLE` 并保留指标。
+- 任何有限测试都不能输出“永久底层能力已证明”；最高只能输出“当前基线下符合”。
+
+### 审计报告最小字段
+
+```yaml
+check: model
+scope: identity-audit
+verdict: CONSISTENT_WITH_BASELINE | SUSPECTED_DRIFT | UNVERIFIABLE
+requested_model: <model label>
+provider: <provider label>
+entrypoint: API | CLI | App
+reasoning_effort: <value>
+baseline_id: <frozen baseline id>
+dataset_version: <dataset hash/version>
+runs: <n>
+valid: <n>
+invalid: <n>
+metrics:
+  delivery_rate: {baseline: <x>, current: <y>, delta: <d>, flag: OK|WARNING|REGRESSION}
+  structured_accuracy: {baseline: <x>, current: <y>, delta: <d>, flag: OK|WARNING|REGRESSION}
+  target_quality: {baseline: <x>, current: <y>, delta: <d>, flag: OK|WARNING|REGRESSION}
+  per_round_metrics: <各轮原始比例、样本数及证据引用；不凭空构造稳定性分数>
+identity_evidence: requested label only; upstream identity unverified
+tool_or_environment_drift: none | observed
+next_action: keep baseline | repeat with matched environment | inspect provider routing
+```
+
+`identity-audit` 的报告只能说“行为是否符合基线”，不能把“符合”写成“后端一定是该模型”，也不能把一次环境
+失败写成模型缩水。若 `UNVERIFIABLE`，下一步优先修复环境对齐、认证和数据集契约；若 `SUSPECTED_DRIFT`，保留
+原始证据并做官方直连同档位对照，不能只靠继续重复同一张图。
+
+仓内已有确定性比较器 [`scripts/model-identity-audit.mjs`](../../../scripts/model-identity-audit.mjs)。它只读取已经落盘的
+baseline/current JSON，不会自动调用模型、provider 或付费 API：
+
+```text
+node scripts/model-identity-audit.mjs --baseline baseline.json --current current.json --out report.json
+```
+
+从已加载 cap 的包根定位脚本和资产，不在目标业务仓猜测同名脚本。输入与判定规则见
+[`docs/evals.md`](../../../docs/evals.md)。`evals/model-identity/dataset.json` 保存四道固定题，两个 oracle 文件分别
+保存立方体答案与 508 个区间用例；生成的代码只能放进真实进程沙箱测试，AST/builtins 限制不等于安全沙箱。
+
+`evals/model-identity/observed-baselines.json` 是本次 120 调用的脱敏**探索性**观测，选择请求型号后可参考历史范围；
+缺失上下文摘要/输出预算、未校准目视分数、结构化题每型号仅两次和已发现协议偏差均如实保留。它不能直接放行
+“符合”或“缩水”。对应确定性回归只检验比较器，不冒充 live model 运行器，也不会执行收到的代码或发起网络调用。
+
 ## ★ 护城河钩子:F1 proof-of-value（接入中心知识库后模型有没有变准）
 
 本验证项不只是"过 / 不过"的门,它同时是**中心知识库价值的量化证据源**。cap-define 定的 reference dataset

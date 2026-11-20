@@ -1,0 +1,150 @@
+{
+  "moves": [
+    "N",
+    "E",
+    "N",
+    "W",
+    "S",
+    "E",
+    "E",
+    "N",
+    "W",
+    "S",
+    "W",
+    "N",
+    "S",
+    "E",
+    "W",
+    "S"
+  ],
+  "states": [
+    {
+      "U": "orange",
+      "D": "red",
+      "N": "white",
+      "S": "yellow",
+      "E": "blue",
+      "W": "green"
+    },
+    {
+      "U": "green",
+      "D": "blue",
+      "N": "white",
+      "S": "yellow",
+      "E": "orange",
+      "W": "red"
+    },
+    {
+      "U": "yellow",
+      "D": "white",
+      "N": "green",
+      "S": "blue",
+      "E": "orange",
+      "W": "red"
+    },
+    {
+      "U": "orange",
+      "D": "red",
+      "N": "green",
+      "S": "blue",
+      "E": "white",
+      "W": "yellow"
+    },
+    {
+      "U": "green",
+      "D": "blue",
+      "N": "red",
+      "S": "orange",
+      "E": "white",
+      "W": "yellow"
+    },
+    {
+      "U": "yellow",
+      "D": "white",
+      "N": "red",
+      "S": "orange",
+      "E": "green",
+      "W": "blue"
+    },
+    {
+      "U": "blue",
+      "D": "green",
+      "N": "red",
+      "S": "orange",
+      "E": "yellow",
+      "W": "white"
+    },
+    {
+      "U": "orange",
+      "D": "red",
+      "N": "blue",
+      "S": "green",
+      "E": "yellow",
+      "W": "white"
+    },
+    {
+      "U": "yellow",
+      "D": "white",
+      "N": "blue",
+      "S": "green",
+      "E": "red",
+      "W": "orange"
+    },
+    {
+      "U": "blue",
+      "D": "green",
+      "N": "white",
+      "S": "yellow",
+      "E": "red",
+      "W": "orange"
+    },
+    {
+      "U": "red",
+      "D": "orange",
+      "N": "white",
+      "S": "yellow",
+      "E": "green",
+      "W": "blue"
+    },
+    {
+      "U": "yellow",
+      "D": "white",
+      "N": "red",
+      "S": "orange",
+      "E": "green",
+      "W": "blue"
+    },
+    {
+      "U": "red",
+      "D": "orange",
+      "N": "white",
+      "S": "yellow",
+      "E": "green",
+      "W": "blue"
+    },
+    {
+      "U": "blue",
+      "D": "green",
+      "N": "white",
+      "S": "yellow",
+      "E": "red",
+      "W": "orange"
+    },
+    {
+      "U": "red",
+      "D": "orange",
+      "N": "white",
+      "S": "yellow",
+      "E": "green",
+      "W": "blue"
+    },
+    {
+      "U": "white",
+      "D": "yellow",
+      "N": "orange",
+      "S": "red",
+      "E": "green",
+      "W": "blue"
+    }
+  ]
+}
