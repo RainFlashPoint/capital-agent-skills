@@ -3,6 +3,7 @@
 ## Unreleased
 
 - 增加旧 Task baseline 的显式兼容迁移：直接核验 authenticated canonical Task、仓库、分支与原始 base，保留来源摘要和迁移审计，不伪造历史 capturedAt 或 dirtyPaths。原始归属缺失时仅恢复完整差异审计；实现和候选投递继续失败关闭，不等于推送门禁已恢复。使用方式与恢复边界见 `docs/legacy-task-baseline-migration.md`。
+- 增加受明确授权约束的 current-snapshot baseline adoption：完整记录当前 canonical base 到候选提交的路径集、干净指纹、独立复核和授权文件摘要；历史 ownership 继续保持 unknown，任何源码、Task、复核或授权漂移都会失效。详见 `docs/current-baseline-adoption.md`。
 
 - 将 `cap-test` 的 model 验证项扩展为 `identity-audit` 子范围：冻结 provider/入口/推理档位/上下文/题集契约，
   跨轮跨题型比较交付率、结构正确率、目标质量和环境漂移，并统一输出

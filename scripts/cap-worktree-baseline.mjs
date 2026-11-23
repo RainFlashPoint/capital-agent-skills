@@ -369,7 +369,17 @@ export async function inspectPreexistingDirtyOverlap(repoCandidate = '.', taskId
   const patterns = plannedModifyPatterns(taskContext)
   const { repo, path: baselinePath, baseline, ownershipStatus } = await readTaskBaseline(repoCandidate, taskId, options)
   if (!baseline) return { checked: false, ownershipVerified: false, ownershipStatus, baselinePath, overlap: [], patterns: [] }
-  if (ownershipStatus === 'unknown') return { checked: true, ownershipVerified: false, ownershipStatus, baselinePath, baselineDigest: baseline.migration.evidenceSha256, patterns, adopted: [], overlap: null }
+  if (ownershipStatus === 'unknown') {
+    try {
+      const { inspectCurrentScope } = await import('./cap-baseline-adoption.mjs')
+      const adoption = await inspectCurrentScope(repoCandidate, options)
+      if (adoption.adopted) return {
+        checked: true, ownershipVerified: true, ownershipStatus: 'current-adopted', historicalOwnershipStatus: 'unknown',
+        baselinePath, baselineDigest: baseline.migration.evidenceSha256, adoptionPath: adoption.path, patterns, adopted: [], overlap: [],
+      }
+    } catch {}
+    return { checked: true, ownershipVerified: false, ownershipStatus, baselinePath, baselineDigest: baseline.migration.evidenceSha256, patterns, adopted: [], overlap: null }
+  }
   const matchers = patterns.map(globRegex)
   const current = await inspectDirtyPaths(repo)
   const currentDirty = new Set(current.paths.map(item => item.path))

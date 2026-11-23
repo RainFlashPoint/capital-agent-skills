@@ -9,6 +9,7 @@ import { inspectLocalExecution } from '../runtime/execution/local-flow.mjs'
 import { inspectTestState } from '../runtime/execution/test-state.mjs'
 import { digest } from '../runtime/ontology/schema.mjs'
 import { readTaskBaseline } from './cap-worktree-baseline.mjs'
+import { checkCurrentScope } from './cap-baseline-adoption.mjs'
 
 const text = value => String(value || '').trim()
 const git = (repo, args) => { try { return text(execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: ['ignore','pipe','ignore'] })) } catch { return '' } }
@@ -150,7 +151,7 @@ export function normalizeCandidateVerification(verification = {}, commitSha = ''
   return { ok: true, verification: { passed: true, status: 'PASS', outcome: 'PASS', sourceCommit, ...(executedAt ? { executedAt } : {}), ...(environment.value ? { environmentFingerprint: environment.value } : {}), ...(commands?.length ? { commands } : {}), ...(qualityAssetIds?.length ? { qualityAssetIds } : {}) } }
 }
 
-export async function inspectCandidateSourceEvidence(repoRoot, commitSha = '') {
+export async function inspectCandidateSourceEvidence(repoRoot, commitSha = '', options = {}) {
   let snapshot
   try { snapshot = await inspectContextFingerprint(repoRoot) } catch { return { ok: false, reason: 'candidate_source_fingerprint_failed' } }
   if (['index', 'worktree', 'untracked'].some(key => snapshot[key] !== EMPTY_FINGERPRINT)) {
@@ -162,7 +163,18 @@ export async function inspectCandidateSourceEvidence(repoRoot, commitSha = '') {
     let baseline
     try { baseline = await readTaskBaseline(repoRoot, taskId) } catch { return { ok: false, reason: 'candidate_task_baseline_invalid' } }
     if (!baseline.baseline) return { ok: false, reason: 'candidate_task_baseline_missing' }
-    if (baseline.ownershipStatus !== 'verified') return { ok: false, reason: 'candidate_task_baseline_ownership_unverified' }
+    if (baseline.ownershipStatus !== 'verified') {
+      let adoption
+      try {
+        const config = await readClientConfig()
+        if (options.serverUrl) config.CAPITAL_AGENT_SERVER_URL = options.serverUrl
+        if (options.userKey) config.CAPITAL_AGENT_USER_KEY = options.userKey
+        config.CAPITAL_AGENT_SERVER_URL ||= process.env.CAPITAL_AGENT_SERVER_URL || ''
+        config.CAPITAL_AGENT_USER_KEY ||= process.env.CAPITAL_AGENT_USER_KEY || ''
+        adoption = await checkCurrentScope(repoRoot, { serverUrl: config.CAPITAL_AGENT_SERVER_URL, userKey: config.CAPITAL_AGENT_USER_KEY })
+      } catch { adoption = { ok: false } }
+      if (!adoption.ok) return { ok: false, reason: 'candidate_task_baseline_ownership_unverified' }
+    }
   }
   const rawState = await readFile(join(repoRoot, '.cap/execution/test-state.json'), 'utf8').catch(() => '')
   if (!rawState) return { ok: false, reason: 'candidate_execution_evidence_missing' }
