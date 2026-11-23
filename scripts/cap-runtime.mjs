@@ -187,7 +187,13 @@ export async function inspectTaskContext(repoCandidate = '.', { stage = '', inte
   if (taskId && validScope) {
     try {
     const dirtyOwnership = await inspectPreexistingDirtyOverlap(repo, taskId, context)
-    if (dirtyOwnership.overlap.length) {
+    if (stage === 'implement' && dirtyOwnership.ownershipVerified === false) {
+      const missing = dirtyOwnership.ownershipStatus === 'missing'
+      add(missing ? 'task_baseline_missing' : 'task_baseline_ownership_unverified', missing
+        ? '当前 Task 缺少可信 baseline；先核对 canonical Task base 与真实改动归属'
+        : '旧 Task 的原始 dirty-path ownership 无可信快照；先补真实 ownership 证据或在干净、独立的 Task/worktree 重新建立基线')
+    }
+    if (dirtyOwnership.overlap?.length) {
       add('preexisting_dirty_overlap', `计划修改路径与本 Task 开始前未归属改动重叠：${dirtyOwnership.overlap.join(', ')}；核实已有授权并记录精确归属，或续接原任务/使用干净 worktree`)
     }
     } catch (error) { add(error.message, '任务前脏区归属记录无效') }

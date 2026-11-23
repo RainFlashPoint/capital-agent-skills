@@ -3,6 +3,7 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { canonical, digest } from '../ontology/schema.mjs'
 import { parseJson } from '../ontology/json.mjs'
 import { inspectContextFingerprint } from '../../scripts/cap-context-fingerprint.mjs'
+import { readTaskBaseline } from '../../scripts/cap-worktree-baseline.mjs'
 import {
   atomicJson,
   fail,
@@ -92,13 +93,14 @@ function actualChangedFiles(repo, base) {
 
 async function trustedTaskBaseCommit(repo, task) {
   if (!idPattern.test(task)) fail('test_identity_missing')
-  const baseline = await jsonFile(repo, `.cap/local-state/task-baselines/${task}.json`).catch(error => {
-    if (error.code === 'ENOENT') fail('test_task_baseline_missing')
-    throw error
-  })
-  if (baseline?.schema !== 1 || baseline.taskId !== task || !Array.isArray(baseline.dirtyPaths) || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(baseline.head || '')) fail('test_task_baseline_invalid')
-  const baselineRepo = await realpath(resolve(baseline.repo || '')).catch(() => null)
-  if (baselineRepo !== repo) fail('test_task_baseline_invalid')
+  let record
+  try { record = await readTaskBaseline(repo, task) } catch { fail('test_task_baseline_invalid') }
+  const baseline = record?.baseline
+  if (!baseline) fail('test_task_baseline_missing')
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(baseline.head || '')) fail('test_task_baseline_invalid')
+  if (baseline.schema === 1 && !Array.isArray(baseline.dirtyPaths)) fail('test_task_baseline_invalid')
+  if (baseline.schema === 2 && (record.ownershipStatus !== 'unknown' || baseline.dirtyPaths !== null || baseline.baseCommit !== baseline.head)) fail('test_task_baseline_invalid')
+  if (![1, 2].includes(baseline.schema)) fail('test_task_baseline_invalid')
   return baseline.head
 }
 

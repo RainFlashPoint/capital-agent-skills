@@ -8,6 +8,7 @@ import { inspectContextFingerprint } from './cap-context-fingerprint.mjs'
 import { inspectLocalExecution } from '../runtime/execution/local-flow.mjs'
 import { inspectTestState } from '../runtime/execution/test-state.mjs'
 import { digest } from '../runtime/ontology/schema.mjs'
+import { readTaskBaseline } from './cap-worktree-baseline.mjs'
 
 const text = value => String(value || '').trim()
 const git = (repo, args) => { try { return text(execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: ['ignore','pipe','ignore'] })) } catch { return '' } }
@@ -154,6 +155,14 @@ export async function inspectCandidateSourceEvidence(repoRoot, commitSha = '') {
   try { snapshot = await inspectContextFingerprint(repoRoot) } catch { return { ok: false, reason: 'candidate_source_fingerprint_failed' } }
   if (['index', 'worktree', 'untracked'].some(key => snapshot[key] !== EMPTY_FINGERPRINT)) {
     return { ok: false, reason: 'candidate_source_dirty' }
+  }
+  const stateText = await readFile(join(repoRoot, '.cap/STATE.md'), 'utf8').catch(() => '')
+  const taskId = field(stateText, 'task-id')
+  if (taskId) {
+    let baseline
+    try { baseline = await readTaskBaseline(repoRoot, taskId) } catch { return { ok: false, reason: 'candidate_task_baseline_invalid' } }
+    if (!baseline.baseline) return { ok: false, reason: 'candidate_task_baseline_missing' }
+    if (baseline.ownershipStatus !== 'verified') return { ok: false, reason: 'candidate_task_baseline_ownership_unverified' }
   }
   const rawState = await readFile(join(repoRoot, '.cap/execution/test-state.json'), 'utf8').catch(() => '')
   if (!rawState) return { ok: false, reason: 'candidate_execution_evidence_missing' }
