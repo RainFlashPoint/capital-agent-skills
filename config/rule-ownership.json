@@ -1,0 +1,53 @@
+{
+  "schemaVersion": 1,
+  "description": "Authoritative ownership for high-risk cross-file Skills rules.",
+  "rules": [
+    {
+      "id": "state.single-writer",
+      "owner": "skills/cap-flow/SKILL.md",
+      "source": {
+        "path": "skills/cap-flow/SKILL.md",
+        "marker": "单写者原则"
+      },
+      "consumers": [
+        { "path": "skills/cap-flow/references/templates/STATE.md", "marker": "单写者（single-writer）" },
+        { "path": "skills/cap-flow/references/runtime-adapters/codex.md", "marker": "apply it as the single writer" }
+      ]
+    },
+    {
+      "id": "gate.server-authority",
+      "owner": "skills/cap-flow/references/harness-action-protocol.md",
+      "source": {
+        "path": "skills/cap-flow/references/harness-action-protocol.md",
+        "marker": "STATE 是游标，不是 Gate 真值"
+      },
+      "consumers": [
+        { "path": "skills/cap-flow/references/cross-session-truth.md", "marker": "Capital Agent Task：Server canonical projection；STATE 是游标，不是 Server Gate" },
+        { "path": "scripts/validate-skills", "marker": "STATE 是游标" }
+      ]
+    },
+    {
+      "id": "gate.local-not-server",
+      "owner": "skills/cap-flow/references/harness-action-protocol.md",
+      "source": {
+        "path": "skills/cap-flow/references/harness-action-protocol.md",
+        "marker": "local PASS ≠ Server Gate PASS"
+      },
+      "consumers": [
+        { "path": "scripts/validate-skills", "marker": "local PASS ≠ Server Gate PASS" }
+      ]
+    },
+    {
+      "id": "handoff.non-transferable-authority",
+      "owner": "skills/cap-flow/references/cross-project-handoff.md",
+      "source": {
+        "path": "skills/cap-flow/references/cross-project-handoff.md",
+        "marker": "non-transferable: Task / Session / Gate / Delivery / Outbox / PASS"
+      },
+      "consumers": [
+        { "path": "scripts/test-cap-history-recon.mjs", "marker": "Task / Session / Gate / Delivery / Outbox / PASS" },
+        { "path": "scripts/test-cap-session-root.mjs", "marker": "Task / Session / Gate / Delivery / Outbox / PASS" }
+      ]
+    }
+  ]
+}
