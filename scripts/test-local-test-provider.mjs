@@ -385,7 +385,7 @@ async function leaseLossFixture(t, { descendant = false } = {}) {
       // TERM→KILL escalation is exercised deterministically. `sleep` exits
       // on TERM even when its parent shell ignores it, which made the timing
       // assertion depend on the host's process-group behavior.
-      : `node -e ${JSON.stringify("process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)")}`, timeoutSeconds: 40 },
+      : "trap '' TERM; while :; do :; done", timeoutSeconds: 40 },
     { id: 'check_must_skip', command: `curl -fsS -X POST ${serverUrl}/second-check`, timeoutSeconds: 10 },
   ]
   const configDir = join(home, '.capital-agent', 'runner'); await mkdir(configDir, { recursive: true })
