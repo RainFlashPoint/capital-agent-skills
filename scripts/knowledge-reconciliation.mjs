@@ -141,6 +141,10 @@ export async function reconcileKnowledgeRecord(repoRoot = '.', input = {}) {
     const duplicate = currentRevision === record.revision && currentDigest === record.digest && previous && indexAlreadyApplied
     if (duplicate) return { status: 'unchanged', changed: false, duplicate: true, record, previous: previous.remote }
     const updated = { ...index, knowledgeDisposition: 'synced', knowledgeDocumentId: record.documentId, knowledgeRevision: record.revision, knowledgeDigest: record.digest, knowledgeState: record.state, knowledgeReconciledAt: record.reconciledAt }
+    if (previous && currentRevision === record.revision && currentDigest === record.digest) {
+      await writeJsonAtomic(paths.indexPath, updated)
+      return { status: 'repaired', changed: true, duplicate: true, record, previous: previous.remote }
+    }
     const receipt = { schemaVersion: 1, key, taskId: record.taskId, commitSha: record.commitSha, remote: record, previous: previous?.remote || (localRevision ? { revision: localRevision, digest: localDigest } : null), action: currentRevision ? 'updated' : 'accepted', reconciledAt: record.reconciledAt, receiptDigest: `sha256:${sha256(JSON.stringify({ key, remote: record, previous: previous?.remote || null }))}` }
     await writeJsonAtomic(paths.indexPath, updated)
     await writeAtomic(paths.receipts, [...receipts, receipt])
