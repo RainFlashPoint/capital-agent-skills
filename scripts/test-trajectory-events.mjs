@@ -53,6 +53,12 @@ test('deduplicates concurrent appends by event id and rejects symlinked cap pare
   } finally { await rm(repo, { recursive: true, force: true }) }
 })
 
+test('event identity stays stable when retries record different occurrence times', () => {
+  const first = createTrajectoryEvent({ ...base, occurredAt: '2026-11-29T00:00:00.000Z' })
+  const retry = createTrajectoryEvent({ ...base, occurredAt: '2026-11-29T00:00:01.000Z' })
+  assert.equal(first.event_id, retry.event_id)
+})
+
 test('rejects a symlinked .cap parent before creating trajectory files', async () => {
   const repo = await mkdtemp(join(tmpdir(), 'skills-trajectory-parent-'))
   const target = await mkdtemp(join(tmpdir(), 'skills-trajectory-target-'))
