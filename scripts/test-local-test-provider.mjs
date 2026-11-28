@@ -381,7 +381,11 @@ async function leaseLossFixture(t, { descendant = false } = {}) {
   action.contractSnapshot.requiredChecks = [
     { id: 'check_term_ignoring', command: descendant
       ? `trap 'exit 0' TERM; (trap '' TERM; sleep 1; curl --max-time 2 -fsS -X POST ${serverUrl}/orphan-check) </dev/null >/dev/null 2>&1 & wait`
-      : "trap '' TERM; sleep 30", timeoutSeconds: 40 },
+      // Keep the command leader alive after TERM so the provider's bounded
+      // TERM→KILL escalation is exercised deterministically. `sleep` exits
+      // on TERM even when its parent shell ignores it, which made the timing
+      // assertion depend on the host's process-group behavior.
+      : `node -e ${JSON.stringify("process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)")}`, timeoutSeconds: 40 },
     { id: 'check_must_skip', command: `curl -fsS -X POST ${serverUrl}/second-check`, timeoutSeconds: 10 },
   ]
   const configDir = join(home, '.capital-agent', 'runner'); await mkdir(configDir, { recursive: true })
