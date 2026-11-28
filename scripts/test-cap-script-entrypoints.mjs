@@ -8,10 +8,12 @@ const root = dirname(dirname(fileURLToPath(import.meta.url)))
 const entry = name => join(root, 'skills', 'cap', 'scripts', name)
 
 test('cap status compatibility entrypoint executes the package CLI', () => {
+  const env = { ...process.env, CAPITAL_AGENT_MODE: 'local' }
+  for (const key of ['CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'CLAUDE_CODE_SESSION_ID', 'CAPITAL_AGENT_RUNTIME_SESSION_ID']) delete env[key]
   const result = spawnSync(process.execPath, [entry('cap-status.mjs'), root, '--compact', '--mcp-runtime', 'missing'], {
     cwd: root,
     encoding: 'utf8',
-    env: { ...process.env, CAPITAL_AGENT_MODE: 'local' },
+    env,
   })
   assert.equal(result.status, 0, result.stderr)
   const status = JSON.parse(result.stdout)

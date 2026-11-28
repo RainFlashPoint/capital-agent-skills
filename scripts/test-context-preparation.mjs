@@ -13,6 +13,7 @@ import { recoveryPages } from './cap-context-recovery-pages.mjs'
 import { inspectTaskContext } from './cap-runtime.mjs'
 import { handleContextHook, recoverContextHook, codexHooksConfig } from './cap-context-hooks.mjs'
 import { inspectSessionRoot } from './cap-session-root.mjs'
+import { captureTaskBaseline } from './cap-worktree-baseline.mjs'
 
 const packageRoot = fileURLToPath(new URL('..', import.meta.url))
 const environment = { CAPITAL_AGENT_MODE: 'local', PATH: process.env.PATH, HOME: process.env.HOME }
@@ -36,6 +37,7 @@ async function fixture(t, stage = 'implement') {
   const f = await inspectContextFingerprint(repo)
   const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim()
   writeFileSync(join(repo, '.cap/task-context.md'), `- intent: Preserve behavior\n- branch: main\n- head: ${head}\n- index-fingerprint: ${f.index}\n- worktree-fingerprint: ${f.worktree}\n- untracked-fingerprint: ${f.untracked}\n- profile-used-as: index-only\n\n## Entry points\n- \`source.js\`\n## Call chain and data flow\n- source to consumer\n## Similar implementations\n- current implementation\n## History usage\n- candidates: none\n- outcome: not_used\n- reason: no matches\n- plan-impact: none\n- verification-impact: none\n## Tests and environment\n- \`source.js\`\n## Evidence sources\n- \`source.js\`\n## External operation boundary\n- environment: local\n- authorization: local only\n- minimum-impact: source.js\n- recovery: Git\n- invalidates-on: target changes\n## Impact surface\n- modify: \`source.js\`\n## Profile drift\n- none\n`)
+  await captureTaskBaseline(repo, 'local-fixture')
   const binding = await captureContextBinding(repo, { environment })
   const identity = Object.fromEntries(['taskId', 'repo', 'branch', 'commit', 'stage'].map(k => [k, binding[k]]))
   const requirements = await captureCoverageRequirements(repo, { environment })

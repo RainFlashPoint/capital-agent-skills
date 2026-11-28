@@ -12,6 +12,7 @@ import { inspectContextFingerprint } from './cap-context-fingerprint.mjs'
 import { inspectCapStatus, compactCapStatus, statusDecisionSignature } from './cap-status.mjs'
 import { captureCoverageRequirements } from './cap-context-gate.mjs'
 import { observeContextResume } from './cap-context-recovery.mjs'
+import { captureTaskBaseline } from './cap-worktree-baseline.mjs'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 const env = { ...process.env, CAPITAL_AGENT_MODE: 'local' }
@@ -98,6 +99,7 @@ async function refreshContext(repo) {
   const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim()
   const f = await inspectContextFingerprint(repo)
   writeFileSync(join(repo, '.cap/task-context.md'), `- intent: Preserve the public contract\n- branch: main\n- head: ${head}\n- index-fingerprint: ${f.index}\n- worktree-fingerprint: ${f.worktree}\n- untracked-fingerprint: ${f.untracked}\n- profile-used-as: index-only\n\n## Entry points\n- \`source.js\`\n## Call chain and data flow\n- bounded fixture\n## Similar implementations\n- current source\n## History usage\n- candidates: none\n- outcome: not_used\n- reason: no candidates\n- plan-impact: none\n- verification-impact: none\n## Tests and environment\n- \`source.js\`\n## Evidence sources\n- \`source.js\`\n## External operation boundary\n- environment: local\n- authorization: local only\n- minimum-impact: source.js\n- recovery: Git\n- invalidates-on: scope changes\n## Impact surface\n- modify: \`source.js\`\n## Profile drift\n- none\n`)
+  await captureTaskBaseline(repo, 'local-fixture')
 }
 
 async function publish(repo, stage = 'implement', extra = {}) {

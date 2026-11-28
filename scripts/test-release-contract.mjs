@@ -10,13 +10,15 @@ import { commandFor } from '../runtime/execution/local-support.mjs'
 const packageRoot = fileURLToPath(new URL('..', import.meta.url))
 
 test('maintenance profile requires explicit affected tests instead of automatic full-suite discovery', async () => {
+  const guard = { argv: [process.execPath, join(packageRoot, 'runtime/execution/contract-audit.mjs'), '--repo', `${packageRoot.replace(/\/$/, '')}/`, '--mode', 'diff'], source: 'builtin' }
   assert.deepEqual(await commandFor(packageRoot, 'test'), {
     argv: [], source: '.cap/PROFILE.md#test-commands', disabled: true,
+    guard,
   })
   for (const argv of [
     ['node', '--test', 'scripts/test-release-contract.mjs'],
     ['python3', '-m', 'unittest', 'scripts.test_contrast_check'],
-  ]) assert.deepEqual(await commandFor(packageRoot, 'test', argv), { argv, source: 'explicit' })
+  ]) assert.deepEqual(await commandFor(packageRoot, 'test', argv), { argv, source: 'explicit', guard })
 })
 
 test('maintenance instructions reserve the full release gate for an explicit formal Skills release', async () => {

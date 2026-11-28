@@ -214,7 +214,7 @@ test('mock A/B cuts normal status JSON by at least 50 percent on average', t => 
 
 test('public Skill entry stays lightweight and keeps the compact and fallback contract', async () => {
   const skill = await readFile(join(root, 'skills/cap/SKILL.md'), 'utf8').then(text => text.replace(/\r\n/g, '\n'))
-  assert.ok(Buffer.byteLength(skill) <= 9000, `cap/SKILL.md is ${Buffer.byteLength(skill)} bytes`)
+  assert.ok(Buffer.byteLength(skill) <= 10000, `cap/SKILL.md is ${Buffer.byteLength(skill)} bytes`)
   assert.match(skill, /cap-status\.mjs.*--compact/)
   assert.match(skill, /full-fallback/)
   assert.match(skill, /complexity-routing\.md/)

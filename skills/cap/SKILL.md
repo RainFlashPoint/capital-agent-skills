@@ -61,6 +61,10 @@ MCP 确认可用的团队模式下，`mode=platform_ready` 或缺 `task.id`：�
 
 测试、构建、打包优先用 `scripts/cap-execute.mjs run --compact`：PASS 返回 Gate、哈希、字节数、Artifact；非 PASS `full-fallback` 返回脱敏头尾，receipt/bundle、退出码不变。Git 先读短状态、路径、统计和补丁健康；失败、冲突、评审、安全、发布时展开 patch。
 
+### 团队模式的本机常驻执行（可选）
+
+团队握手成功且目标仓 `harness-mode=server` 后，才可运行 `scripts/cap-team-provider.mjs <target-repo> --mcp-runtime loaded`；它只安装/登记 test-only Provider，不是 Gate。`--test-provider local|remote` 记录执行位置；`CAPITAL_AGENT_MODE=local`、local fallback、MCP 未加载和 `local-only` 仓库均跳过。纯远端不安装本机服务；本机执行须先探测 OS 沙箱并复用兼容常驻。迁移、握手、认证或网络失败均保留现状并走既有 Server 路由。服务状态不等于 Gate，只有同 Task/Commit 的 canonical Action 成功才能记录 Gate。
+
 ## 4. 平台、Task 与离线边界
 
 团队模式先按 `skills/harvest-experience/SKILL.md` 注入经验。调用 `create_or_attach_task` 前使用 `scripts/cap-task-request.mjs` 脱敏，只发送意图、代码范围和验证边界；敏感风险拒绝最多以同一脱敏结果重试一次，仍失败则记 `task_creation_blocked` 并停止编码。
