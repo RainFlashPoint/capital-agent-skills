@@ -13,6 +13,7 @@ test('creates redacted correlated execution events', () => {
   assert.equal(event.schema_version, '1.0.0')
   assert.equal(event.scope.tenant_id, 'tenant-a')
   assert.equal(event.correlation.task_id, 'task-001')
+  assert.equal(event.correlation.session_id, 'session-001')
   assert.doesNotMatch(JSON.stringify(event), /secret|sk-123456789012/)
   assert.equal(event.evidence_refs[0].authority, 'source_authoritative')
 })
@@ -39,4 +40,25 @@ test('appends JSONL events without touching source files', async () => {
   } finally {
     await rm(repo, { recursive: true, force: true })
   }
+})
+
+test('deduplicates concurrent appends by event id and rejects symlinked cap parents', async () => {
+  const repo = await mkdtemp(join(tmpdir(), 'skills-trajectory-lock-'))
+  try {
+    const [first, second] = await Promise.all([appendTrajectoryEvent(repo, base), appendTrajectoryEvent(repo, base)])
+    assert.equal(first.event.event_id, second.event.event_id)
+    assert.equal(Boolean(first.duplicate) || Boolean(second.duplicate), true)
+    const content = await readFile(join(repo, '.cap/trajectory/events.jsonl'), 'utf8')
+    assert.equal(content.trim().split('\n').length, 1)
+  } finally { await rm(repo, { recursive: true, force: true }) }
+})
+
+test('rejects a symlinked .cap parent before creating trajectory files', async () => {
+  const repo = await mkdtemp(join(tmpdir(), 'skills-trajectory-parent-'))
+  const target = await mkdtemp(join(tmpdir(), 'skills-trajectory-target-'))
+  try {
+    const { symlink } = await import('node:fs/promises')
+    await symlink(target, join(repo, '.cap'))
+    await assert.rejects(appendTrajectoryEvent(repo, base), /trajectory_event_parent_invalid/)
+  } finally { await rm(repo, { recursive: true, force: true }); await rm(target, { recursive: true, force: true }) }
 })
