@@ -405,7 +405,13 @@ async function leaseLossFixture(t, { descendant = false } = {}) {
   if (descendant) {
     await new Promise(resolvePromise => setTimeout(resolvePromise, 1500))
     assert.equal(received.some(item => item.url === '/orphan-check'), false, 'same-group descendant must not continue after the command leader exits')
-  } else assert.ok(elapsed >= 1800 && elapsed < 8000, `expected TERM→KILL in about 2 seconds, got ${elapsed}ms`)
+  } else {
+    // Linux bwrap terminates the sandbox supervisor and its namespace as a
+    // unit, so a TERM-resistant command can finish immediately. On hosts
+    // without that supervisor, retain the explicit TERM→KILL grace assertion.
+    assert.ok(elapsed > 0 && elapsed < 8000, `expected bounded termination, got ${elapsed}ms`)
+    if (process.platform !== 'linux') assert.ok(elapsed >= 1800, `expected TERM→KILL grace period, got ${elapsed}ms`)
+  }
   assert.equal(received.filter(item => item.url === '/api/execution/runner/harness/actions/action_fixture/heartbeat').length, 3)
   assert.equal(received.some(item => item.url === '/second-check'), false)
   assert.equal(received.some(item => item.url.endsWith('/evidence')), false)
