@@ -49,6 +49,20 @@ test('replaying the same record is idempotent and concurrent calls deduplicate',
   assert.equal((await readKnowledgeReconciliation(repo)).length, 1)
 })
 
+test('repairs an index after a receipt-first crash without duplicating the receipt', async () => {
+  const repo = await fixture()
+  await reconcileKnowledgeRecord(repo, remote())
+  const indexPath = join(repo, '.cap/history/index/task_reconcile.json')
+  const index = JSON.parse(await readFile(indexPath, 'utf8'))
+  for (const key of ['knowledgeDisposition', 'knowledgeDocumentId', 'knowledgeRevision', 'knowledgeDigest', 'knowledgeState', 'knowledgeReconciledAt']) delete index[key]
+  await writeFile(indexPath, JSON.stringify(index))
+  const repaired = await reconcileKnowledgeRecord(repo, remote())
+  assert.equal(repaired.status, 'repaired')
+  assert.equal((await readKnowledgeReconciliation(repo)).length, 1)
+  const restored = JSON.parse(await readFile(indexPath, 'utf8'))
+  assert.equal(restored.knowledgeRevision, 1)
+})
+
 test('accepts a higher revision and keeps the previous receipt for audit', async () => {
   const repo = await fixture()
   await reconcileKnowledgeRecord(repo, remote())
