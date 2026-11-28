@@ -47,7 +47,19 @@ export function createTrajectoryEvent(input = {}) {
   const tenantId = required(scope.tenantId || scope.tenant_id, 'trajectory_event_tenant_required')
   if (!['human', 'agent', 'system', 'service'].includes(actor.type) || !text(actor.id)) throw new Error('trajectory_event_actor_invalid')
   const occurredAt = iso(input.occurredAt)
-  const eventId = text(input.eventId) || `skills_${digest({ eventType, nativeId, occurredAt }).slice(0, 32)}`
+  const eventIdentity = {
+    eventType,
+    nativeId,
+    taskId: text(correlation.taskId || correlation.task_id),
+    sessionId: text(correlation.sessionId || correlation.session_id),
+    traceId: text(correlation.traceId || correlation.trace_id),
+    commit: text(identity.commit),
+    branch: text(identity.branch),
+  }
+  // Event identity must be stable across retries and concurrent writers. The
+  // occurrence time is evidence metadata, not identity; including it made
+  // one native event produce duplicate JSONL rows on fast runners.
+  const eventId = text(input.eventId) || `skills_${digest(eventIdentity).slice(0, 32)}`
   const evidenceRefs = (input.evidenceRefs || []).map(ref => {
     const authority = text(ref?.authority)
     if (!text(ref?.kind) || !text(ref?.uri) || !AUTHORITIES.has(authority)) throw new Error('trajectory_event_evidence_invalid')
