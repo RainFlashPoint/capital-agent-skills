@@ -10,13 +10,22 @@ import { commandFor } from '../runtime/execution/local-support.mjs'
 const packageRoot = fileURLToPath(new URL('..', import.meta.url))
 
 test('maintenance profile requires explicit affected tests instead of automatic full-suite discovery', async () => {
-  assert.deepEqual(await commandFor(packageRoot, 'test'), {
-    argv: [], source: '.cap/PROFILE.md#test-commands', disabled: true,
-  })
+  const disabled = await commandFor(packageRoot, 'test')
+  assert.deepEqual(
+    { argv: disabled.argv, source: disabled.source, disabled: disabled.disabled },
+    { argv: [], source: '.cap/PROFILE.md#test-commands', disabled: true },
+  )
+  assert.equal(disabled.guard?.source, 'builtin')
+  assert.ok(Array.isArray(disabled.guard?.argv) && disabled.guard.argv.length > 0)
   for (const argv of [
     ['node', '--test', 'scripts/test-release-contract.mjs'],
     ['python3', '-m', 'unittest', 'scripts.test_contrast_check'],
-  ]) assert.deepEqual(await commandFor(packageRoot, 'test', argv), { argv, source: 'explicit' })
+  ]) {
+    const explicit = await commandFor(packageRoot, 'test', argv)
+    assert.deepEqual({ argv: explicit.argv, source: explicit.source }, { argv, source: 'explicit' })
+    assert.equal(explicit.guard?.source, 'builtin')
+    assert.ok(Array.isArray(explicit.guard?.argv) && explicit.guard.argv.length > 0)
+  }
 })
 
 test('maintenance instructions reserve the full release gate for an explicit formal Skills release', async () => {
