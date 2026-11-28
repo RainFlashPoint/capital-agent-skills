@@ -1,27 +1,20 @@
 {
   "schema": "cap-team-handoff/v1",
   "repository": "remote:github.com/RainFlashPoint/capital-agent-skills",
-  "branch": "codex/cap-test-state-machine",
-  "baseCommit": "18996d6d3654570c64ed2661f88955b7ca5ca581",
-  "sourceCommit": "7894709aaf9f34dbb0d0c928c663d52b2a9aa6c6",
-  "sourceTree": "752c91a9805d469f953e1a829d71dd46f63f7c24",
+  "branch": "backlog/skl-002-metrics",
+  "baseCommit": "6489df4313a9b21bd898c9dab7ff11ede0fa22e3",
+  "sourceCommit": "c0dbf51099c0a3d854ba4a68b52126888d7ff661",
+  "sourceTree": "eb09df123e9f0b91549255c71dce8d13dd71fc7f",
   "changedFiles": [
-    "CHANGELOG.md",
-    "CLAUDE.md",
-    "scripts/cap-context-gc.mjs",
-    "scripts/test-cap-context-gc.mjs",
-    "scripts/test-cap-history-recon.mjs",
-    "skills/cap-flow/references/collaboration-discipline.md",
-    "skills/cap-flow/references/context-compaction.md",
-    "skills/cap-flow/references/task-reconnaissance.md",
-    "skills/cap-flow/references/team-git-handoff.md"
+    "runtime/trajectory/task-metrics.mjs",
+    "scripts/test-trajectory-metrics.mjs"
   ],
-  "intent": "Converge Capital Agent context runtime artifacts by reference reachability and make reviewed retained records available for Git sharing",
-  "decisions": "Preserve current and historical referenced chains; quarantine unreferenced files; prune only an exact reviewed quarantine inventory under writer locks; list retained artifacts and task documents with hashes for separate privacy and ownership review",
-  "nextActions": "Receiving clone verifies this summary and the referenced Commit, reviews retained records before Git tracking, and rebuilds its own Task, Session, authorization and tests",
-  "verification": "Local release-check passed on source Commit 7894709aaf9f34dbb0d0c928c663d52b2a9aa6c6; remote CI and receiving-clone verification are pending",
-  "invalidatesOn": "Source Commit, Git tree, branch, changed paths, runtime retention policy, repository identity or user authorization changes",
+  "intent": "Implement SKL-002 deterministic Task-level outcome metrics over normalized trajectory events",
+  "decisions": "Reuse SKL-001 event identity and evidence refs; compute windowed first-pass success, success, retry, recovery, human correction and repeated investigation metrics; bind Task/Session/Commit/Skill version and expose unavailable semantics for missing identity or terminal evidence",
+  "nextActions": "Push the exact candidate, nominate it for local quality verification, open the SKL-002 review and update the CAE execution ledger",
+  "verification": "Trajectory metrics tests 4 passed; trajectory event regression tests 6 passed; validate-skills PASS; diff check PASS",
+  "invalidatesOn": "Changes to normalized event fields, task identity correlation, terminal status semantics, window boundaries or metric denominator rules",
   "verificationStatus": "pending-verification",
   "nonTransferable": "Task / Session / authorization / Gate / Delivery / Outbox / PASS",
-  "summarySha256": "7b19c33cb3a128d0556bc441075c2ee812c63cc8b6257e9a58036a08c7aa1b5e"
+  "summarySha256": "ace6592fa113813b660a6c068b82ea6992b9706e650eb4f8469b3b82d338e51c"
 }
