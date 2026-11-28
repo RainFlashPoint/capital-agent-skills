@@ -11,7 +11,8 @@ const MAX_DIRECTORY_ENTRIES = 1000
 const HISTORY_INDEX_FIELDS = new Set([
   'schemaVersion', 'taskId', 'parentTaskId', 'title', 'intentSummary', 'keywords',
   'branch', 'baseCommit', 'deliveryCommit', 'completedAt', 'status',
-  'knowledgeDisposition', 'artifactRoot', 'knowledgeDocumentId', 'experienceIndex',
+  'knowledgeDisposition', 'artifactRoot', 'knowledgeDocumentId', 'knowledgeRevision',
+  'knowledgeDigest', 'knowledgeState', 'knowledgeReconciledAt', 'experienceIndex',
 ])
 const EXPERIENCE_INDEX_FIELDS = new Set([
   'schema', 'title', 'sourceCommit', 'retrievalCues', 'problemPatterns', 'decisionRules',
@@ -22,6 +23,8 @@ const STALE_MANIFEST_FIELDS = new Set([
   'currentWorktree', 'fingerprint', 'knowledgeDisposition', 'moved',
 ])
 const CURRENT_DISPOSITIONS = new Set(['synced', 'pending-sync', 'local-only', 'no-reusable-experience'])
+const KNOWLEDGE_STATES = new Set(['received', 'candidate', 'validated', 'promoted', 'deprecated', 'rejected'])
+const KNOWLEDGE_DIGEST = /^sha256:[a-f0-9]{64}$/i
 const EXPERIENCE_REQUIRED_DISPOSITIONS = new Set(['synced', 'pending-sync', 'local-only'])
 const STABLE_TASK_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,191}$/
 const IMPLEMENTATION_ANCHOR_PLACEHOLDER = /^(?:n\s*\/?\s*a|none|null|unknown|tbd|todo|not\s+applicable|无|暂无|未知|不适用|待定|待补|无入口)$/i
@@ -468,6 +471,11 @@ function validHistoryIndex(item, entryName) {
   if (disposition === 'synced' && (typeof item.knowledgeDocumentId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(item.knowledgeDocumentId) || safeIndexText(item.knowledgeDocumentId, 128) !== item.knowledgeDocumentId)) return null
   if ('knowledgeDocumentId' in item && (typeof item.knowledgeDocumentId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(item.knowledgeDocumentId) || safeIndexText(item.knowledgeDocumentId, 128) !== item.knowledgeDocumentId)) return null
   if (disposition !== 'synced' && item.knowledgeDocumentId) return null
+  if ('knowledgeRevision' in item && (!Number.isSafeInteger(item.knowledgeRevision) || item.knowledgeRevision < 1)) return null
+  if ('knowledgeDigest' in item && (typeof item.knowledgeDigest !== 'string' || !KNOWLEDGE_DIGEST.test(item.knowledgeDigest))) return null
+  if ('knowledgeState' in item && (typeof item.knowledgeState !== 'string' || !KNOWLEDGE_STATES.has(item.knowledgeState))) return null
+  if ('knowledgeReconciledAt' in item && (typeof item.knowledgeReconciledAt !== 'string' || !Number.isFinite(Date.parse(item.knowledgeReconciledAt)))) return null
+  if ((item.knowledgeRevision !== undefined || item.knowledgeDigest !== undefined || item.knowledgeState !== undefined || item.knowledgeReconciledAt !== undefined) && !item.knowledgeDocumentId) return null
   return { ...item, knowledgeDisposition: disposition, experienceIndex: experience }
 }
 
