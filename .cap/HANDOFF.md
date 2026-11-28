@@ -3,8 +3,8 @@
   "repository": "remote:github.com/RainFlashPoint/capital-agent-skills",
   "branch": "backlog/skl-002-metrics",
   "baseCommit": "6489df4313a9b21bd898c9dab7ff11ede0fa22e3",
-  "sourceCommit": "39ab87a112efdbb8542be7fd7370fcaa46f03e12",
-  "sourceTree": "a2043964630db36e84ceaaa811dd831f12c4977f",
+  "sourceCommit": "7c05772a22527a74270f1fd1d73cce92fbfc1ab1",
+  "sourceTree": "decf2428fed8bda1d296d4005d286375866eebe6",
   "changedFiles": [
     "runtime/trajectory/task-metrics.mjs",
     "scripts/test-local-test-provider.mjs",
@@ -19,5 +19,5 @@
   "invalidatesOn": "Changes to normalized event fields, contract guard projection, task identity correlation, terminal status semantics or metric denominator rules",
   "verificationStatus": "pending-verification",
   "nonTransferable": "Task / Session / authorization / Gate / Delivery / Outbox / PASS",
-  "summarySha256": "9c839437425d8393f544908cdbd657394889e9e95eff5e8a6772ae3124481730"
+  "summarySha256": "bf5839c564d2f9918ad543f3ab33cc312b62f9e7dacccc34a85338a81d2a8fb0"
 }
