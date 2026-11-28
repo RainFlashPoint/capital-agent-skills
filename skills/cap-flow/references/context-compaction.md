@@ -28,13 +28,15 @@ Store active checkpoint data under:
 
 ```text
 .cap/context/
-├── atoms.jsonl       # append-only change log; each event records a complete atom revision
-├── checkpoint-<id>.json # immutable validated snapshot
-├── summary.md        # human-readable projection; never an authority source
-└── manifest-<id>-<phase>.json # immutable checkpoint/event bindings; STATE selects current path
+├── atoms-<sha256>.jsonl       # frozen append-only log snapshot; each event records a complete atom revision
+├── checkpoint-<id>.json       # immutable validated snapshot
+├── manifest-<uuid>.json       # immutable checkpoint/event binding; STATE selects the current path
+└── summary.md                 # optional human-readable projection; never an authority source
 ```
 
 The directory follows the repository's active `.cap` tracking policy. Do not store secrets, credentials, raw provider compact payloads, or full tool output. `sourceRefs` point to existing user messages, Git objects, Server Actions, or bounded artifacts instead of copying their bodies.
+
+The content-addressed `atoms-<sha256>.jsonl` and unique `manifest-<uuid>.json` names above are the active preparation protocol. The low-level checkpoint CLI and older fixtures may use caller-supplied names such as `atoms.jsonl` or `manifest.json`; those names are compatibility inputs only and must not be described as the published runtime layout. `STATE.md` cursors are the only authority for the selected checkpoint and manifest.
 
 `checkpoint.json` uses schema version 1:
 

@@ -2,6 +2,10 @@
 
 `.cap/experience.md` 是本 Task 的**唯一经验原稿**。它供人逐字审计，也供确定性脚本生成 `record_experience` 载荷。`task-context.md` 记录代码事实和调用链；`experience.md` 只记录下一次 Agent 能直接用于召回、判断、定位和验收的耐久知识。
 
+经验存储只有一个正文协议：`cap-experience/v1` 的 Markdown 原稿。活动 Task 使用 `.cap/experience.md`；严格退场后，原稿原样归档到 `.cap/history/<task-id>/experience.md`。`.cap/history/index/<task-id>.json` 不是第二份正文，也不能被编辑为经验来源；其中的 `experienceIndex` 仅是由归档原稿确定性生成的、受限的 `cap-experience-index/v1` 检索投影。`EVOLUTION.md` 只记录回流事件，不参与经验正文或索引真值判断。
+
+任何消费者需要经验正文时必须读取活动原稿或对应归档原稿；需要列表检索时才读取索引 JSON，并通过 `experienceIndex.path` 回指同一归档原稿。索引缺失、路径不匹配或 `sourceCommit` 不一致时，必须判为不可复用，不能从索引反向拼出一份替代正文。
+
 ## 判断标准
 
 一条经验必须让未参与本 Task 的 Agent 回答六个问题：
