@@ -1,27 +1,19 @@
 {
   "schema": "cap-team-handoff/v1",
   "repository": "remote:github.com/RainFlashPoint/capital-agent-skills",
-  "branch": "codex/cap-test-state-machine",
-  "baseCommit": "18996d6d3654570c64ed2661f88955b7ca5ca581",
-  "sourceCommit": "7894709aaf9f34dbb0d0c928c663d52b2a9aa6c6",
-  "sourceTree": "752c91a9805d469f953e1a829d71dd46f63f7c24",
+  "branch": "backlog/skl-001-audit",
+  "baseCommit": "9bd23199d484ed2361088e6fe5c7490f8251320c",
+  "sourceCommit": "97e97aaed128f996d44a9856233c88b71bf71041",
+  "sourceTree": "7a1b4080e0f507f5057caf102584cee85a191120",
   "changedFiles": [
-    "CHANGELOG.md",
-    "CLAUDE.md",
-    "scripts/cap-context-gc.mjs",
-    "scripts/test-cap-context-gc.mjs",
-    "scripts/test-cap-history-recon.mjs",
-    "skills/cap-flow/references/collaboration-discipline.md",
-    "skills/cap-flow/references/context-compaction.md",
-    "skills/cap-flow/references/task-reconnaissance.md",
-    "skills/cap-flow/references/team-git-handoff.md"
+    "docs/backlog/SKL-001_AUDIT_20261128.md"
   ],
-  "intent": "Converge Capital Agent context runtime artifacts by reference reachability and make reviewed retained records available for Git sharing",
-  "decisions": "Preserve current and historical referenced chains; quarantine unreferenced files; prune only an exact reviewed quarantine inventory under writer locks; list retained artifacts and task documents with hashes for separate privacy and ownership review",
-  "nextActions": "Receiving clone verifies this summary and the referenced Commit, reviews retained records before Git tracking, and rebuilds its own Task, Session, authorization and tests",
-  "verification": "Local release-check passed on source Commit 7894709aaf9f34dbb0d0c928c663d52b2a9aa6c6; remote CI and receiving-clone verification are pending",
-  "invalidatesOn": "Source Commit, Git tree, branch, changed paths, runtime retention policy, repository identity or user authorization changes",
+  "intent": "Record SKL-001 execution event audit for CAE-BACKLOG-001",
+  "decisions": "Reuse existing Skills state, receipts and local evidence boundaries; add a thin normalized trajectory projection only after the audit confirms its exact producer boundaries",
+  "nextActions": "Implement the first unified execution event emission slice after contract review",
+  "verification": "Audit report cites runtime execution state, local flow, context gates, knowledge validation and existing tests; receiver must review the current dirty Skills worktree before implementation",
+  "invalidatesOn": "Any Skills state/evidence contract change or a new Task/Session boundary decision",
   "verificationStatus": "pending-verification",
   "nonTransferable": "Task / Session / authorization / Gate / Delivery / Outbox / PASS",
-  "summarySha256": "7b19c33cb3a128d0556bc441075c2ee812c63cc8b6257e9a58036a08c7aa1b5e"
+  "summarySha256": "7cc75076b65e3d915172cf0719ceb8caedc3dce4c35d3a0dd2dbacb8706858e6"
 }
