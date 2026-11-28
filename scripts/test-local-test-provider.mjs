@@ -102,6 +102,9 @@ test('shared-memory permission denial is an environment blocker, not a business-
   assert.equal(isEnvironmentFailure('FATAL: could not create shared memory segment: Operation not permitted'), true)
   assert.equal(isEnvironmentFailure('DETAIL: Failed system call was shmget(key=123, size=56): Permission denied'), true)
   assert.equal(isEnvironmentFailure('FATAL: could not create shared memory segment: No space left on device'), true)
+  assert.equal(isEnvironmentFailure("Error: Cannot find module 'react'"), true)
+  assert.equal(isEnvironmentFailure("Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'typescript'"), true)
+  assert.equal(isEnvironmentFailure('sh: next: command not found'), true)
   assert.equal(isEnvironmentFailure('AssertionError: incorrect account status'), false)
 })
 
