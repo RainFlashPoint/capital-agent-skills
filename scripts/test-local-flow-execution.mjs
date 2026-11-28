@@ -23,3 +23,18 @@ test('local flow fails closed for command failure', async () => {
   const root = await fixture()
   try { const result = await runLocalAction(root, { environment:{}, action:'build', command:['node','-e','process.exit(3)'] }); assert.equal(result.gate.gate, 'BLOCKED'); assert.ok(result.gate.blockers.includes('command_failed')) } finally { await rm(root, { recursive:true, force:true }) }
 })
+
+test('local flow emits correlated start and failure trajectory events when opted in', async () => {
+  const root = await fixture()
+  try {
+    const result = await runLocalAction(root, {
+      environment: {}, action: 'build', command: ['node', '-e', 'process.exit(3)'],
+      trajectory: { scope: { tenantId: 'tenant-test', repositoryId: 'repo-test' }, traceId: 'trace-local-flow' },
+    })
+    assert.equal(result.gate.gate, 'BLOCKED')
+    const lines = (await readFile(join(root, '.cap/trajectory/events.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse)
+    assert.deepEqual(lines.map(event => event.event_type), ['execution.started', 'execution.failed'])
+    assert.equal(lines[0].correlation.task_id, 'task-local-flow')
+    assert.equal(lines[1].evidence_refs[0].authority, 'source_authoritative')
+  } finally { await rm(root, { recursive:true, force:true }) }
+})
