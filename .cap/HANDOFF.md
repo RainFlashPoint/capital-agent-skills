@@ -21,4 +21,3 @@
   "nonTransferable": "Task / Session / authorization / Gate / Delivery / Outbox / PASS",
   "summarySha256": "9c839437425d8393f544908cdbd657394889e9e95eff5e8a6772ae3124481730"
 }
-
