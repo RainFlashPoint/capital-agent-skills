@@ -4,6 +4,9 @@
 
 - 新增 SKL-006 历史重放契约：合成且版本化的 discovery/holdout 数据集、不可变注册、跨 split 泄漏检测，以及绑定 baseline/candidate artifact digest 的逐 case outcome、runtime 和 safety 证据。重放输入被冻结并禁止写入真实 `.evolution-data`；确定性签名忽略运行耗时，交由 Evolution 继续治理 Proposal、评估和晋级。
 - 新增 SKL-007 Capability-level Converge Oracle：比较 failure/success、first-pass、human correction、runtime 与跨项目回归；candidate safety/correctness 作为硬门禁，样本不足返回结构化不确定性，verdict 绑定完整 replay、artifact、policy 和 evidence digest，速度收益不能掩盖安全或正确性回归。
+- 新增 SKL-008 controlled rollout/rollback：shadow/canary 仅在 runtime 明确支持且有独立批准时建立，candidate 不改变 production default；观察证据通过 safety/correctness 后才可显式 promote，rollback 需要原因与证据并恢复已知 baseline digest。
+- 修复全量 Node 回归在本地 Cap 600 秒上限内串行耗尽的问题：常规文件编排默认使用最多 4 个隔离子进程并发，stress profile 仍保持单并发，保留每文件超时、进程组清理和失败停止调度语义。
+- 明确 Skills canonical full Cap 证据的外层和单文件执行预算均为 900 秒；长时间锁/恢复测试不会在 600 秒处被误分类，失败停止调度和进程组清理保持不变。
 
 ## 0.14.8
 

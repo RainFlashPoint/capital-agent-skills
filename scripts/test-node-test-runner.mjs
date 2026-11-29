@@ -24,7 +24,7 @@ test('Node CLI keeps default regression separate from explicit stress', async t 
       encoding: 'utf8', timeout: 10_000,
     })
     assert.equal(result.status, 0, result.stdout + result.stderr)
-    assert.match(result.stdout, stress ? /profile=release-stress files=1 concurrency=1 timeout_ms=90000/ : /profile=regular files=1 concurrency=1 timeout_ms=600000/)
+    assert.match(result.stdout, stress ? /profile=release-stress files=1 concurrency=1 timeout_ms=90000/ : /profile=regular files=1 concurrency=4 timeout_ms=900000/)
     assert.match(result.stdout, stress ? /stress marker/ : /regular marker/)
     assert.doesNotMatch(result.stdout, stress ? /regular marker/ : /stress marker/)
     assert.match(result.stdout, /completed=1 passed=1 failed=0 timed_out=0 not_run=0 max_active=1/)

@@ -36,11 +36,15 @@ git diff --check
 
 只有用户明确要求本仓**正式 Skills 发版**交付时，才必须执行完整 `bash scripts/release-check`，详见 [发布流程](docs/releasing.md)。普通维护、行为变更、提交、推送或 `release` 阶段名不自动触发该门禁；相关 E2E/eval 按改动类型补齐。`.cap/PROFILE.md` 要求先显式选择定向命令，复用现有 `cap-execute`，不默认发现整库测试。
 
-显式全量 Node 自查按文件串行执行，每个文件限时 600 秒，输出开始、完成、耗时和汇总；常规集合不含 `stress-cap-outbox.mjs`。只有修改 Outbox 并发、锁或测试编排器时，才额外显式运行：
+显式全量 Node 自查默认以最多 4 个文件并发执行，每个文件限时 900 秒，输出开始、完成、耗时和汇总；常规集合不含 `stress-cap-outbox.mjs`。每个子进程仍使用独立会话锁目录，避免共享状态串扰。只有修改 Outbox 并发、锁或测试编排器时，才额外显式运行：
+
+本仓 canonical full Cap 证据使用 `node scripts/cap-execute.mjs run --stage test --test-scope full --timeout-ms 900000 -- node scripts/node-test-runner.mjs --timeout-ms 900000`；外层和单文件预算一致，避免长时间锁/恢复测试被错误分类为代码失败。
 
 历史重放与 Skill 配对变体遵循 [SKL-006 replay contract](docs/contracts/skill-replay.md)：数据集必须是脱敏合成数据，注册到不可变版本路径，并在 baseline/candidate 的每个 case 上记录 artifact digest、结果、耗时和 safety 证据。重放 fixture 不得放入真实 `.evolution-data`。
 
 配对结果由 [SKL-007 Converge Oracle](docs/contracts/converge-oracle.md) 评估；它要求安全和正确性硬门禁，显式报告样本不确定性，并把 verdict 绑定到可复现的 replay 与 artifact 证据。
+
+发布候选的 shadow/canary 路由遵循 [SKL-008 rollout contract](docs/contracts/skill-rollout.md)：必须有 runtime 能力声明和独立批准，promotion 不修改 production default，rollback 始终恢复清晰记录的 baseline digest。
 
 ```bash
 node scripts/node-test-runner.mjs --stress

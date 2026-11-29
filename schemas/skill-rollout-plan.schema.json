@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://capital-agent.dev/schemas/skill-rollout-plan.schema.json",
+  "title": "Controlled immutable Skill rollout plan",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "planId", "capabilityId", "mode", "baseline", "candidate", "runtime", "approval", "createdBy", "createdAt", "status", "defaultRoute", "planDigest"],
+  "properties": {
+    "schemaVersion": { "const": "skill-rollout-plan-1.0.0" },
+    "planId": { "type": "string" }, "capabilityId": { "type": "string" },
+    "mode": { "enum": ["shadow", "canary"] },
+    "baseline": { "type": "object", "required": ["id", "version", "digest"] },
+    "candidate": { "type": "object", "required": ["id", "version", "digest"] },
+    "runtime": { "type": "object", "required": ["routeKey", "defaultRoute"], "properties": { "routeKey": { "type": "string" }, "supportsShadow": { "type": "boolean" }, "supportsCanary": { "type": "boolean" }, "defaultRoute": { "const": false } } },
+    "approval": { "type": "object", "required": ["approved", "independent", "approvedBy", "approvalRef", "approvedAt"], "properties": { "approved": { "const": true }, "independent": { "const": true }, "approvedBy": { "type": "string" }, "approvalRef": { "type": "string" }, "approvedAt": { "type": "string", "format": "date-time" } } },
+    "createdBy": { "type": "string" }, "createdAt": { "type": "string", "format": "date-time" }, "status": { "const": "planned" }, "defaultRoute": { "const": "unchanged" }, "planDigest": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" }
+  }
+}
