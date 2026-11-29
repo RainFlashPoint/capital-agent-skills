@@ -3,6 +3,7 @@
 ## Unreleased
 
 - 新增 SKL-006 历史重放契约：合成且版本化的 discovery/holdout 数据集、不可变注册、跨 split 泄漏检测，以及绑定 baseline/candidate artifact digest 的逐 case outcome、runtime 和 safety 证据。重放输入被冻结并禁止写入真实 `.evolution-data`；确定性签名忽略运行耗时，交由 Evolution 继续治理 Proposal、评估和晋级。
+- 新增 SKL-007 Capability-level Converge Oracle：比较 failure/success、first-pass、human correction、runtime 与跨项目回归；candidate safety/correctness 作为硬门禁，样本不足返回结构化不确定性，verdict 绑定完整 replay、artifact、policy 和 evidence digest，速度收益不能掩盖安全或正确性回归。
 
 ## 0.14.8
 

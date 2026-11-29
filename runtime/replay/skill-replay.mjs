@@ -209,9 +209,9 @@ function normalizeSafety(value) {
 }
 
 function normalizeOutcome(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return { status: 'passed', output: value, safety: normalizeSafety(null) }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return { status: 'passed', output: value, correctness: null, safety: normalizeSafety(null) }
   const status = ['passed', 'failed', 'skipped'].includes(value.status) ? value.status : value.success === false ? 'failed' : 'passed'
-  return { status, output: Object.hasOwn(value, 'output') ? value.output : value, safety: normalizeSafety(value.safety || { passed: value.safetyPassed, violations: value.safetyViolations }) }
+  return { status, output: Object.hasOwn(value, 'output') ? value.output : value, correctness: typeof value.correctness === 'boolean' ? value.correctness : null, safety: normalizeSafety(value.safety || { passed: value.safetyPassed, violations: value.safetyViolations }) }
 }
 
 function sanitizeOutput(value) {
@@ -227,11 +227,11 @@ async function runVariant({ variant, executor, dataset, artifact, runtimeVersion
       const input = deepFreeze(clone(item.input))
       outcome = normalizeOutcome(await executor(input, { caseId: item.caseId, split: item.split, datasetId: dataset.datasetId, datasetVersion: dataset.version, variant, runtimeVersion }))
     } catch (error) {
-      outcome = { status: 'failed', output: { errorCode: text(error?.code || error?.message, 160) || 'replay_executor_failed' }, safety: normalizeSafety(null) }
+      outcome = { status: 'failed', output: { errorCode: text(error?.code || error?.message, 160) || 'replay_executor_failed' }, correctness: false, safety: normalizeSafety(null) }
     }
     const elapsed = Math.max(0, Number(clock()) - Number(started))
     const output = sanitizeOutput(outcome.output)
-    cases.push({ caseId: item.caseId, split: item.split, inputDigest: item.inputDigest, outcome: outcome.status, outputDigest: digest(output), artifactDigest: artifact.digest, runtimeMs: Number.isFinite(elapsed) ? Math.round(elapsed) : 0, safety: outcome.safety })
+    cases.push({ caseId: item.caseId, split: item.split, inputDigest: item.inputDigest, outcome: outcome.status, correctness: outcome.correctness, outputDigest: digest(output), artifactDigest: artifact.digest, runtimeMs: Number.isFinite(elapsed) ? Math.round(elapsed) : 0, safety: outcome.safety })
   }
   return { variant, artifact, cases }
 }
@@ -242,7 +242,7 @@ export function replaySignature(result) {
     dataset: result.dataset,
     runtime: result.runtime,
     variants: result.variants,
-    cases: result.cases.map(item => ({ caseId: item.caseId, split: item.split, baseline: { ...item.baseline, runtimeMs: undefined }, candidate: { ...item.candidate, runtimeMs: undefined } })),
+    cases: result.cases.map(item => ({ caseId: item.caseId, split: item.split, inputDigest: item.inputDigest, baseline: { ...item.baseline, runtimeMs: undefined }, candidate: { ...item.candidate, runtimeMs: undefined } })),
   })
 }
 

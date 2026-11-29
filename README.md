@@ -40,6 +40,8 @@ git diff --check
 
 历史重放与 Skill 配对变体遵循 [SKL-006 replay contract](docs/contracts/skill-replay.md)：数据集必须是脱敏合成数据，注册到不可变版本路径，并在 baseline/candidate 的每个 case 上记录 artifact digest、结果、耗时和 safety 证据。重放 fixture 不得放入真实 `.evolution-data`。
 
+配对结果由 [SKL-007 Converge Oracle](docs/contracts/converge-oracle.md) 评估；它要求安全和正确性硬门禁，显式报告样本不确定性，并把 verdict 绑定到可复现的 replay 与 artifact 证据。
+
 ```bash
 node scripts/node-test-runner.mjs --stress
 ```
