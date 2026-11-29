@@ -42,6 +42,8 @@ git diff --check
 
 配对结果由 [SKL-007 Converge Oracle](docs/contracts/converge-oracle.md) 评估；它要求安全和正确性硬门禁，显式报告样本不确定性，并把 verdict 绑定到可复现的 replay 与 artifact 证据。
 
+发布候选的 shadow/canary 路由遵循 [SKL-008 rollout contract](docs/contracts/skill-rollout.md)：必须有 runtime 能力声明和独立批准，promotion 不修改 production default，rollback 始终恢复清晰记录的 baseline digest。
+
 ```bash
 node scripts/node-test-runner.mjs --stress
 ```
