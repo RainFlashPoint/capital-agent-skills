@@ -38,6 +38,8 @@ git diff --check
 
 显式全量 Node 自查按文件串行执行，每个文件限时 600 秒，输出开始、完成、耗时和汇总；常规集合不含 `stress-cap-outbox.mjs`。只有修改 Outbox 并发、锁或测试编排器时，才额外显式运行：
 
+历史重放与 Skill 配对变体遵循 [SKL-006 replay contract](docs/contracts/skill-replay.md)：数据集必须是脱敏合成数据，注册到不可变版本路径，并在 baseline/candidate 的每个 case 上记录 artifact digest、结果、耗时和 safety 证据。重放 fixture 不得放入真实 `.evolution-data`。
+
 ```bash
 node scripts/node-test-runner.mjs --stress
 ```

@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://capital-agent.dev/schemas/skill-replay-dataset.schema.json",
+  "title": "Sanitized versioned Skill replay dataset",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "manifestId", "datasetId", "version", "source", "runtimeConstraints", "cases", "createdAt", "createdBy"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "manifestId": { "type": "string", "pattern": "^[a-z][a-z0-9._-]{1,127}@[0-9A-Za-z.-]{5,80}$" },
+    "datasetId": { "type": "string", "pattern": "^[a-z][a-z0-9._-]{1,127}$" },
+    "version": { "type": "string", "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$" },
+    "datasetDigest": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" },
+    "source": {
+      "type": "object", "additionalProperties": false, "required": ["type"],
+      "properties": { "type": { "const": "synthetic" }, "path": { "type": "string", "pattern": "^(?!.*(?:^|/)\\.evolution-data(?:/|$))[^/].*$" } }
+    },
+    "runtimeConstraints": { "type": "object", "additionalProperties": true },
+    "cases": {
+      "type": "array", "minItems": 2,
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["caseId", "split", "input"],
+        "properties": {
+          "caseId": { "type": "string", "pattern": "^[a-z][a-z0-9._-]{1,159}$" },
+          "split": { "enum": ["discovery", "holdout"] },
+          "input": {},
+          "expected": {},
+          "inputDigest": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" }
+        }
+      }
+    },
+    "createdAt": { "type": "string", "format": "date-time" },
+    "createdBy": { "type": "string", "minLength": 1, "maxLength": 200 }
+  }
+}
