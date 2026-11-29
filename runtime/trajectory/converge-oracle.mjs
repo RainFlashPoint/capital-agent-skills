@@ -21,6 +21,7 @@ function validateReplay(replay) {
   if (!replay.variants?.baseline?.digest || !replay.variants?.candidate?.digest || !DIGEST.test(replay.variants.baseline.digest) || !DIGEST.test(replay.variants.candidate.digest)) fail('converge_artifacts_invalid')
   if (!Array.isArray(replay.cases) || !replay.cases.length || !DIGEST.test(replay.replayDigest || '')) fail('converge_replay_cases_invalid')
   const ids = new Set()
+  const inputSplits = new Map()
   const normalized = []
   for (const [index, item] of replay.cases.entries()) {
     if (!item || !text(item.caseId, 160) || ids.has(item.caseId) || !['discovery', 'holdout'].includes(item.split) || !DIGEST.test(item.inputDigest || '')) fail(`converge_case_invalid:${index}`)
@@ -31,9 +32,15 @@ function validateReplay(replay) {
       if (result.artifactDigest !== replay.variants[role].digest || typeof result.correctness !== 'boolean' && result.correctness !== null) fail(`converge_${role}_evidence_mismatch:${item.caseId}`)
       if (!result.safety || !['pass', 'fail', 'not_declared'].includes(result.safety.status) || !Array.isArray(result.safety.violations)) fail(`converge_${role}_safety_invalid:${item.caseId}`)
     }
+    if (!inputSplits.has(item.inputDigest)) inputSplits.set(item.inputDigest, new Set())
+    inputSplits.get(item.inputDigest).add(item.split)
     ids.add(item.caseId)
     normalized.push(item)
   }
+  for (const [inputDigest, splits] of inputSplits) {
+    if (splits.size > 1) fail(`converge_dataset_leakage:${inputDigest}`)
+  }
+  if (!normalized.some(item => item.split === 'discovery') || !normalized.some(item => item.split === 'holdout')) fail('converge_replay_splits_missing')
   return normalized
 }
 
@@ -91,13 +98,28 @@ export function evaluateConvergence({ replayResult, baselineTaskMetrics = null, 
   }
   const baseline = summarize(cases, 'baseline')
   const candidate = summarize(cases, 'candidate')
+  const discoveryCases = cases.filter(item => item.split === 'discovery')
   const holdout = cases.filter(item => item.split === 'holdout')
+  const discovery = summarize(discoveryCases, 'baseline')
+  const discoveryCandidate = summarize(discoveryCases, 'candidate')
   const dimensions = [
     compareMetric('failure_rate', baseline.failureRate, candidate.failureRate, 'lower'),
     compareMetric('success_rate', baseline.successRate, candidate.successRate, 'higher'),
     compareMetric('mean_runtime_ms', baseline.meanRuntimeMs, candidate.meanRuntimeMs, 'lower'),
     compareMetric('first_pass_success_rate', metricRate(baselineTaskMetrics, 'first_pass_success'), metricRate(candidateTaskMetrics, 'first_pass_success'), 'higher'),
     compareMetric('human_correction_rate', metricRate(baselineTaskMetrics, 'human_correction'), metricRate(candidateTaskMetrics, 'human_correction'), 'lower'),
+  ]
+  const discoveryDimensions = [
+    compareMetric('failure_rate', discovery.failureRate, discoveryCandidate.failureRate, 'lower'),
+    compareMetric('success_rate', discovery.successRate, discoveryCandidate.successRate, 'higher'),
+    compareMetric('mean_runtime_ms', discovery.meanRuntimeMs, discoveryCandidate.meanRuntimeMs, 'lower'),
+  ]
+  const holdoutBaseline = summarize(holdout, 'baseline')
+  const holdoutCandidate = summarize(holdout, 'candidate')
+  const holdoutDimensions = [
+    compareMetric('failure_rate', holdoutBaseline.failureRate, holdoutCandidate.failureRate, 'lower'),
+    compareMetric('success_rate', holdoutBaseline.successRate, holdoutCandidate.successRate, 'higher'),
+    compareMetric('mean_runtime_ms', holdoutBaseline.meanRuntimeMs, holdoutCandidate.meanRuntimeMs, 'lower'),
   ]
   const regressions = normalizeRegressions(crossProjectRegressions)
   const hardGateFailures = []
@@ -106,11 +128,15 @@ export function evaluateConvergence({ replayResult, baselineTaskMetrics = null, 
   if (holdout.length < rules.minHoldoutCases) hardGateFailures.push('holdout_sample_insufficient')
   if (cases.length < rules.minCases) hardGateFailures.push('sample_size_insufficient')
   if (regressions.some(item => item.regressed)) hardGateFailures.push('cross_project_regression')
-  const qualityDimensions = dimensions.filter(item => ['failure_rate', 'success_rate', 'first_pass_success_rate', 'human_correction_rate'].includes(item.name) && item.improved === true)
-  const qualityRegressions = dimensions.filter(item => ['failure_rate', 'success_rate', 'first_pass_success_rate', 'human_correction_rate'].includes(item.name) && item.improved === false)
+  // Discovery is useful for choosing a candidate, but only the untouched
+  // holdout may establish convergence. This prevents an improvement on the
+  // tuning split from being promoted when the final evaluation is unchanged.
+  const qualityDimensions = holdoutDimensions.filter(item => ['failure_rate', 'success_rate'].includes(item.name) && item.improved === true)
+  const qualityRegressions = holdoutDimensions.filter(item => ['failure_rate', 'success_rate'].includes(item.name) && item.improved === false && item.delta !== 0)
   if (qualityRegressions.length) hardGateFailures.push('quality_regression')
   const unavailable = dimensions.filter(item => item.unavailable).map(item => item.name)
   const definitiveFailures = hardGateFailures.filter(code => !['sample_size_insufficient', 'holdout_sample_insufficient'].includes(code))
+  const metricInputsDigest = digest({ baseline: baselineTaskMetrics, candidate: candidateTaskMetrics })
   let verdict = 'inconclusive'
   if (definitiveFailures.length) verdict = 'reject'
   else if (hardGateFailures.length) verdict = 'inconclusive'
@@ -123,8 +149,16 @@ export function evaluateConvergence({ replayResult, baselineTaskMetrics = null, 
     policy: rules,
     baseline,
     candidate,
+    discovery,
+    discoveryCandidate,
+    holdout: holdoutBaseline,
+    holdoutCandidate,
+    discoveryDimensions,
+    holdoutDimensions,
     holdoutCases: holdout.map(item => item.caseId),
     dimensions,
+    evaluationSplit: 'holdout',
+    metricInputsDigest,
     crossProjectRegressions: regressions,
     evidenceRefs: [...new Set([...evidenceRefs, ...regressions.flatMap(item => item.evidenceRefs), replayResult.replayDigest, replayResult.dataset.digest])].sort(),
   }
@@ -136,7 +170,15 @@ export function evaluateConvergence({ replayResult, baselineTaskMetrics = null, 
     uncertainty: { sampleSize: cases.length, minimumSampleSize: rules.minCases, holdoutSize: holdout.length, minimumHoldoutSize: rules.minHoldoutCases, smallSample: cases.length < rules.minCases, unavailableDimensions: [...new Set(unavailable)].sort() },
     baseline,
     candidate,
+    discovery,
+    discoveryCandidate,
+    holdout: holdoutBaseline,
+    holdoutCandidate,
     dimensions,
+    discoveryDimensions,
+    holdoutDimensions,
+    evaluationSplit: 'holdout',
+    metricInputsDigest,
     crossProjectRegressions: regressions,
     evidenceRefs: identity.evidenceRefs,
     verdictDigest: digest(identity),

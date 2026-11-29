@@ -4,7 +4,7 @@
   "title": "Capability-level Converge Oracle result",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schemaVersion", "verdict", "hardGatesPassed", "hardGateFailures", "uncertainty", "baseline", "candidate", "dimensions", "crossProjectRegressions", "evidenceRefs", "verdictDigest"],
+  "required": ["schemaVersion", "verdict", "hardGatesPassed", "hardGateFailures", "uncertainty", "baseline", "candidate", "discovery", "discoveryCandidate", "holdout", "holdoutCandidate", "dimensions", "discoveryDimensions", "holdoutDimensions", "evaluationSplit", "metricInputsDigest", "crossProjectRegressions", "evidenceRefs", "verdictDigest"],
   "properties": {
     "schemaVersion": { "const": "converge-oracle-1.0.0" },
     "verdict": { "enum": ["converge", "reject", "inconclusive"] },
@@ -16,7 +16,13 @@
       "smallSample": { "type": "boolean" }, "unavailableDimensions": { "type": "array", "items": { "type": "string" } }
     }},
     "baseline": { "type": "object" }, "candidate": { "type": "object" },
+    "discovery": { "type": "object" }, "discoveryCandidate": { "type": "object" },
+    "holdout": { "type": "object" }, "holdoutCandidate": { "type": "object" },
     "dimensions": { "type": "array", "items": { "type": "object" } },
+    "discoveryDimensions": { "type": "array", "items": { "type": "object" } },
+    "holdoutDimensions": { "type": "array", "items": { "type": "object" } },
+    "evaluationSplit": { "const": "holdout" },
+    "metricInputsDigest": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" },
     "crossProjectRegressions": { "type": "array", "items": { "type": "object" } },
     "evidenceRefs": { "type": "array", "items": { "type": "string" } },
     "verdictDigest": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" }
