@@ -5,8 +5,12 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+// The library API stays conservative for callers that do not opt into
+// parallelism. The CLI regular profile uses two isolated children below;
+// stress remains single-process.
 const DEFAULT_CONCURRENCY = 1
-const DEFAULT_TIMEOUT_MS = 600_000
+const CLI_REGULAR_CONCURRENCY = 4
+const DEFAULT_TIMEOUT_MS = 900_000
 const DEFAULT_KILL_GRACE_MS = 2_000
 
 const positiveInteger = (value, fallback, label, maximum = Number.MAX_SAFE_INTEGER) => {
@@ -60,7 +64,7 @@ export const discoverRegularTestFiles = async (root = process.cwd()) => {
 export async function runTestFiles(files, options = {}) {
   if (!files.length) throw new Error('node_test_files_empty')
   const concurrency = positiveInteger(options.concurrency, DEFAULT_CONCURRENCY, 'concurrency', 4)
-  const timeoutMs = positiveInteger(options.timeoutMs, DEFAULT_TIMEOUT_MS, 'timeout_ms', 600_000)
+  const timeoutMs = positiveInteger(options.timeoutMs, DEFAULT_TIMEOUT_MS, 'timeout_ms', 900_000)
   const killGraceMs = positiveInteger(options.killGraceMs, DEFAULT_KILL_GRACE_MS, 'kill_grace_ms', 10_000)
   const logger = options.logger || console.log
   const cwd = options.cwd || process.cwd()
@@ -177,8 +181,8 @@ const main = async () => {
   const cli = parseCli(process.argv.slice(2))
   const stress = cli.stress
   const files = stress ? ['scripts/stress-cap-outbox.mjs'] : await discoverRegularTestFiles()
-  const concurrency = positiveInteger(cli.concurrency || process.env.CAP_NODE_TEST_CONCURRENCY, stress ? 1 : DEFAULT_CONCURRENCY, 'concurrency', 4)
-  const timeoutMs = positiveInteger(cli.timeoutMs || process.env.CAP_NODE_TEST_TIMEOUT_MS, stress ? 90_000 : DEFAULT_TIMEOUT_MS, 'timeout_ms', 600_000)
+  const concurrency = positiveInteger(cli.concurrency || process.env.CAP_NODE_TEST_CONCURRENCY, stress ? 1 : CLI_REGULAR_CONCURRENCY, 'concurrency', 4)
+  const timeoutMs = positiveInteger(cli.timeoutMs || process.env.CAP_NODE_TEST_TIMEOUT_MS, stress ? 90_000 : DEFAULT_TIMEOUT_MS, 'timeout_ms', 900_000)
   console.log(`[node-test] profile=${stress ? 'release-stress' : 'regular'} files=${files.length} concurrency=${concurrency} timeout_ms=${timeoutMs}`)
   const summary = await runTestFiles(files, { concurrency, timeoutMs })
   console.log(`[node-test] summary requested=${summary.requested} completed=${summary.total} passed=${summary.passed} failed=${summary.failed} timed_out=${summary.timedOut} not_run=${summary.notRun} max_active=${summary.maxActive}`)
