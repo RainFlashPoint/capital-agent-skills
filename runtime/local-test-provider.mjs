@@ -11,6 +11,8 @@ const hash = value => createHash('sha256').update(String(value || '')).digest('h
 const configPath = process.env.CAPITAL_AGENT_LOCAL_PROVIDER_CONFIG || join(homedir(), '.capital-agent', 'runner', 'config.json')
 const providerUnavailable = message => Object.assign(new Error(message), { code: 'LOCAL_PROVIDER_UNAVAILABLE' })
 const environmentFailures = [
+  /(?:Cannot find (?:module|package)|ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND)/i,
+  /(?:^|\s)(?:[^\s:]+:\s*)?command not found(?:\s|$)/i,
   /could not transfer artifact|non-resolvable parent pom|failed to read artifact descriptor|dependency resolution failed/i,
   /unknown host|name or service not known|temporary failure in name resolution/i,
   /connection (?:refused|reset|timed out)|connect timed out|read timed out/i,

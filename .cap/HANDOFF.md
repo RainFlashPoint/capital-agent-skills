@@ -1,27 +1,23 @@
 {
   "schema": "cap-team-handoff/v1",
   "repository": "remote:github.com/RainFlashPoint/capital-agent-skills",
-  "branch": "codex/cap-test-state-machine",
-  "baseCommit": "18996d6d3654570c64ed2661f88955b7ca5ca581",
-  "sourceCommit": "7894709aaf9f34dbb0d0c928c663d52b2a9aa6c6",
-  "sourceTree": "752c91a9805d469f953e1a829d71dd46f63f7c24",
+  "branch": "backlog/skl-002-metrics",
+  "baseCommit": "6489df4313a9b21bd898c9dab7ff11ede0fa22e3",
+  "sourceCommit": "7c05772a22527a74270f1fd1d73cce92fbfc1ab1",
+  "sourceTree": "decf2428fed8bda1d296d4005d286375866eebe6",
   "changedFiles": [
-    "CHANGELOG.md",
-    "CLAUDE.md",
-    "scripts/cap-context-gc.mjs",
-    "scripts/test-cap-context-gc.mjs",
-    "scripts/test-cap-history-recon.mjs",
-    "skills/cap-flow/references/collaboration-discipline.md",
-    "skills/cap-flow/references/context-compaction.md",
-    "skills/cap-flow/references/task-reconnaissance.md",
-    "skills/cap-flow/references/team-git-handoff.md"
+    "runtime/trajectory/task-metrics.mjs",
+    "scripts/test-local-test-provider.mjs",
+    "scripts/test-release-contract.mjs",
+    "scripts/test-trajectory-metrics.mjs",
+    "test/trajectory-metrics.test.mjs"
   ],
-  "intent": "Converge Capital Agent context runtime artifacts by reference reachability and make reviewed retained records available for Git sharing",
-  "decisions": "Preserve current and historical referenced chains; quarantine unreferenced files; prune only an exact reviewed quarantine inventory under writer locks; list retained artifacts and task documents with hashes for separate privacy and ownership review",
-  "nextActions": "Receiving clone verifies this summary and the referenced Commit, reviews retained records before Git tracking, and rebuilds its own Task, Session, authorization and tests",
-  "verification": "Local release-check passed on source Commit 7894709aaf9f34dbb0d0c928c663d52b2a9aa6c6; remote CI and receiving-clone verification are pending",
-  "invalidatesOn": "Source Commit, Git tree, branch, changed paths, runtime retention policy, repository identity or user authorization changes",
+  "intent": "Implement SKL-002 metrics and repair the existing Skills CI regression caused by the builtin contract guard projection",
+  "decisions": "Reuse SKL-001 events for deterministic windowed metrics and update the maintenance profile test to assert stable command fields plus the now-required builtin contract guard instead of deep-equality against the old projection",
+  "nextActions": "Push the exact CI-fix candidate, refresh PR #11 checks, and retain independent Cap provider status separately.",
+  "verification": "Canonical metrics tests 4 passed; trajectory events 6 passed; local Test Provider regression 59 passed; full Skills Node regression 43 files passed, 0 failed, 0 timed out; validate-skills PASS; diff check PASS",
+  "invalidatesOn": "Changes to normalized event fields, contract guard projection, task identity correlation, terminal status semantics or metric denominator rules",
   "verificationStatus": "pending-verification",
   "nonTransferable": "Task / Session / authorization / Gate / Delivery / Outbox / PASS",
-  "summarySha256": "7b19c33cb3a128d0556bc441075c2ee812c63cc8b6257e9a58036a08c7aa1b5e"
+  "summarySha256": "bf5839c564d2f9918ad543f3ab33cc312b62f9e7dacccc34a85338a81d2a8fb0"
 }

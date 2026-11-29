@@ -6,7 +6,23 @@ import { inspectContextFingerprint } from '../../scripts/cap-context-fingerprint
 import { inspectSessionRoot } from '../../scripts/cap-session-root.mjs'
 import { fail, field, stageName, resolveExecutionStage, git, repoRoot, safePath, jsonFile, textFile, atomicJson, executionContract, GUARD_CONSTRAINTS, verifyRecordedGuard, versions, commandFor, argvCheck, timeoutCheck, observeCommand } from './local-support.mjs'
 import { completeTestRun, inspectTestState, reconcileTerminalTestRun, reserveTestRun, testExecutionGate } from './test-state.mjs'
+import { appendTrajectoryEvent } from '../trajectory/event-producer.mjs'
 export { executionContract } from './local-support.mjs'
+
+async function emitTrajectory(repo, initial, envelope, trajectory, eventType, eventCategory, payload, evidenceRefs = []) {
+ if (!trajectory) return null
+ return appendTrajectoryEvent(repo, {
+  eventType,
+  eventCategory,
+  identity: { ...initial.identity, sessionId: initial.identity.session },
+  source: { nativeEventId: envelope.id, adapter: 'skills-execution' },
+  scope: trajectory.scope,
+  correlation: { taskId: initial.identity.task, sessionId: initial.identity.session, traceId: trajectory.traceId || envelope.id },
+  actor: trajectory.actor || { type: 'agent', id: 'capital-agent-skills' },
+  payload,
+  evidenceRefs,
+ })
+}
 
 const hashPattern=/^[a-f0-9]{64}$/
 const idPattern=/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}$/
@@ -185,6 +201,7 @@ export async function runLocalAction(repoPath='.',options={}) {
   ?{disabled:true,source:selected.guard.source,reason:selected.guard.reason,policyHash:digest(selected.guard)}
   :guardEnvelope?{id:guardEnvelope.id,requestHash:digest(guardEnvelope),source:selected.guard.source}:null
  const envelope=makeEnvelope(initial,mainOptions,stage,contract,selected.argv,selected.guard?{guardPolicyHash:digest(selected.guard),guard:guardBinding}:{})
+ if(options.trajectory) await emitTrajectory(repo,initial,envelope,options.trajectory,'execution.started',stage==='test'?'test':'tool',{stage,action:contract.action,testScope:options.testScope||null},[{kind:'execution_request',uri:`file:.cap/execution/latest-${stage}.json`,authority:'source_asserted'}])
  await safePath(repo,'.cap/execution',{create:true})
  const lock=join(repo,'.cap/execution/.lock')
  try{await mkdir(lock)}catch(e){if(e.code==='EEXIST')fail('execution_in_progress_or_interrupted');throw e}
@@ -219,6 +236,7 @@ export async function runLocalAction(repoPath='.',options={}) {
     }
    }
   }
+  if(options.trajectory) await emitTrajectory(repo,initial,envelope,options.trajectory,gate.passed?'execution.completed':'execution.failed',stage==='test'?'test':'tool',{stage,action:contract.action,status:mainRun.receipt.status,passed:gate.passed,blockers:gate.blockers||[]},[{kind:'execution_receipt',uri:`file:${mainRun.artifactDir}/gate.json`,authority:'source_authoritative'}])
   return {...mainRun,gate,guardRun}
  }finally {await rm(lock,{recursive:true,force:true})}
 }
