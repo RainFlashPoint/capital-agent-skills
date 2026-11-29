@@ -61,6 +61,9 @@ MAX_KNOWLEDGE_AUDIT_BYTES = 16 * 1024 * 1024
 KNOWLEDGE_DISPOSITIONS = {
     "synced", "pending-sync", "local-only", "no-reusable-experience",
 }
+KNOWLEDGE_STATES = {
+    "received", "candidate", "validated", "promoted", "deprecated", "rejected",
+}
 EXPERIENCE_REQUIRED_DISPOSITIONS = {"synced", "pending-sync", "local-only"}
 GATE_KINDS = {"server", "local"}
 STABLE_KNOWLEDGE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
@@ -69,7 +72,8 @@ FULL_COMMIT_ID = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$", re.I)
 HISTORY_INDEX_FIELDS = {
     "schemaVersion", "taskId", "parentTaskId", "title", "intentSummary", "keywords",
     "branch", "baseCommit", "deliveryCommit", "completedAt", "status",
-    "knowledgeDisposition", "artifactRoot", "knowledgeDocumentId", "experienceIndex",
+    "knowledgeDisposition", "artifactRoot", "knowledgeDocumentId", "knowledgeRevision",
+    "knowledgeDigest", "knowledgeState", "knowledgeReconciledAt", "experienceIndex",
 }
 EXPERIENCE_INDEX_FIELDS = {
     "schema", "title", "sourceCommit", "retrievalCues", "problemPatterns", "decisionRules",
@@ -429,6 +433,22 @@ def _validate_history_index_payload(item, task_id):
         raise ValueError("history index synced 缺少 knowledgeDocumentId")
     if disposition != "synced" and document_id:
         raise ValueError("history index knowledgeDocumentId only valid for synced disposition")
+    revision = item.get("knowledgeRevision")
+    if revision is not None and (not isinstance(revision, int) or isinstance(revision, bool) or revision < 1):
+        raise ValueError("history index knowledgeRevision 非法")
+    knowledge_digest = item.get("knowledgeDigest")
+    if knowledge_digest is not None and (not isinstance(knowledge_digest, str)
+                                         or not re.fullmatch(r"sha256:[a-f0-9]{64}", knowledge_digest, re.I)):
+        raise ValueError("history index knowledgeDigest 非法")
+    knowledge_state = item.get("knowledgeState")
+    if knowledge_state is not None and knowledge_state not in KNOWLEDGE_STATES:
+        raise ValueError("history index knowledgeState 非法")
+    reconciled_at = item.get("knowledgeReconciledAt")
+    if reconciled_at is not None and (not isinstance(reconciled_at, str) or not _history_index_text(reconciled_at, "knowledgeReconciledAt", limit=128)
+                                      or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})", reconciled_at)):
+        raise ValueError("history index knowledgeReconciledAt 非法")
+    if any(value is not None for value in (revision, knowledge_digest, knowledge_state, reconciled_at)) and not document_id:
+        raise ValueError("history index knowledge metadata requires knowledgeDocumentId")
     if disposition in EXPERIENCE_REQUIRED_DISPOSITIONS:
         experience = item.get("experienceIndex") or {}
         implementation_anchors = [
@@ -471,6 +491,9 @@ def _build_history_index(manifest, archive_dir):
                 or _history_index_text(document_id, "knowledgeDocumentId", limit=128) != document_id):
             raise ValueError("history index knowledgeDocumentId 非安全稳定格式")
         item["knowledgeDocumentId"] = document_id
+    for key in ("knowledgeRevision", "knowledgeDigest", "knowledgeState", "knowledgeReconciledAt"):
+        if key in manifest:
+            item[key] = manifest[key]
     cap_root = os.path.dirname(os.path.dirname(archive_dir))
     experience_index = _experience_index(os.path.join(archive_dir, "experience.md"), root=cap_root)
     if experience_index:
@@ -1643,6 +1666,10 @@ def _cmd_retire_locked(args):
     experience_index = _experience_index(experience_source, root=args.cap)
     requested_disposition = args.knowledge_disposition or ""
     requested_document_id = args.knowledge_document_id or ""
+    requested_revision = args.knowledge_revision
+    requested_digest = args.knowledge_digest or ""
+    requested_state = args.knowledge_state or ""
+    requested_reconciled_at = args.knowledge_reconciled_at or ""
     requested_gate_kind = args.gate_kind or ""
     requested_gate_commit = args.gate_commit or ""
     legacy_archive = bool(manifest and "knowledgeDisposition" not in manifest)
@@ -1800,6 +1827,10 @@ def _cmd_retire_locked(args):
                     "status": "completed",
                     "knowledgeDisposition": knowledge_disposition,
                     "knowledgeDocumentId": knowledge_document_id,
+                    **({"knowledgeRevision": requested_revision} if requested_revision is not None else {}),
+                    **({"knowledgeDigest": requested_digest} if requested_digest else {}),
+                    **({"knowledgeState": requested_state} if requested_state else {}),
+                    **({"knowledgeReconciledAt": requested_reconciled_at} if requested_reconciled_at else {}),
                     "gateKind": requested_gate_kind,
                     "gateCommit": requested_gate_commit,
                     "gateStatus": args.gate_status,
@@ -1809,7 +1840,7 @@ def _cmd_retire_locked(args):
                 transaction = {
                     "schemaVersion": 1, "phase": "snapshot", "copied": copied,
                     "historyMode": history_mode,
-                    "request": {"taskId": args.task_id or state_task_id, "leaf": args.leaf or "", "reqRootRelative": req_root_relative, "evolutionEntry": evolution_entry, "knowledgeDisposition": knowledge_disposition, "knowledgeDocumentId": knowledge_document_id, "gateKind": requested_gate_kind, "gateCommit": requested_gate_commit, "gateStatus": args.gate_status},
+                    "request": {"taskId": args.task_id or state_task_id, "leaf": args.leaf or "", "reqRootRelative": req_root_relative, "evolutionEntry": evolution_entry, "knowledgeDisposition": knowledge_disposition, "knowledgeDocumentId": knowledge_document_id, "knowledgeRevision": requested_revision, "knowledgeDigest": requested_digest, "knowledgeState": requested_state, "knowledgeReconciledAt": requested_reconciled_at, "gateKind": requested_gate_kind, "gateCommit": requested_gate_commit, "gateStatus": args.gate_status},
                 }
                 _atomic_write_json(os.path.join(temp_dir, "retirement.json"), transaction)
                 os.rename(temp_dir, archive_dir)
@@ -1822,7 +1853,7 @@ def _cmd_retire_locked(args):
             transaction = {
                 "schemaVersion": 1, "phase": "snapshot", "copied": copied,
                 "historyMode": history_mode,
-                "request": {"taskId": args.task_id or state_task_id, "leaf": args.leaf or "", "reqRootRelative": req_root_relative, "evolutionEntry": evolution_entry, "knowledgeDisposition": knowledge_disposition, "knowledgeDocumentId": knowledge_document_id, "gateKind": requested_gate_kind, "gateCommit": requested_gate_commit, "gateStatus": args.gate_status},
+                "request": {"taskId": args.task_id or state_task_id, "leaf": args.leaf or "", "reqRootRelative": req_root_relative, "evolutionEntry": evolution_entry, "knowledgeDisposition": knowledge_disposition, "knowledgeDocumentId": knowledge_document_id, "knowledgeRevision": requested_revision, "knowledgeDigest": requested_digest, "knowledgeState": requested_state, "knowledgeReconciledAt": requested_reconciled_at, "gateKind": requested_gate_kind, "gateCommit": requested_gate_commit, "gateStatus": args.gate_status},
             }
             _atomic_write_json(transaction_path, transaction)
     else:
@@ -2112,6 +2143,11 @@ def main(argv=None):
     pr.add_argument("--knowledge-disposition", choices=tuple(sorted(KNOWLEDGE_DISPOSITIONS)), default="",
                     help="知识处置:synced/pending-sync/local-only/no-reusable-experience")
     pr.add_argument("--knowledge-document-id", default="", help="synced 对应的中心知识文档 ID")
+    pr.add_argument("--knowledge-revision", type=int, help="中心知识文档的单调版本号")
+    pr.add_argument("--knowledge-digest", default="", help="中心知识文档摘要 sha256:<hex>")
+    pr.add_argument("--knowledge-state", choices=tuple(sorted(KNOWLEDGE_STATES)), default="",
+                    help="中心知识生命周期:received/candidate/validated/promoted/deprecated/rejected")
+    pr.add_argument("--knowledge-reconciled-at", default="", help="中心知识对账时间 RFC3339")
     pr.add_argument("--leaf", help="源叶 id(给则标 shipped)")
     pr.add_argument("--req-root", dest="req_root", help="requirements 树根(配合 --leaf)")
     pr.add_argument("--evolution-entry", dest="evolution_entry",
