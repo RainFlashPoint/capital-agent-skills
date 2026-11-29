@@ -69,3 +69,58 @@ test('tampered replay identity fails before producing a verdict', async () => {
   result.cases[0].baseline.artifactDigest = artifact('tampered', 'c').digest
   assert.throws(() => evaluateConvergence({ replayResult: result, policy: { minCases: 4, minHoldoutCases: 2 } }), /converge_baseline_evidence_mismatch|converge_replay_digest_mismatch/)
 })
+
+test('equal baseline and candidate metrics stay neutral instead of becoming regression', async () => {
+  const result = await runPairedReplay({
+    dataset,
+    baseline: async input => ({ status: input.value === 4 ? 'failed' : 'passed', correctness: true, output: { value: input.value }, safety: { passed: true, violations: [] } }),
+    candidate: async input => ({ status: input.value === 4 ? 'failed' : 'passed', correctness: true, output: { value: input.value }, safety: { passed: true, violations: [] } }),
+    baselineArtifact: artifact('oracle-base', 'a'), candidateArtifact: artifact('oracle-candidate', 'b'), runtimeVersion: 'node-22', clock: () => 100,
+  })
+  const verdict = evaluateConvergence({ replayResult: result, policy: { minCases: 4, minHoldoutCases: 2 } })
+  assert.equal(verdict.verdict, 'inconclusive')
+  assert.equal(verdict.hardGateFailures.includes('quality_regression'), false)
+  assert.equal(verdict.evaluationSplit, 'holdout')
+})
+
+test('discovery improvement cannot establish convergence without holdout improvement', async () => {
+  const result = await runPairedReplay({
+    dataset,
+    baseline: async () => ({ status: 'failed', correctness: true, output: { same: true }, safety: { passed: true, violations: [] } }),
+    candidate: async (_input, context) => ({ status: context.split === 'discovery' ? 'passed' : 'failed', correctness: true, output: { same: true }, safety: { passed: true, violations: [] } }),
+    baselineArtifact: artifact('oracle-base', 'a'), candidateArtifact: artifact('oracle-candidate', 'b'), runtimeVersion: 'node-22', clock: () => 100,
+  })
+  const verdict = evaluateConvergence({ replayResult: result, policy: { minCases: 4, minHoldoutCases: 2 } })
+  assert.equal(verdict.discoveryDimensions.find(item => item.name === 'success_rate').improved, true)
+  assert.equal(verdict.holdoutDimensions.find(item => item.name === 'success_rate').improved, false)
+  assert.equal(verdict.verdict, 'inconclusive')
+})
+
+test('holdout regression rejects even when discovery improves', async () => {
+  const result = await runPairedReplay({
+    dataset,
+    baseline: async (_input, context) => ({ status: context.split === 'discovery' ? 'failed' : 'passed', correctness: true, output: { same: true }, safety: { passed: true, violations: [] } }),
+    candidate: async (_input, context) => ({ status: context.split === 'discovery' ? 'passed' : 'failed', correctness: true, output: { same: true }, safety: { passed: true, violations: [] } }),
+    baselineArtifact: artifact('oracle-base', 'a'), candidateArtifact: artifact('oracle-candidate', 'b'), runtimeVersion: 'node-22', clock: () => 100,
+  })
+  const verdict = evaluateConvergence({ replayResult: result, policy: { minCases: 4, minHoldoutCases: 2 } })
+  assert.equal(verdict.verdict, 'reject')
+  assert.ok(verdict.hardGateFailures.includes('quality_regression'))
+})
+
+test('verdict digest binds complete task metric inputs', async () => {
+  const result = await replay()
+  const baselineTaskMetrics = { metrics: { first_pass_success: { rate: 0.5 }, human_correction: { rate: 0.2 }, retry: { rate: 0.4 } } }
+  const first = evaluateConvergence({ replayResult: result, baselineTaskMetrics, candidateTaskMetrics: { metrics: { first_pass_success: { rate: 0.8 }, human_correction: { rate: 0.1 }, retry: { rate: 0.2 } } }, policy: { minCases: 4, minHoldoutCases: 2 } })
+  const second = evaluateConvergence({ replayResult: result, baselineTaskMetrics, candidateTaskMetrics: { metrics: { first_pass_success: { rate: 0.8 }, human_correction: { rate: 0.1 }, retry: { rate: 0.9 } } }, policy: { minCases: 4, minHoldoutCases: 2 } })
+  assert.match(first.metricInputsDigest, /^sha256:[a-f0-9]{64}$/)
+  assert.notEqual(first.metricInputsDigest, second.metricInputsDigest)
+  assert.notEqual(first.verdictDigest, second.verdictDigest)
+})
+
+test('evaluation rejects discovery and holdout input overlap even when replay digest is refreshed', async () => {
+  const result = await replay()
+  result.cases[2].inputDigest = result.cases[2].baseline.inputDigest = result.cases[2].candidate.inputDigest = result.cases[0].inputDigest
+  result.replayDigest = digest(JSON.stringify(replayIdentity(result)))
+  assert.throws(() => evaluateConvergence({ replayResult: result, policy: { minCases: 4, minHoldoutCases: 2 } }), /converge_dataset_leakage/)
+})
