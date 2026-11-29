@@ -342,6 +342,18 @@ grep -q 'artifactDigest' runtime/replay/skill-replay.mjs || err "replay 未绑�
 grep -q 'safety' runtime/replay/skill-replay.mjs || err "replay 未记录 safety 结果"
 ok "SKL-006 历史重放边界检查完成"
 
+echo "== 4.3.7 SKL-007 Converge Oracle 边界 =="
+[ -f runtime/trajectory/converge-oracle.mjs ] || err "缺少 SKL-007 Converge Oracle runtime"
+[ -f scripts/test-converge-oracle.mjs ] || err "缺少 SKL-007 Converge Oracle 回归"
+[ -f schemas/converge-oracle-result.schema.json ] || err "缺少 SKL-007 verdict schema"
+[ -f docs/contracts/converge-oracle.md ] || err "缺少 SKL-007 Oracle contract"
+grep -q 'candidate_safety_regression' runtime/trajectory/converge-oracle.mjs || err "Oracle 未设置 safety hard gate"
+grep -q 'candidate_correctness_regression' runtime/trajectory/converge-oracle.mjs || err "Oracle 未设置 correctness hard gate"
+grep -q 'cross_project_regression' runtime/trajectory/converge-oracle.mjs || err "Oracle 未设置 cross-project hard gate"
+grep -q 'smallSample' runtime/trajectory/converge-oracle.mjs || err "Oracle 未输出 small-sample uncertainty"
+grep -q 'verdictDigest' runtime/trajectory/converge-oracle.mjs || err "Oracle 未绑定可复现 verdict digest"
+ok "SKL-007 Converge Oracle 边界检查完成"
+
 echo "== 4.4 external integration safety invariants =="
 SERVER_ROLE="$REF/roles/server-dev.md"
 for invariant in '环境选择 fail-closed' '配置值保持真实作用域' '真实外部调用必须显式启用' '新配置默认不产生业务流量'; do

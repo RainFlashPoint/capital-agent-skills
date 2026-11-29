@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://capital-agent.dev/schemas/converge-oracle-result.schema.json",
+  "title": "Capability-level Converge Oracle result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "verdict", "hardGatesPassed", "hardGateFailures", "uncertainty", "baseline", "candidate", "dimensions", "crossProjectRegressions", "evidenceRefs", "verdictDigest"],
+  "properties": {
+    "schemaVersion": { "const": "converge-oracle-1.0.0" },
+    "verdict": { "enum": ["converge", "reject", "inconclusive"] },
+    "hardGatesPassed": { "type": "boolean" },
+    "hardGateFailures": { "type": "array", "items": { "type": "string" } },
+    "uncertainty": { "type": "object", "required": ["sampleSize", "minimumSampleSize", "holdoutSize", "minimumHoldoutSize", "smallSample", "unavailableDimensions"], "properties": {
+      "sampleSize": { "type": "integer", "minimum": 0 }, "minimumSampleSize": { "type": "integer", "minimum": 1 },
+      "holdoutSize": { "type": "integer", "minimum": 0 }, "minimumHoldoutSize": { "type": "integer", "minimum": 1 },
+      "smallSample": { "type": "boolean" }, "unavailableDimensions": { "type": "array", "items": { "type": "string" } }
+    }},
+    "baseline": { "type": "object" }, "candidate": { "type": "object" },
+    "dimensions": { "type": "array", "items": { "type": "object" } },
+    "crossProjectRegressions": { "type": "array", "items": { "type": "object" } },
+    "evidenceRefs": { "type": "array", "items": { "type": "string" } },
+    "verdictDigest": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" }
+  }
+}
