@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://capital-agent.dev/schemas/skill-version-manifest.schema.json",
+  "title": "Immutable Skill or Reference Version Manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "manifestId", "skillId", "artifactType", "version", "sourceCommit", "artifacts", "changeSummary", "evidenceRefs", "compatibility", "riskTier", "createdAt", "createdBy"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "manifestId": { "type": "string", "pattern": "^[a-z][a-z0-9._-]{1,127}@[0-9A-Za-z.-]{1,80}$" },
+    "skillId": { "type": "string", "pattern": "^[a-z][a-z0-9._-]{1,127}$" },
+    "artifactType": { "enum": ["skill", "reference"] },
+    "version": { "type": "string", "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$" },
+    "baseVersion": { "type": "string", "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$" },
+    "sourceCommit": { "type": "string", "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$" },
+    "sourceRepository": { "type": "string", "maxLength": 500 },
+    "artifacts": {
+      "type": "array", "minItems": 1, "maxItems": 500,
+      "items": { "type": "object", "additionalProperties": false, "required": ["path", "digest"], "properties": {
+        "path": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "digest": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" }
+      }}
+    },
+    "changeSummary": { "type": "string", "minLength": 1, "maxLength": 3000 },
+    "evidenceRefs": { "type": "array", "minItems": 1, "maxItems": 100, "items": { "type": "string", "minLength": 1, "maxLength": 500 } },
+    "compatibility": { "type": "object", "additionalProperties": false, "required": ["contractVersion"], "properties": {
+      "contractVersion": { "type": "string", "minLength": 1, "maxLength": 120 },
+      "runtime": { "type": "array", "maxItems": 50, "items": { "type": "string", "maxLength": 200 } },
+      "breaking": { "type": "boolean" }
+    }},
+    "riskTier": { "enum": ["low", "medium", "high", "critical"] },
+    "createdAt": { "type": "string", "format": "date-time" },
+    "createdBy": { "type": "string", "minLength": 1, "maxLength": 200 }
+  }
+}
