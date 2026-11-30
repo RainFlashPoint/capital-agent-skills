@@ -3,20 +3,21 @@
   "repository": "remote:github.com/RainFlashPoint/capital-agent-skills",
   "branch": "codex/fix-skl-001-oracle",
   "baseCommit": "be811ea4d1ab5770226793c7a4b04531c4ad71c2",
-  "sourceCommit": "61da50384a85fa313b9f87ccd2ba0d18fd7a606f",
-  "sourceTree": "c81008f6d751c571510040ff9fc73f7f1ac00a61",
+  "sourceCommit": "9860a387e64406d18a936ad5058928eda29a18b8",
+  "sourceTree": "9c46123d9cd702bab620c258743b5ed2c4eefe66",
   "changedFiles": [
     "docs/contracts/converge-oracle.md",
+    "docs/portal-v11-ui-ownership.md",
     "runtime/trajectory/converge-oracle.mjs",
     "schemas/converge-oracle-result.schema.json",
     "scripts/test-converge-oracle.mjs"
   ],
-  "intent": "FIX-SKL-001 corrects SKL-007 Converge Oracle evaluation semantics without changing rollout or publication behavior",
-  "decisions": "Discovery remains diagnostic only; convergence is established from untouched Holdout evidence; cross-split input digest overlap is rejected; equal metrics are neutral; complete Task Metrics inputs are bound into the verdict digest",
-  "nextActions": "Review the exact source and tests, then run the local Skills regression again after any later source change; independent Server Test and Review remain unavailable while the repository Harness is local-only",
-  "verification": "Oracle focused tests 10 passed; Node regression 860 passed; Python regression 137 passed; validate-skills PASS; git diff check PASS",
+  "intent": "Define Skills repository ownership for the Portal V1.1 UI while keeping Server as the canonical UI/token host.",
+  "decisions": "Skills remains the研发执行能力仓库 and does not duplicate Portal pages or CSS; Server owns the Portal shell, global navigation, shared tokens and Evolution workspace. Skills contributes execution data/contracts only.",
+  "nextActions": "Review the exact ownership document and rerun local Skills validation; independent Server Test/Review remain unavailable while the repository Harness is local-only.",
+  "verification": "bash scripts/validate-skills: PASS; git diff --check: PASS; docs/portal-v11-ui-ownership.md is the only source change after the previous handoff.",
   "invalidatesOn": "Changes to replay split identity, task metric fields, verdict policy, source commit, branch or repository Harness mode",
   "verificationStatus": "pending-verification",
   "nonTransferable": "Task / Session / authorization / Gate / Delivery / Outbox / PASS",
-  "summarySha256": "ecc38b3c0e7ee94636df42509c411eab8433d43d4b6bc0bf802172a60fabe127"
+  "summarySha256": "3b10166b6812694aeee417a87c01685a6f901d77f7890e3012ab5e6bf1e81d42"
 }
