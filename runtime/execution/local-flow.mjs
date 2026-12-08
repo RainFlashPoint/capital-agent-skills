@@ -6,22 +6,23 @@ import { inspectContextFingerprint } from '../../scripts/cap-context-fingerprint
 import { inspectSessionRoot } from '../../scripts/cap-session-root.mjs'
 import { fail, field, stageName, resolveExecutionStage, git, repoRoot, safePath, jsonFile, textFile, atomicJson, executionContract, GUARD_CONSTRAINTS, verifyRecordedGuard, versions, commandFor, argvCheck, timeoutCheck, observeCommand } from './local-support.mjs'
 import { completeTestRun, inspectTestState, reconcileTerminalTestRun, reserveTestRun, testExecutionGate } from './test-state.mjs'
-import { appendTrajectoryEvent } from '../trajectory/event-producer.mjs'
+import { appendSignalEvent, appendTrajectoryEvent } from '../trajectory/event-producer.mjs'
 export { executionContract } from './local-support.mjs'
 
-async function emitTrajectory(repo, initial, envelope, trajectory, eventType, eventCategory, payload, evidenceRefs = []) {
+async function emitTrajectory(repo, initial, envelope, trajectory, eventType, eventCategory, payload, evidenceRefs = [], { nativeSuffix = '', signal = false } = {}) {
  if (!trajectory) return null
- return appendTrajectoryEvent(repo, {
+ const input = {
   eventType,
   eventCategory,
   identity: { ...initial.identity, sessionId: initial.identity.session },
-  source: { nativeEventId: envelope.id, adapter: 'skills-execution' },
+  source: { nativeEventId: nativeSuffix ? `${envelope.id}:${nativeSuffix}` : envelope.id, adapter: 'skills-execution' },
   scope: trajectory.scope,
   correlation: { taskId: initial.identity.task, sessionId: initial.identity.session, traceId: trajectory.traceId || envelope.id },
   actor: trajectory.actor || { type: 'agent', id: 'capital-agent-skills' },
   payload,
   evidenceRefs,
- })
+ }
+ return signal ? appendSignalEvent(repo, input) : appendTrajectoryEvent(repo, input)
 }
 
 const hashPattern=/^[a-f0-9]{64}$/
@@ -236,7 +237,19 @@ export async function runLocalAction(repoPath='.',options={}) {
     }
    }
   }
-  if(options.trajectory) await emitTrajectory(repo,initial,envelope,options.trajectory,gate.passed?'execution.completed':'execution.failed',stage==='test'?'test':'tool',{stage,action:contract.action,status:mainRun.receipt.status,passed:gate.passed,blockers:gate.blockers||[]},[{kind:'execution_receipt',uri:`file:${mainRun.artifactDir}/gate.json`,authority:'source_authoritative'}])
+  if(options.trajectory) {
+   const receiptRef=[{kind:'execution_receipt',uri:`file:${mainRun.artifactDir}/gate.json`,authority:'source_authoritative'}]
+   await emitTrajectory(repo,initial,envelope,options.trajectory,gate.passed?'execution.completed':'execution.failed',stage==='test'?'test':'tool',{stage,action:contract.action,status:mainRun.receipt.status,passed:gate.passed,blockers:gate.blockers||[]},receiptRef)
+   if(options.trajectory.emitSignals) {
+    if(stage==='test') {
+     const primaryFailure=gate.blockers?.[0]||mainRun.receipt.status||'test_failure'
+     await emitTrajectory(repo,initial,envelope,options.trajectory,'test.completed','test',{stage,action:contract.action,status:gate.passed?'passed':'failed',test_suite:options.testScope||'default',...(gate.passed?{}:{failure_pattern:primaryFailure,reason_code:primaryFailure}),blockers:gate.blockers||[]},receiptRef,{nativeSuffix:'test',signal:true})
+    } else if(!gate.passed) {
+     const primaryFailure=gate.blockers?.[0]||mainRun.receipt.status||'execution_failed'
+     await emitTrajectory(repo,initial,envelope,options.trajectory,'failure.detected','tool',{stage,action:contract.action,failure_code:primaryFailure,reason_code:primaryFailure,failure_pattern:primaryFailure,status:mainRun.receipt.status,blockers:gate.blockers||[]},receiptRef,{nativeSuffix:'failure',signal:true})
+    }
+   }
+  }
   return {...mainRun,gate,guardRun}
  }finally {await rm(lock,{recursive:true,force:true})}
 }
@@ -319,11 +332,17 @@ export async function doctorLocalExecution(repoPath='.') {
  const locked=Boolean(await lstat(join(f.identity.repo,'.cap/execution/.lock')).catch(()=>null))
  return {schemaVersion:2,trust:'local-observed',requiresSecret:false,versions,node:process.version,platform:process.platform,stage,command,locked,gate,ready:!locked&&(!contract?.action||command.argv.length>0)}
 }
-export async function recoverLocalExecution(repoPath='.') {
+export async function recoverLocalExecution(repoPath='.',options={}) {
  const repo=await repoRoot(repoPath);await safePath(repo,'.cap/execution/.lock')
  const owner=await jsonFile(repo,'.cap/execution/.lock/owner.json')
  if(!Number.isSafeInteger(owner.pid)||owner.pid<1)fail('execution_lock_owner_invalid')
  try{process.kill(owner.pid,0);fail('execution_process_still_running')}catch(e){if(e.code!=='ESRCH')throw e}
  await rm(join(repo,'.cap/execution/.lock'),{recursive:true})
+ if(options.trajectory) {
+  const initial=await facts(repo).catch(()=>null)
+  if(initial) {
+   await emitTrajectory(repo,initial,{id:owner.id},options.trajectory,'execution.recovered',initial.stage==='test'?'test':'tool',{reason_code:'stale_lock_recovered',recovered_action_id:owner.id,stage:initial.stage},[{kind:'execution_recovery',uri:'file:.cap/execution/.lock/owner.json',authority:'source_authoritative'}],{nativeSuffix:'recovered',signal:true})
+  }
+ }
  return {recovered:true,actionId:owner.id,receiptPreserved:true}
 }

@@ -38,7 +38,7 @@ function eventSessionId(event) {
 }
 
 function eventCommit(event) {
-  return text(event?.source?.commit || event?.identity?.commit)
+  return text(event?.payload?.commit || event?.source?.commit || event?.identity?.commit)
 }
 
 function eventSkillVersion(event) {
