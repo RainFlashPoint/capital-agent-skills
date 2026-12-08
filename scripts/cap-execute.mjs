@@ -16,9 +16,9 @@ export function parseArguments(argv) {
   if(key==='--json'){out.json=true;continue}
   if(key==='--compact'){out.compact=true;continue}
   if(key==='--'){if(out.command)throw new Error('execution_cli_duplicate_command');out.command=argv.slice(i+1);break}
-  if(!['--repo','--stage','--action','--id','--timeout-ms','--command','--constraints','--test-scope'].includes(key))throw new Error('execution_cli_unknown_option')
+  if(!['--repo','--stage','--action','--id','--timeout-ms','--command','--constraints','--test-scope','--trajectory-tenant','--trajectory-repository','--trajectory-project','--trajectory-domain','--trajectory-trace-id'].includes(key))throw new Error('execution_cli_unknown_option')
   const value=argv[++i];if(value===undefined)throw new Error('execution_cli_missing_value')
-  const name=key==='--timeout-ms'?'timeoutMs':key==='--test-scope'?'testScope':key.slice(2)
+  const name=key==='--timeout-ms'?'timeoutMs':key==='--test-scope'?'testScope':key==='--trajectory-tenant'?'trajectoryTenant':key==='--trajectory-repository'?'trajectoryRepository':key==='--trajectory-project'?'trajectoryProject':key==='--trajectory-domain'?'trajectoryDomain':key==='--trajectory-trace-id'?'trajectoryTraceId':key.slice(2)
   if(Object.hasOwn(out,name)&&name!=='repo')throw new Error('execution_cli_duplicate_option')
   out[name]=['--command','--constraints'].includes(key)?parseJson(value):key==='--timeout-ms'?Number(value):value
  }
@@ -26,6 +26,19 @@ export function parseArguments(argv) {
  if(out.compact&&out.json)throw new Error('execution_output_mode_conflict')
  if(out.compact&&out.operation!=='run')throw new Error('execution_compact_run_only')
  return out
+}
+function resolveTrajectoryOptions(options, env = process.env) {
+ const tenantId=(options.trajectoryTenant||env.CAP_TRAJECTORY_TENANT_ID||'').trim()
+ if(!tenantId)return undefined
+ const repositoryId=(options.trajectoryRepository||env.CAP_TRAJECTORY_REPOSITORY_ID||'').trim()
+ const projectId=(options.trajectoryProject||env.CAP_TRAJECTORY_PROJECT_ID||'').trim()
+ const domainId=(options.trajectoryDomain||env.CAP_TRAJECTORY_DOMAIN_ID||'').trim()
+ const traceId=(options.trajectoryTraceId||env.CAP_TRAJECTORY_TRACE_ID||'').trim()
+ return {
+  scope:{tenantId,...(repositoryId?{repositoryId}:{}),...(projectId?{projectId}:{}),...(domainId?{domainId}:{})},
+  ...(traceId?{traceId}:{}),
+  emitSignals:true,
+ }
 }
 export async function executionFailurePayload(repo='.', options={}, error=new Error('execution_failed')) {
  const message=String(error.message)
@@ -42,7 +55,7 @@ export async function main(argv=process.argv.slice(2)) {
   let result
   if(options.operation==='doctor')result=await doctorLocalExecution(options.repo)
   else if(options.operation==='status')result=await inspectLocalExecution(options.repo,options)
-  else if(options.operation==='recover')result=await recoverLocalExecution(options.repo)
+  else if(options.operation==='recover')result=await recoverLocalExecution(options.repo,{trajectory:resolveTrajectoryOptions(options)})
   else {
    const contextGate = await inspectSemanticContext(options.repo, { stage: options.stage || '', action: options.action || '' })
    try { await inspectTaskContext(options.repo, { stage: contextGate.stage, checkSemantic: false }) }
@@ -55,7 +68,8 @@ export async function main(argv=process.argv.slice(2)) {
     process.stdout.write(`${JSON.stringify({ schemaVersion: 1, trust: 'local-observed', contextGate, gate: { passed: false, gate: 'BLOCKED', reason: contextGate.reason }, nextActions: contextGate.nextActions, remediation: contextGate.remediation }, null, 2)}\n`)
     return 1
    }
-   const run=await runLocalAction(options.repo,options)
+   const trajectory=resolveTrajectoryOptions(options)
+   const run=await runLocalAction(options.repo,trajectory?{...options,trajectory}:options)
    if(options.compact)result=compactExecutionResult(run)
    else {
     if(!options.json){process.stdout.write(run.stdout);process.stderr.write(run.stderr)}

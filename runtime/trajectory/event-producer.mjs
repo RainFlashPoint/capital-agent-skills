@@ -5,9 +5,13 @@ import { join, relative, resolve, sep } from 'node:path'
 const EVENT_SCHEMA_VERSION = '1.0.0'
 const CATEGORIES = new Set(['task', 'context', 'tool', 'decision', 'feedback', 'code', 'test', 'knowledge', 'evaluation', 'capability', 'governance'])
 const AUTHORITIES = new Set(['source_authoritative', 'source_asserted', 'derived', 'unverified'])
+const CLASSIFICATIONS = new Set(['public', 'internal', 'confidential', 'restricted'])
 const EVENT_TYPES = /^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/
+const SHA256_REF = /^sha256:[a-f0-9]{64}$/
 const SECRET_KEYS = /(?:authorization|cookie|password|passwd|token|secret|api[_-]?key|credential|private[_-]?key)/i
-const SECRET_VALUES = /(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_-]{12,}|Bearer\s+[A-Za-z0-9._~+/=-]{8,})/gi
+const FORBIDDEN_CONTENT_KEYS = /(?:raw[_-]?conversation|conversation[_-]?transcript|prompt[_-]?messages|hidden[_-]?reasoning|chain[_-]?of[_-]?thought|reasoning[_-]?trace|internal[_-]?thought|system[_-]?prompt)/i
+const SECRET_VALUES = /(?:-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_-]{12,}|github_pat_[A-Za-z0-9_-]{12,}|glpat-[A-Za-z0-9_-]{12,}|Bearer\s+[A-Za-z0-9._~+/=-]{8,}|Basic\s+[A-Za-z0-9._~+/=-]{8,})/gi
+const URL_CREDENTIALS = /\b([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+):([^@\s/]+)@/gi
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 const text = (value, max = 3000) => typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : ''
 const iso = value => {
@@ -21,8 +25,13 @@ const safePath = (root, candidate) => {
 }
 
 function redact(value, key = '') {
-  if (SECRET_KEYS.test(key)) return '[REDACTED]'
-  if (typeof value === 'string') return value.replace(SECRET_VALUES, '[REDACTED]').slice(0, 4000)
+  if (SECRET_KEYS.test(key) || FORBIDDEN_CONTENT_KEYS.test(key)) return '[REDACTED]'
+  if (typeof value === 'string') {
+    return value
+      .replace(URL_CREDENTIALS, '$1[REDACTED]@')
+      .replace(SECRET_VALUES, '[REDACTED]')
+      .slice(0, 4000)
+  }
   if (Array.isArray(value)) return value.slice(0, 100).map(item => redact(item))
   if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).slice(0, 100).map(([name, item]) => [name, redact(item, name)]))
   return value
@@ -32,6 +41,14 @@ function required(value, code) {
   if (!text(value)) throw new Error(code)
   return text(value)
 }
+
+export const SIGNAL_EVENT_TYPES = Object.freeze([
+  'failure.detected',
+  'test.completed',
+  'execution.retried',
+  'execution.recovered',
+  'human.corrected',
+])
 
 export function createTrajectoryEvent(input = {}) {
   const eventType = required(input.eventType, 'trajectory_event_type_required')
@@ -45,16 +62,20 @@ export function createTrajectoryEvent(input = {}) {
   const actor = input.actor || { type: 'system', id: 'capital-agent-skills' }
   const nativeId = required(source.nativeEventId || input.nativeEventId, 'trajectory_event_native_id_required')
   const tenantId = required(scope.tenantId || scope.tenant_id, 'trajectory_event_tenant_required')
+  const classification = text(scope.dataClassification || scope.data_classification || 'internal')
+  if (!CLASSIFICATIONS.has(classification)) throw new Error('trajectory_event_classification_invalid')
   if (!['human', 'agent', 'system', 'service'].includes(actor.type) || !text(actor.id)) throw new Error('trajectory_event_actor_invalid')
   const occurredAt = iso(input.occurredAt)
+  const commit = text(identity.commit)
+  const branch = text(identity.branch)
   const eventIdentity = {
     eventType,
     nativeId,
     taskId: text(correlation.taskId || correlation.task_id),
     sessionId: text(correlation.sessionId || correlation.session_id),
     traceId: text(correlation.traceId || correlation.trace_id),
-    commit: text(identity.commit),
-    branch: text(identity.branch),
+    commit,
+    branch,
   }
   // Event identity must be stable across retries and concurrent writers. The
   // occurrence time is evidence metadata, not identity; including it made
@@ -63,7 +84,15 @@ export function createTrajectoryEvent(input = {}) {
   const evidenceRefs = (input.evidenceRefs || []).map(ref => {
     const authority = text(ref?.authority)
     if (!text(ref?.kind) || !text(ref?.uri) || !AUTHORITIES.has(authority)) throw new Error('trajectory_event_evidence_invalid')
-    return redact({ ...ref, authority })
+    if (ref.digest !== undefined && !SHA256_REF.test(String(ref.digest))) throw new Error('trajectory_event_evidence_digest_invalid')
+    return redact({
+      kind: text(ref.kind, 80),
+      uri: text(ref.uri, 2000),
+      authority,
+      ...(ref.digest ? { digest: String(ref.digest) } : {}),
+      ...(text(ref.source_record_id || ref.sourceRecordId, 200) ? { source_record_id: text(ref.source_record_id || ref.sourceRecordId, 200) } : {}),
+      ...(ref.observed_at || ref.observedAt ? { observed_at: iso(ref.observed_at || ref.observedAt) } : {}),
+    })
   })
   if (!evidenceRefs.length) throw new Error('trajectory_event_evidence_required')
   const cleanCorrelation = redact({
@@ -73,6 +102,46 @@ export function createTrajectoryEvent(input = {}) {
     ...(text(correlation.parentEventId || correlation.parent_event_id) ? { parent_event_id: text(correlation.parentEventId || correlation.parent_event_id) } : {}),
   })
   if (!Object.keys(cleanCorrelation).length) throw new Error('trajectory_event_correlation_required')
+
+  const rawPayload = input.payload && typeof input.payload === 'object' && !Array.isArray(input.payload)
+    ? input.payload
+    : {}
+  const cleanPayload = redact({
+    ...rawPayload,
+    ...(commit && !Object.hasOwn(rawPayload, 'commit') ? { commit } : {}),
+    ...(branch && !Object.hasOwn(rawPayload, 'branch') ? { branch } : {}),
+  })
+  const rawRecordDigest = text(source.recordDigest || source.record_digest)
+  if (rawRecordDigest && !SHA256_REF.test(rawRecordDigest)) throw new Error('trajectory_event_record_digest_invalid')
+  const recordDigest = rawRecordDigest || `sha256:${digest(cleanPayload)}`
+  const recordVersion = text(source.recordVersion || source.record_version, 120)
+
+  const domainId = text(scope.domainId || scope.domain_id, 160)
+  const projectId = text(scope.projectId || scope.project_id, 160)
+  const repositoryId = text(scope.repositoryId || scope.repository_id, 200)
+  const environment = text(scope.environment, 80)
+
+  const cleanScope = redact({
+    tenant_id: tenantId,
+    ...(domainId ? { domain_id: domainId } : {}),
+    ...(projectId ? { project_id: projectId } : {}),
+    ...(repositoryId ? { repository_id: repositoryId } : {}),
+    ...(environment ? { environment } : {}),
+    data_classification: classification,
+  })
+
+  // Keep source strictly aligned with TrajectoryEvent 1.0.0 schema
+  // (additionalProperties: false). Commit/branch remain anchored in payload.
+  const cleanSource = redact({
+    system: required(source.system || 'capital-agent-skills', 'trajectory_event_source_system_required'),
+    instance_id: required(source.instanceId || source.instance_id || identity.sessionId || 'local-skills', 'trajectory_event_source_instance_required'),
+    adapter: required(source.adapter || 'skills-execution', 'trajectory_event_source_adapter_required'),
+    adapter_version: required(source.adapterVersion || source.adapter_version || '1.0.0', 'trajectory_event_source_version_required'),
+    native_event_id: nativeId,
+    ...(recordVersion ? { record_version: recordVersion } : {}),
+    record_digest: recordDigest,
+  })
+
   const event = {
     schema_version: EVENT_SCHEMA_VERSION,
     event_id: eventId,
@@ -80,23 +149,79 @@ export function createTrajectoryEvent(input = {}) {
     event_category: eventCategory,
     occurred_at: occurredAt,
     recorded_at: iso(input.recordedAt),
-    source: redact({
-      system: required(source.system || 'capital-agent-skills', 'trajectory_event_source_system_required'),
-      instance_id: required(source.instanceId || identity.sessionId || 'local-skills', 'trajectory_event_source_instance_required'),
-      adapter: required(source.adapter || 'skills-execution', 'trajectory_event_source_adapter_required'),
-      adapter_version: required(source.adapterVersion || '1.0.0', 'trajectory_event_source_version_required'),
-      native_event_id: nativeId,
-      ...(text(identity.commit) ? { commit: text(identity.commit) } : {}),
-      ...(text(identity.branch) ? { branch: text(identity.branch) } : {}),
-    }),
-    scope: redact({ tenant_id: tenantId, domain_id: text(scope.domainId || scope.domain_id), project_id: text(scope.projectId || scope.project_id), repository_id: text(scope.repositoryId || scope.repository_id), environment: text(scope.environment), data_classification: text(scope.dataClassification || scope.data_classification || 'internal') }),
+    source: cleanSource,
+    scope: cleanScope,
     correlation: cleanCorrelation,
     actor: redact({ type: actor.type, id: actor.id }),
-    payload: redact(input.payload || {}),
+    payload: cleanPayload,
     evidence_refs: evidenceRefs,
-    privacy: { classification: text(scope.dataClassification || scope.data_classification || 'internal'), contains_sensitive_data: false, redaction_applied: true, retention_class: 'standard' },
+    privacy: { classification, contains_sensitive_data: false, redaction_applied: true, retention_class: 'standard' },
   }
   return event
+}
+
+export function createSignalEvent(input = {}) {
+  const signalType = required(input.eventType, 'trajectory_signal_type_required')
+  if (!SIGNAL_EVENT_TYPES.includes(signalType)) throw new Error('trajectory_signal_type_unsupported')
+  const rawPayload = input.payload && typeof input.payload === 'object' && !Array.isArray(input.payload)
+    ? input.payload
+    : {}
+
+  let eventCategory = text(input.eventCategory)
+  let actor = input.actor
+  let payload = { ...rawPayload }
+
+  if (signalType === 'failure.detected') {
+    eventCategory = eventCategory || 'tool'
+    const code = text(rawPayload.failure_code || rawPayload.reason_code || rawPayload.failure_pattern, 160)
+    if (!code) throw new Error('trajectory_signal_failure_code_required')
+    payload = {
+      ...rawPayload,
+      failure_code: text(rawPayload.failure_code, 160) || code,
+      reason_code: text(rawPayload.reason_code, 160) || code,
+      failure_pattern: text(rawPayload.failure_pattern, 160) || code,
+    }
+  } else if (signalType === 'test.completed') {
+    eventCategory = 'test'
+    const status = text(rawPayload.status, 40).toLowerCase()
+    if (!['passed', 'failed', 'failure'].includes(status)) throw new Error('trajectory_signal_test_status_invalid')
+    const passed = status === 'passed'
+    payload = {
+      ...rawPayload,
+      status,
+      passed,
+      test_suite: text(rawPayload.test_suite || rawPayload.testSuite, 160) || 'default',
+      ...(!passed ? { failure_pattern: text(rawPayload.failure_pattern || rawPayload.reason_code || rawPayload.test_suite, 160) || 'test_failure' } : {}),
+    }
+  } else if (signalType === 'execution.retried') {
+    eventCategory = eventCategory || 'tool'
+    const reasonCode = required(rawPayload.reason_code || rawPayload.reason, 'trajectory_signal_retry_reason_required')
+    const attempt = rawPayload.attempt === undefined ? 1 : Number(rawPayload.attempt)
+    if (!Number.isInteger(attempt) || attempt < 1) throw new Error('trajectory_signal_retry_attempt_invalid')
+    payload = { ...rawPayload, reason_code: reasonCode, attempt }
+  } else if (signalType === 'execution.recovered') {
+    eventCategory = eventCategory || 'tool'
+    const reasonCode = required(rawPayload.reason_code || rawPayload.reason, 'trajectory_signal_recovery_reason_required')
+    payload = { ...rawPayload, reason_code: reasonCode }
+  } else if (signalType === 'human.corrected') {
+    eventCategory = 'feedback'
+    if (!actor || actor.type !== 'human' || !text(actor.id)) throw new Error('trajectory_signal_human_actor_required')
+    const correctionType = text(rawPayload.correction_type || rawPayload.reason_code, 160)
+    if (!correctionType) throw new Error('trajectory_signal_correction_type_required')
+    payload = {
+      ...rawPayload,
+      correction_type: text(rawPayload.correction_type, 160) || correctionType,
+      reason_code: text(rawPayload.reason_code, 160) || correctionType,
+    }
+  }
+
+  return createTrajectoryEvent({
+    ...input,
+    eventType: signalType,
+    eventCategory,
+    actor: actor || { type: 'agent', id: 'capital-agent-skills' },
+    payload,
+  })
 }
 
 export async function appendTrajectoryEvent(repoPath, input) {
@@ -145,4 +270,18 @@ export async function appendTrajectoryEvent(repoPath, input) {
     await rm(lock, { recursive: true, force: true })
   }
   return { path: '.cap/trajectory/events.jsonl', event }
+}
+
+export async function appendSignalEvent(repoPath, input) {
+  const signalEvent = createSignalEvent(input)
+  return appendTrajectoryEvent(repoPath, {
+    ...input,
+    eventId: signalEvent.event_id,
+    eventType: signalEvent.event_type,
+    eventCategory: signalEvent.event_category,
+    occurredAt: signalEvent.occurred_at,
+    recordedAt: signalEvent.recorded_at,
+    actor: signalEvent.actor,
+    payload: signalEvent.payload,
+  })
 }
