@@ -1,6 +1,7 @@
 import { appendFile, lstat, mkdir, realpath, readFile, rm, writeFile } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { join, relative, resolve, sep } from 'node:path'
+import { pushTrajectoryEventsRemote } from './remote-sink.mjs'
 
 const EVENT_SCHEMA_VERSION = '1.0.0'
 const CATEGORIES = new Set(['task', 'context', 'tool', 'decision', 'feedback', 'code', 'test', 'knowledge', 'evaluation', 'capability', 'governance'])
@@ -269,7 +270,16 @@ export async function appendTrajectoryEvent(repoPath, input) {
   } finally {
     await rm(lock, { recursive: true, force: true })
   }
-  return { path: '.cap/trajectory/events.jsonl', event }
+  let remote = { sent: false, accepted: 0, reason: 'skipped' }
+  const isTestEnv = Boolean(process.env.NODE_TEST_CONTEXT || process.env.NODE_ENV === 'test')
+  if (input?.remoteSync !== false && (!isTestEnv || input?.remoteConfig || input?.fetchImpl)) {
+    remote = await pushTrajectoryEventsRemote([event], {
+      config: input?.remoteConfig || null,
+      fetchImpl: input?.fetchImpl || globalThis.fetch,
+      timeoutMs: input?.remoteTimeoutMs || 2500,
+    }).catch(() => ({ sent: false, accepted: 0, reason: 'remote_push_error' }))
+  }
+  return { path: '.cap/trajectory/events.jsonl', event, remote }
 }
 
 export async function appendSignalEvent(repoPath, input) {
