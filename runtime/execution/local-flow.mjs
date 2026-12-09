@@ -11,6 +11,9 @@ export { executionContract } from './local-support.mjs'
 
 async function emitTrajectory(repo, initial, envelope, trajectory, eventType, eventCategory, payload, evidenceRefs = [], { nativeSuffix = '', signal = false } = {}) {
  if (!trajectory) return null
+ const enrichedPayload = trajectory.loadedCapability
+  ? { ...payload, loaded_capability: trajectory.loadedCapability }
+  : payload
  const input = {
   eventType,
   eventCategory,
@@ -19,7 +22,7 @@ async function emitTrajectory(repo, initial, envelope, trajectory, eventType, ev
   scope: trajectory.scope,
   correlation: { taskId: initial.identity.task, sessionId: initial.identity.session, traceId: trajectory.traceId || envelope.id },
   actor: trajectory.actor || { type: 'agent', id: 'capital-agent-skills' },
-  payload,
+  payload: enrichedPayload,
   evidenceRefs,
  }
  return signal ? appendSignalEvent(repo, input) : appendTrajectoryEvent(repo, input)

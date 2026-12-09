@@ -5,6 +5,7 @@ import { parseJson } from '../runtime/ontology/json.mjs'
 import { inspectSemanticContext } from './cap-context-gate.mjs'
 import { inspectTaskContext } from './cap-runtime.mjs'
 import { inspectTestState } from '../runtime/execution/test-state.mjs'
+import { loadActiveCapability, DEFAULT_RECON_TARGET } from '../runtime/rollout/active-capability-loader.mjs'
 
 export function parseArguments(argv) {
  const out={operation:'run',repo:'.'};let i=0
@@ -17,9 +18,9 @@ export function parseArguments(argv) {
   if(key==='--compact'){out.compact=true;continue}
   if(key==='--no-trajectory'){out.noTrajectory=true;continue}
   if(key==='--'){if(out.command)throw new Error('execution_cli_duplicate_command');out.command=argv.slice(i+1);break}
-  if(!['--repo','--stage','--action','--id','--timeout-ms','--command','--constraints','--test-scope','--trajectory-tenant','--trajectory-repository','--trajectory-project','--trajectory-domain','--trajectory-trace-id'].includes(key))throw new Error('execution_cli_unknown_option')
+  if(!['--repo','--stage','--action','--id','--timeout-ms','--command','--constraints','--test-scope','--trajectory-tenant','--trajectory-repository','--trajectory-project','--trajectory-domain','--trajectory-trace-id','--evolution-data-dir','--capability-target'].includes(key))throw new Error('execution_cli_unknown_option')
   const value=argv[++i];if(value===undefined)throw new Error('execution_cli_missing_value')
-  const name=key==='--timeout-ms'?'timeoutMs':key==='--test-scope'?'testScope':key==='--trajectory-tenant'?'trajectoryTenant':key==='--trajectory-repository'?'trajectoryRepository':key==='--trajectory-project'?'trajectoryProject':key==='--trajectory-domain'?'trajectoryDomain':key==='--trajectory-trace-id'?'trajectoryTraceId':key.slice(2)
+  const name=key==='--timeout-ms'?'timeoutMs':key==='--test-scope'?'testScope':key==='--trajectory-tenant'?'trajectoryTenant':key==='--trajectory-repository'?'trajectoryRepository':key==='--trajectory-project'?'trajectoryProject':key==='--trajectory-domain'?'trajectoryDomain':key==='--trajectory-trace-id'?'trajectoryTraceId':key==='--evolution-data-dir'?'evolutionDataDir':key==='--capability-target'?'capabilityTarget':key.slice(2)
   if(Object.hasOwn(out,name)&&name!=='repo')throw new Error('execution_cli_duplicate_option')
   out[name]=['--command','--constraints'].includes(key)?parseJson(value):key==='--timeout-ms'?Number(value):value
  }
@@ -70,7 +71,16 @@ export async function main(argv=process.argv.slice(2)) {
     process.stdout.write(`${JSON.stringify({ schemaVersion: 1, trust: 'local-observed', contextGate, gate: { passed: false, gate: 'BLOCKED', reason: contextGate.reason }, nextActions: contextGate.nextActions, remediation: contextGate.remediation }, null, 2)}\n`)
     return 1
    }
-   const trajectory=resolveTrajectoryOptions(options)
+   let trajectory=resolveTrajectoryOptions(options)
+   const evolutionDataDir=(options.evolutionDataDir||process.env.CAP_EVOLUTION_DATA_DIR||'').trim()
+   if(trajectory&&evolutionDataDir) {
+    const loaded=await loadActiveCapability({
+     evolutionDataDir,
+     target:(options.capabilityTarget||process.env.CAP_CAPABILITY_TARGET||DEFAULT_RECON_TARGET).trim(),
+     tenantId:trajectory.scope.tenantId,
+    })
+    trajectory={...trajectory,loadedCapability:loaded.receipt}
+   }
    const run=await runLocalAction(options.repo,trajectory?{...options,trajectory}:options)
    if(options.compact)result=compactExecutionResult(run)
    else {
