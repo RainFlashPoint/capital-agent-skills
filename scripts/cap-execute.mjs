@@ -15,6 +15,7 @@ export function parseArguments(argv) {
   if(key==='--help'||key==='-h'){out.help=true;continue}
   if(key==='--json'){out.json=true;continue}
   if(key==='--compact'){out.compact=true;continue}
+  if(key==='--no-trajectory'){out.noTrajectory=true;continue}
   if(key==='--'){if(out.command)throw new Error('execution_cli_duplicate_command');out.command=argv.slice(i+1);break}
   if(!['--repo','--stage','--action','--id','--timeout-ms','--command','--constraints','--test-scope','--trajectory-tenant','--trajectory-repository','--trajectory-project','--trajectory-domain','--trajectory-trace-id'].includes(key))throw new Error('execution_cli_unknown_option')
   const value=argv[++i];if(value===undefined)throw new Error('execution_cli_missing_value')
@@ -27,8 +28,9 @@ export function parseArguments(argv) {
  if(out.compact&&out.operation!=='run')throw new Error('execution_compact_run_only')
  return out
 }
-function resolveTrajectoryOptions(options, env = process.env) {
- const tenantId=(options.trajectoryTenant||env.CAP_TRAJECTORY_TENANT_ID||'').trim()
+export function resolveTrajectoryOptions(options = {}, env = process.env) {
+ if(options.noTrajectory||String(env.CAP_TRAJECTORY_DISABLED||'').trim()==='1')return undefined
+ const tenantId=(options.trajectoryTenant||env.CAP_TRAJECTORY_TENANT_ID||'default').trim()
  if(!tenantId)return undefined
  const repositoryId=(options.trajectoryRepository||env.CAP_TRAJECTORY_REPOSITORY_ID||'').trim()
  const projectId=(options.trajectoryProject||env.CAP_TRAJECTORY_PROJECT_ID||'').trim()

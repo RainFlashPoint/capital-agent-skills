@@ -15,6 +15,7 @@ import { inspectSessionRoot } from './cap-session-root.mjs'
 import { inspectContextFingerprint } from './cap-context-fingerprint.mjs'
 import { inspectLocalExecution, executionNextActions } from '../runtime/execution/local-flow.mjs'
 import { inspectSemanticContext } from './cap-context-gate.mjs'
+import { inspectHistory } from './cap-history-recon.mjs'
 
 const STAGES = ['understand', 'define', 'plan', 'implement', 'test', 'review', 'release', 'done']
 const LEGACY_STAGE = { map: 'understand', shape: 'define', build: 'implement', verify: 'test' }
@@ -470,6 +471,7 @@ export async function inspectCapStatus({ repoRoot = '.', homeDir = homedir(), fe
     ? { required: true, reason: 'server_canonical_state_overrides_local_state', localStage, remoteStage: remoteWorkflowStage, remoteStatus: remoteTask.status }
     : { required: false, reason: '' }
   if (correction.required && !boundary.blocked) await persistCanonicalCursor(statePath, stateText, remoteTask, remoteWorkflowStage).catch(() => false)
+  const historyHints = await inspectLocalHistoryHints(gitRoot || repo, [field(stateText, 'task-title'), field(stateText, 'intent'), branch].filter(Boolean).join(' '))
   return {
     mode: explicitLocal
       ? 'local_explicit'
@@ -541,6 +543,7 @@ export async function inspectCapStatus({ repoRoot = '.', homeDir = homedir(), fe
     },
     reconciliation,
     contextGate,
+    historyHints,
     boundary,
     correction,
     nextActions: next.nextActions || installation.nextActions || [],
@@ -787,6 +790,41 @@ function needsFullStatus(result = {}) {
  * Capital Agent action. Ambiguous or exceptional states retain the complete
  * evidence so a newer server contract can never be hidden by an older client.
  */
+async function inspectLocalHistoryHints(repoRoot = '', intentText = '') {
+  if (!repoRoot) return null
+  const indexDir = join(repoRoot, '.cap', 'history', 'index')
+  const indexStat = await stat(indexDir).catch(() => null)
+  if (!indexStat?.isDirectory()) return null
+  try {
+    const query = text(intentText) || text(git(repoRoot, ['branch', '--show-current'])) || 'experience'
+    const recon = inspectHistory({ repo: repoRoot, intent: query, limit: 3 })
+    const indexEntries = Number(recon?.scanned?.cap_history_index_entries || 0)
+    const matches = Array.isArray(recon?.matches) ? recon.matches : []
+    if (indexEntries === 0 && matches.length === 0) return null
+    return {
+      indexEntries,
+      matchCount: matches.length,
+      topMatches: matches.slice(0, 3).map(item => {
+        const sourceType = text(item?.source_type)
+        const file = text(item?.file)
+        const derivedTaskId = sourceType === 'cap_index' && file.startsWith('.cap/history/index/') && file.endsWith('.json')
+          ? file.slice('.cap/history/index/'.length, -'.json'.length)
+          : ''
+        return {
+          sourceType,
+          title: text(item?.title || item?.branch || file).slice(0, 120),
+          taskId: text(item?.taskId || derivedTaskId),
+          knowledgeDisposition: text(item?.knowledgeDisposition),
+          reason: text(item?.reason).slice(0, 160),
+          inspect: item?.inspect?.value ? `${item.inspect.kind}:${item.inspect.value}` : '',
+        }
+      }),
+    }
+  } catch {
+    return null
+  }
+}
+
 export function compactCapStatus(result = {}) {
   if (needsFullStatus(result)) return { ...result, outputMode: 'full-fallback' }
   const installation = result.installation || {}
@@ -802,6 +840,11 @@ export function compactCapStatus(result = {}) {
     outputMode: 'compact',
     mode: result.mode || '',
     contextGate: result.contextGate || null,
+    historyHints: result.historyHints ? {
+      indexEntries: Number(result.historyHints.indexEntries || 0),
+      matchCount: Number(result.historyHints.matchCount || 0),
+      topMatches: Array.isArray(result.historyHints.topMatches) ? result.historyHints.topMatches.slice(0, 3) : [],
+    } : null,
     installation: {
       status: installation.status || '',
       conditions: installation.conditions || [],
@@ -996,6 +1039,7 @@ function render(result) {
     result.platform.outbox?.pending ? `当前 Task 离线待同步：${result.platform.outbox.pending} 条（可重放 ${result.platform.outbox.ready}，阻塞 ${result.platform.outbox.blocked}）${result.platform.outbox.next ? `；下一条 ${result.platform.outbox.next.type}` : ''}` : '',
     result.platform.outbox?.historicalPending ? `历史 Outbox 已隔离：${result.platform.outbox.historicalPending} 条（不阻塞当前 Task，不会自动补报）` : '',
     result.platform.outbox?.unscopedPending ? `无 Task 归属 Outbox 已隔离：${result.platform.outbox.unscopedPending} 条（待人工归属，不会自动补报）` : '',
+    result.historyHints?.indexEntries ? `本地历史经验索引：${result.historyHints.indexEntries} 条（相关命中 ${result.historyHints.matchCount} 条${result.historyHints.topMatches?.[0]?.title ? `，首条：${result.historyHints.topMatches[0].title}` : ''}）` : '',
     result.reasons.length ? `${restartRequired ? '状态原因' : '降级原因'}：${result.reasons.join(', ')}` : '',
   ].filter(Boolean).join('\n')
 }
