@@ -1,22 +1,21 @@
 {
   "schema": "cap-team-handoff/v1",
   "repository": "remote:github.com/RainFlashPoint/capital-agent-skills",
-  "branch": "feat/skills-remote-trajectory-sink",
-  "baseCommit": "0571a7c523bffec0b9d295be402f222db355ec74",
-  "sourceCommit": "3d70ab7c6112a9ac5c8096d7e5d1ae95a0da7336",
-  "sourceTree": "c81aedb81b62dd73dd329be9a3e36d2d36f5525f",
+  "branch": "feat/headless-harness-core",
+  "baseCommit": "a66d616f1ff5b8aea4de9690956c2716e921993f",
+  "sourceCommit": "a3021dd6cc2572fc41a17b97e87c68a087f56bdf",
+  "sourceTree": "75ae70d961afbbe7f6796aebee897b7fe2abec50",
   "changedFiles": [
-    "runtime/trajectory/event-producer.mjs",
-    "runtime/trajectory/remote-sink.mjs",
-    "scripts/sync-skills-trajectory.mjs",
-    "scripts/test-trajectory-remote-sink.mjs"
+    "docs/contracts/headless-runner-harness.md",
+    "runtime/headless/runner-harness.mjs",
+    "scripts/test-headless-harness.mjs"
   ],
-  "intent": "Push redacted local Skills TrajectoryEvents to Server /api/evolution/skills-events in server mode without blocking local execution, plus provide sync-skills-trajectory CLI.",
-  "decisions": "Read CAPITAL_AGENT_SERVER_URL and CAPITAL_AGENT_USER_KEY from env or ~/.config/capital-agent/env; skip automatically in local mode or unit tests; fail-open with 2.5s timeout so local /cap execution is never disrupted.",
-  "nextActions": "Merge to main and update local ~/.capital-agent/capital-agent-skills install to origin/main.",
-  "verification": "12/12 Skills trajectory, local-flow, and remote-sink tests passed.",
-  "invalidatesOn": "Changes to runtime/trajectory/event-producer.mjs, remote-sink.mjs, or sync-skills-trajectory.mjs.",
+  "intent": "Extract the irreducible deterministic SDLC core of capital-agent-skills into runtime/headless/runner-harness.mjs for lightweight use by both local IDEs and 157 headless Runners.",
+  "decisions": "Encapsulated protected-branch workspace verification, fail-closed active-capability-loader, fresh-context independent review gate with commit/tree binding and plain-language summary check, and non-blocking trajectory evidence upload.",
+  "nextActions": "Merge to main and mount/sync headless runner harness core on 10.66.19.157 for capital-loop-runner.",
+  "verification": "node --test test-headless-harness + test-m3-runtime-capability-loader + test-trajectory-remote-sink 7/7 PASS; bash scripts/validate-skills PASS; git diff --check PASS.",
+  "invalidatesOn": "Further edits to runtime/headless/runner-harness.mjs or headless-runner-harness.md.",
   "verificationStatus": "pending-verification",
   "nonTransferable": "Task / Session / authorization / Gate / Delivery / Outbox / PASS",
-  "summarySha256": "3a115f7fe1a058b19e8bbf5eec2ffc8f5723ff856aa08fcb6832c68e9953b778"
+  "summarySha256": "b510a67d980bb9d37ddb134c06210a9efd084e16cf50da60a39aefb7604c8423"
 }
