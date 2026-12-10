@@ -192,12 +192,14 @@ cap（唯一公开入口）
 
 核心结构：
 
+- `runtime/headless/runner-harness.mjs`：**轻量无头 SDLC Harness 内核**（本地 IDE 与无人值守 Runner 共享同一套分支/worktree 预检、Commit 绑定验证回执、Fresh-Context 独立 Review 门禁与经验/轨迹上报契约，零外部依赖）；
 - `skills/cap-flow`：Orient → Route → Handoff 编排、需求树和共享方法论；
 - 7 个流程 Skill：understand / define / plan / implement / test / review / release；
 - `roles/` 与 `cap-test/checks/`：按改动面加载视角与验证方法，不增加流程阶段；
 - `.cap/`：任务状态、规格、计划、执行、验证、评审、经验与语义检查点；
-- `ontology/`：本地语义投影，不替代 Server 鉴权或 Gate；
 - `scripts/`：跨平台确定性门禁、安装、状态、发布和 eval 工具。
+
+> 边界说明：`scripts/intake.py`、`scripts/board.py`、`DESIGN.md` 以及本地 `ontology/` 属于可选/历史兼容模块，不属于核心 SDLC Harness 最小依赖面；中央任务管理、知识治理与业务本体由独立 Server/Ticket 服务承载。
 
 更完整的流程与恢复案例：
 
