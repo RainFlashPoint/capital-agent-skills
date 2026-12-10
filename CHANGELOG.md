@@ -2,43 +2,33 @@
 
 ## Unreleased
 
-- 新增 SKL-006 历史重放契约：合成且版本化的 discovery/holdout 数据集、不可变注册、跨 split 泄漏检测，以及绑定 baseline/candidate artifact digest 的逐 case outcome、runtime 和 safety 证据。重放输入被冻结并禁止写入真实 `.evolution-data`；确定性签名忽略运行耗时，交由 Evolution 继续治理 Proposal、评估和晋级。
-- 新增 SKL-007 Capability-level Converge Oracle：比较 failure/success、first-pass、human correction、runtime 与跨项目回归；candidate safety/correctness 作为硬门禁，样本不足返回结构化不确定性，verdict 绑定完整 replay、artifact、policy 和 evidence digest，速度收益不能掩盖安全或正确性回归。
-- 新增 SKL-008 controlled rollout/rollback：shadow/canary 仅在 runtime 明确支持且有独立批准时建立，candidate 不改变 production default；观察证据通过 safety/correctness 后才可显式 promote，rollback 需要原因与证据并恢复已知 baseline digest。
-- 修复全量 Node 回归在本地 Cap 600 秒上限内串行耗尽的问题：常规文件编排默认使用最多 4 个隔离子进程并发，stress profile 仍保持单并发，保留每文件超时、进程组清理和失败停止调度语义。
-- 明确 Skills canonical full Cap 证据的外层和单文件执行预算均为 900 秒；长时间锁/恢复测试不会在 600 秒处被误分类，失败停止调度和进程组清理保持不变。
+- 暂无未归档改动；`v0.14.8` 变更已整理至下方版本节。
 
 ## 0.14.8
 
-### 本地观察期（2026-11-19 起）
+### Headless SDLC Harness 与自进化闭环（PR #11 ～ #24）
 
-本仓 `main` 领先 `origin/main`（`37c68fe` / v0.14.5）17 个提交，其中 12 个为行为变更，
-含工厂级契约守卫（`contract-wired`、`no-opt-in-safety`）及其校准修复。
+- **抽离轻量无头 SDLC Harness 内核**（PR #23 / #24）：新增零外部依赖的 `runtime/headless/runner-harness.mjs`，统一本地 IDE 与无人值守 Runner 的分支/worktree 预检、Commit 绑定验证回执与 Fresh-Context 独立 Review 门禁；在 README 明确可选/历史兼容模块边界。
+- **非阻塞远程轨迹上报**（PR #22）：新增轨迹远程 sink，团队模式下可将脱敏轨迹事件异步上报至私有 Server `/api/evolution/skills-events`，网络不可用或超时不阻断本地研发。
+- **Evolution Active Capabilities 运行时加载**（PR #21）：支持在运行时加载已验证的 Evolution 活跃能力版本，并在轨迹中写入 `loaded_capability` 回执用于效果归因。
+- **默认轨迹采集与本地历史对账提示**（PR #20）：`cap-execute` 默认启用脱敏幂等轨迹输出，`cap-status` 透出本地历史经验对账线索。
+- **Evolution 对齐的结构化负向信号**（PR #19，SKL-001）：在任务失败、门禁拦截与重试场景输出结构化负向信号轨迹事件，并执行脱敏与路径安全锁定。
+- **Holdout Oracle 语义加固**（PR #18，FIX-SKL-001）：严格执行 holdout 集合评审语义，避免 discovery 样本泄漏干扰收敛结论。
+- **SKL-008 受控灰度与回滚 + 并发全量回归**（PR #17）：shadow/canary 仅在 runtime 明确支持且有独立批准时建立，candidate 不改 production default，rollback 恢复已知 baseline digest；常规全量 Node 回归改为最多 4 个隔离子进程并发并将 canonical full 预算明确为 900 秒（stress profile 保持单并发）。
+- **SKL-007 Capability-level Converge Oracle**（PR #16）：对比 failure/success、first-pass、human correction、runtime 与跨项目回归；安全与正确性作为硬门禁，样本不足返回结构化不确定性。
+- **SKL-006 历史重放变体契约**（PR #15）：提供合成版本化 discovery/holdout 数据集、不可变注册与跨 split 泄漏检测，逐 case 记录 outcome/runtime/safety 证据。
+- **SKL-005 不可变版本注册表**（PR #14）：新增版本清单 schema 与不可变版本注册校验。
+- **SKL-004 规则归属与漂移控制**（PR #13）：新增规则 ownership map、漂移检查器与重试稳定的轨迹事件 ID。
+- **SKL-003 本地历史与中心知识对账**（PR #12）：新增本地历史与中心知识库对账协议，保留对账元数据并修复 receipt-first 崩溃恢复窗口。
+- **SKL-002 任务级轨迹指标与依赖诊断**（PR #11）：新增任务级轨迹指标汇总，并将缺包/缺可执行文件准确分类为环境失败。
 
-**团队安装仍使用 v0.14.5。** 观察期为在实际工作中评估守卫误报率，1–2 周后再决定推送节奏。
-
-观察期判据：误报 ≤ 2 次且每次可归因；至少 1 次真实命中（非探针构造）；
-0 次因嫌麻烦而写 `contract-guard: none` 豁免。**第三条最关键**——若出现为绕过守卫而写豁免，
-说明守卫尚未到可推广程度。
-
-本仓 `.git/hooks/pre-push` 为两层：层 1 拦「实际推送内容超出 `origin/main` 的 main 推送」
-（按待推送目标分支判断，不按当前分支，避免在 main 上推开发分支被误拦）；
-层 2 为 cap 治理钩子（开发分支需 `.cap/HANDOFF.md`，受保护分支需 `cap-gate: PASS`）。
-发布时删除层 1 或显式 `git push --no-verify`。`hooks` 不进版本控制，仅本机生效。
-
-原挂起的 `task_6892b2bb`（压缩后上下文体积评估与冷证据规则）已按 `intake.py retire`
-正式退场归档至 `.cap/history/`，快照不入 Git，仅脱敏索引 `history/index/` 进 Git。
-该任务实现未并入主线，代码在归档分支 `feat/stage-experience-wip`（`b45aea8`）。
+### 契约守卫与上下文收敛
 
 - 校准契约守卫：按排除法发现各目录源码，保守识别不限变量名的 JS/Python 安全开关；full 盘点显式 advisory，不以发现项阻断。分开报告 Git 清单、生产源码和实际读取数，排除已跟踪第三方 schema，并明确文件名接线仅为词法线索。
-
 - 测试阶段增加工厂级契约守卫：检查新增契约是否被生产代码引用，并拦截安全判断 opt-in；独立 guard envelope 先于主命令执行，两者 AND 汇总，最新指针和状态检查绑定并重验 guard 证据。显式命令不能绕过；仅 PROFILE 中带原因的仓级例外可禁用，不提升为 Server Gate。
-
-- 归档 `feat/stage-experience-wip`（`b45aea8`）：这批 stage-level experience 工作基于 v0.13.5，尚未合并，与当前主线存在文件重叠；恢复时需 rebase 并重跑测试。该分支仅用于归档，不得合并到任何分支。
-
 - 修复旧 Task 快照的引用漏检：隔离区先按旧 STATE、manifest 和哈希重建引用链，列出需恢复文件并阻断 prune；已误隔离的有效链不会被当成可删除候选。
-
-- 收敛 `.cap` 运行时记录：context GC 的保守隔离结果新增精确 `--prune` 计划及摘要绑定的显式清理，锁内复核当前/历史链和隔离文件哈希；输出有效链与当前任务文档的 `reviewForGit` 审阅清单。项目可在脱敏和归属核对后提交有效记录，忽略规则不再被描述为解决文件累积的手段；历史检索明确排除垃圾隔离区。
+- 收敛 `.cap` 运行时记录：context GC 的保守隔离结果新增精确 `--prune` 计划及摘要绑定的显式清理，锁内复核当前/历史链和隔离文件哈希；输出有效链与当前任务文档的 `reviewForGit` 审阅清单。
+- 归档 `feat/stage-experience-wip`（`b45aea8`）并正式退场原挂起的 `task_6892b2bb`（仅脱敏索引留存历史，代码保留在归档分支）。
 
 ## 0.14.7
 

@@ -23,7 +23,7 @@
 | GitHub Actions | 提交到 GitHub 后，各公开 runner 的真实结果 | 私有 Server/Harness 的状态 |
 | Tag + GitHub Release | 某个公开 Commit 已按发布 workflow 建立版本关系 | 尚未创建的候选版本已发布 |
 
-`v0.14.7` 候选增加上下文记录的保守清理：保留当前及历史 manifest 链，只隔离未引用文件；隔离区内相同内容共享物理数据。长会话恢复仍采用短摘要与可校验的分页读取。正式发布仍以目标 Commit、Tag、GitHub Actions 与 Release API 回读为准。
+`v0.14.8` 完成了 **Headless SDLC Harness 内核抽离** 与 **Trajectory → Evolution → Runtime 自进化闭环**：抽离零依赖的 `runtime/headless/runner-harness.mjs` 供本地 IDE 与无人值守 Runner 复用；默认采集脱敏任务轨迹并支持非阻塞上报至私有 Server `/api/evolution/skills-events`；支持运行时加载已验证的 Evolution Active Capabilities；补齐 SKL-001～SKL-008（负向信号、指标、知识对账、漂移控制、不可变版本注册表、历史重放、Converge Oracle、受控灰度/回滚）以及工厂级契约守卫与 4 并发有界全量回归。正式发布仍以目标 Commit、Tag、GitHub Actions 与 Release API 回读为准。
 
 普通维护按影响面选择定向测试，例：修改版本契约时执行对应 Node 测试；修改 Python 工具时选择对应 unittest。测试文件需按实际改动替换，未涉及的语言无需运行：
 
@@ -106,12 +106,31 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup.ps1 --lo
 已有私有 Cap Server 的团队可运行：
 
 ```bash
+git clone https://github.com/RainFlashPoint/capital-agent-skills.git
+cd capital-agent-skills
 bash scripts/setup.sh --server "https://your-server"
+bash scripts/setup.sh --server "https://your-server" --doctor
 ```
 
 ```powershell
+git clone https://github.com/RainFlashPoint/capital-agent-skills.git
+Set-Location capital-agent-skills
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup.ps1 --server "https://your-server"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup.ps1 --server "https://your-server" --doctor
 ```
+
+已有安装切换 Server 地址或原地重注册（拉取最新主干后**不加 `--upgrade`**）：
+
+```bash
+git fetch origin && git checkout main && git pull --ff-only
+bash scripts/setup.sh --server "https://your-server"
+bash scripts/setup.sh --server "https://your-server" --doctor
+```
+
+> 说明：
+> - `--upgrade` 仅在本地落后于远端默认分支（`remote_update_available`）时执行自动 `--ff-only` 拉取；本地已是 `current` 或源目录变化（`install_drifted`）时，直接运行不带 `--upgrade` 的 `setup.sh --server ...` 即可完成重注册与清单刷新。
+> - 安装或升级后请**完全退出并重新打开** Codex / Claude Code / Cursor，已有会话不会热加载新 Skill 与 MCP 配置。
+> - 个人开发机只需保留 `setup.sh` 自动配置的 MCP 与按需 `test-only` 本地 Test Provider；自动改码与提 Draft MR 由团队托管的集中式 Runner 统一承担，无需在个人机常驻旧版 loop-runner。
 
 团队模式需要服务方提供地址和访问权限。Server/Platform 源码、托管服务和账号不包含在本开源仓库中；详见[本地与私有平台边界](#本地模式与私有-serverplatform-边界)。
 
@@ -210,7 +229,22 @@ cap（唯一公开入口）
 
 ## 当前版本摘要
 
-`v0.14.7` 候选减少未引用上下文文件的重复存储，同时保留有效审计链；恢复继续保留完整回执、来源绑定与逐页校验。
+### `v0.14.8` 主要变更
+
+1. **轻量 Headless SDLC Harness 内核抽离（`runtime/headless/runner-harness.mjs`）**：
+   - 抽离零外部依赖的确定性 SDLC Harness 内核，本地 IDE 与远端无人值守 Runner 共享同一套分支/worktree 预检、Commit 绑定验证回执、Fresh-Context 独立 Review 门禁与轨迹上报契约；明确 `intake.py` / `board.py` / 本地 `ontology/` 为可选兼容模块，核心最小依赖面保持轻量干净。
+2. **研发轨迹采集、负向信号与远程上报（SKL-001 / SKL-002 / Milestone 1）**：
+   - `cap-execute` 默认输出脱敏、幂等、重试稳定的结构化任务轨迹（含任务级指标、负向信号事件与缺失依赖环境失败诊断），`cap-status` 透出本地历史对账提示。
+   - 新增非阻塞远程轨迹下沉通道，团队模式下可同步上报至私有 Server `/api/evolution/skills-events`，不影响本地研发主流程。
+3. **Evolution 能力运行时加载与知识对账（SKL-003 / SKL-004 / Milestone 3）**：
+   - 支持运行时加载经校验的 Evolution Active Capabilities，并在轨迹中记录 `loaded_capability` 回执。
+   - 新增本地历史 ↔ 中心知识库对账协议（receipt-first 崩溃恢复）及规则归属表 / 漂移控制检查。
+4. **不可变版本注册、历史重放、收敛评审与受控灰度（SKL-005 ～ SKL-008）**：
+   - 建立不可变版本清单注册表、合成脱敏历史重放契约（含 discovery/holdout 防泄漏与 holdout oracle 语义）、Capability 级 Converge Oracle（安全/正确性硬门禁）及受控 shadow/canary 灰度与回滚契约。
+5. **工厂级契约守卫与全量回归加速**：
+   - 测试阶段加入工厂级契约守卫（检查新增契约的生产引用与禁止 opt-in 安全开关）；常规全量 Node 回归改为最多 4 隔离子进程并发并明确 900 秒预算；修复旧 Task 快照引用漏检并收敛 `.cap` 垃圾清理计划。
+
+`v0.14.7` 减少未引用上下文文件的重复存储，同时保留有效审计链；恢复继续保留完整回执、来源绑定与逐页校验。
 
 `v0.14.2` 为运行完整 Node 与发布回归的 GitHub Ubuntu Job 安装并实际探测 bubblewrap，使 Linux CI 与本地 macOS `sandbox-exec` 使用同一“真实沙箱可用后才执行 Provider 回归”的门禁，不把沙箱缺失误报成业务回归失败，也不放宽 Provider 隔离要求。
 
