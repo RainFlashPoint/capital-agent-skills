@@ -1,19 +1,19 @@
 {
   "schema": "cap-team-handoff/v1",
   "repository": "remote:github.com/RainFlashPoint/capital-agent-skills",
-  "branch": "feat/harvester-windows-daemon",
-  "baseCommit": "ee8a6ae9ee29d63cecce5720c6ad171ee04dce68",
-  "sourceCommit": "fd6696f0af46a9dbe6dbf5630c562c0ef018899c",
-  "sourceTree": "1b1fc9f79bdd7967c0d66d1cbd4f38873a3dbf81",
+  "branch": "fix/harvester-extractor-v2-rescue",
+  "baseCommit": "d5ffbdc6cdf5d9e40d74e2e86bc50d5ea6efee7e",
+  "sourceCommit": "3164fc9af1ef86578db61f60eb20632f006b9e02",
+  "sourceTree": "38fcaf6201924c078cc2334e2050df723d04888c",
   "changedFiles": [
     "scripts/cap-session-harvester.mjs"
   ],
-  "intent": "Support --install-daemon, --status, and --uninstall-daemon natively on Windows without admin/UAC or terminal popups.",
-  "decisions": "Use silent Startup VBS + auto-restarting cmd loop on win32, set windowsHide on all git/powershell child calls, and write harvester.pid in watch mode.",
-  "nextActions": "Merge PR and instruct Windows teammates to re-run the one-liner.",
-  "verification": "node --test scripts/test-cap-session-harvester.mjs (5 ok), audit-open-source ok, --status ok on macOS.",
+  "intent": "Rescue sessions skipped under v1 truncated extractor by re-evaluating them once with EXTRACTOR_VERSION=2.",
+  "decisions": "Track extractorVersion=2 in state.files, re-evaluate v1 skipped_low_value once, and include v2+excerpt.length in sourceHash.",
+  "nextActions": "Merge PR and trigger remote update + 30d collect.",
+  "verification": "node --test scripts/test-cap-session-harvester.mjs (5 ok) and audit-open-source ok.",
   "invalidatesOn": "Any edit to scripts/cap-session-harvester.mjs.",
   "verificationStatus": "pending-verification",
   "nonTransferable": "Task / Session / authorization / Gate / Delivery / Outbox / PASS",
-  "summarySha256": "1b998b68ffdb2c315c9060a330e3ae1768094be579686164516a7d87c6ca08f9"
+  "summarySha256": "30b4264fb76c71f565d223cae3cd10622d5f3e34874d08d9f9be75345f1d95e6"
 }
