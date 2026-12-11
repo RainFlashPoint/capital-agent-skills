@@ -222,6 +222,7 @@ const ROOT_CAUSE_SCORE_RE = /(?:Exception|Error:|Traceback|根因|原因|修复|
 const ACTIVE_SESSION_DEBOUNCE_MS = 3 * 60_000
 const SESSION_RESUBMIT_MIN_GROWTH_BYTES = 20_000
 const SESSION_RESUBMIT_COOLDOWN_MS = 30 * 60_000
+const EXTRACTOR_VERSION = 2
 
 function scoreEngineeringTurn(turn) {
   const text = String(turn?.text || '')
@@ -352,12 +353,14 @@ export async function runHarvesterOnce({
   for (const src of sources) {
     if (summary.submitted >= maxPerPass) break
     const prev = state.files[src.path]
-    if (!forceRescan && prev && prev.mtimeMs === src.mtimeMs && prev.size === src.size) {
+    // Re-evaluate once if a session was previously skipped under an older truncated extractor (v1 -> v2 middle-turn root-cause extraction)
+    const needsExtractorUpgrade = Boolean(prev && prev.status === 'skipped_low_value' && Number(prev.extractorVersion || 1) < EXTRACTOR_VERSION)
+    if (!forceRescan && !needsExtractorUpgrade && prev && prev.mtimeMs === src.mtimeMs && prev.size === src.size) {
       summary.skippedUnchanged += 1
       continue
     }
     // Avoid re-distilling the same session file on small follow-up messages after it was already evaluated
-    if (!forceRescan && prev && ['recorded', 'skipped_low_value', 'duplicate'].includes(prev.status)) {
+    if (!forceRescan && !needsExtractorUpgrade && prev && ['recorded', 'skipped_low_value', 'duplicate'].includes(prev.status)) {
       const growth = Math.max(0, src.size - Number(prev.size || 0))
       const sinceLast = Date.now() - Number(prev.submittedAt || 0)
       if (growth < SESSION_RESUBMIT_MIN_GROWTH_BYTES || sinceLast < SESSION_RESUBMIT_COOLDOWN_MS) {
@@ -421,7 +424,7 @@ export async function runHarvesterOnce({
     }
 
     const sourceHash = createHash('sha256')
-      .update(`${parsed.clientType}|${allowed.locator.canonical}|${src.path}|${src.size}|${built.excerpt.slice(-500)}`)
+      .update(`v${EXTRACTOR_VERSION}|${parsed.clientType}|${allowed.locator.canonical}|${src.path}|${src.size}|${built.excerpt.length}|${built.excerpt.slice(-500)}`)
       .digest('hex')
 
     summary.submitted += 1
@@ -459,6 +462,7 @@ export async function runHarvesterOnce({
           status: st || 'done',
           docId: postJson?.data?.docId || '',
           submittedAt: Date.now(),
+          extractorVersion: EXTRACTOR_VERSION,
         }
       } else {
         summary.errors += 1
