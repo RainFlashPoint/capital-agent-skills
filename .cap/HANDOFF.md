@@ -1,19 +1,19 @@
 {
   "schema": "cap-team-handoff/v1",
   "repository": "remote:github.com/RainFlashPoint/capital-agent-skills",
-  "branch": "feat/harvester-archived-sessions-and-auth-fix",
-  "baseCommit": "3be33b77feffbb50fa882d43defb4689a566fafa",
-  "sourceCommit": "ccb8373df7fc2b95bd1ed6aee8b1f2e36eb28467",
-  "sourceTree": "9d8b42eb94c2613b2d42adeb648a0a5c7fba9a1c",
+  "branch": "fix/setup-reauth-on-401",
+  "baseCommit": "9306c8891f662d6dba6eb81f705716c95f2f295f",
+  "sourceCommit": "d42ffec5769c930d7a0ebc2714429d8ecb1e6ab9",
+  "sourceTree": "2cf7b3be5d92ea6fe41b3c2e7f8959d096ce1c85",
   "changedFiles": [
-    "scripts/cap-session-harvester.mjs"
+    "scripts/setup.mjs"
   ],
-  "intent": "Include ~/.codex/archived_sessions in session scanning and strip surrounding quotes from env key/url with 401 guidance.",
-  "decisions": "Add archived_sessions walk, add cleanEnvValue quote stripping, and return explicit 401 re-login hint.",
-  "nextActions": "Merge PR and reload local daemon.",
+  "intent": "Re-trigger browser device auth in setup.mjs when existing CAPITAL_AGENT_USER_KEY in ~/.config/capital-agent/env is rejected with 401/403.",
+  "decisions": "Call checkPlatformHandshake before skipping device auth; clear stale userKey when HTTP status is 401 or 403.",
+  "nextActions": "Merge PR so re-running the team one-liner automatically refreshes expired keys.",
   "verification": "node --test scripts/test-cap-session-harvester.mjs (5 ok) and audit-open-source ok.",
-  "invalidatesOn": "Any edit to scripts/cap-session-harvester.mjs.",
+  "invalidatesOn": "Any edit to scripts/setup.mjs.",
   "verificationStatus": "pending-verification",
   "nonTransferable": "Task / Session / authorization / Gate / Delivery / Outbox / PASS",
-  "summarySha256": "7ff206199544fd09b946eceb42cac0dfe169ab9107fbcdc49832e6a06f54ec42"
+  "summarySha256": "321e34f36bba6e4768a944a8fed89ef194c257b316935ab455e1009bb2d03b10"
 }
