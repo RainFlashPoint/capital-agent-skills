@@ -26,7 +26,7 @@ import { fileURLToPath } from 'node:url'
 import { readClientConfig } from './client-delivery.mjs'
 
 const PUBLIC_GIT_HOSTS = new Set(['github.com', 'gitlab.com', 'gitee.com', 'bitbucket.org'])
-const ENGINEERING_SIGNAL_RE = /(?:\.(?:java|kt|scala|go|py|ts|tsx|js|mjs|cjs|rs|cpp|sql|xml|ya?ml|sh)\b|Exception|Error:|Traceback|stack\s*trace|git\s+(?:diff|commit|status|log)|npm\s+test|mvn\s+|pytest|node\s+--test|根因|修复|报错|异常|堆栈|排查|避坑|回滚|接口|数据库|并发|事务|死循环|空指针)/i
+const ENGINEERING_SIGNAL_RE = /(?:\.(?:java|kt|scala|go|py|ts|tsx|js|mjs|cjs|rs|cpp|sql|xml|ya?ml|sh)\b|Exception|Error:|Traceback|stack\s*trace|git\s+(?:diff|commit|status|log)|npm\s+test|mvn\s+|pytest|node\s+--test|根因|修复|报错|异常|堆栈|排查|避坑|回滚|接口|数据库|并发|事务|死循环|空指针|业务口径|状态机|幂等|对账|契约|上游|下游)/i
 const MAX_SESSION_FILE_BYTES = 32 * 1024 * 1024
 const MAX_LOG_BYTES = 1024 * 1024
 const DAEMON_LABEL = 'com.capital-agent.session-harvester'
@@ -312,10 +312,11 @@ export function parseClaudeSessionJsonl(rawText = '') {
 }
 
 const ROOT_CAUSE_SCORE_RE = /(?:Exception|Error:|Traceback|根因|原因|修复|改为|解决|兜底|避坑|结论|定位到|排查|diff|patch|NullPointer|Timeout|deadlock|并发|事务|死循环|不兼容|返回码|状态码|约定|边界|契约|字段|配置)/gi
+const BUSINESS_GUIDANCE_RE = /(?:不对|不是这样|不能这么|不能直接|注意|必须|禁止|不要|别动|别改|实际上|业务上|口径|规则|约束|边界|场景|上游|下游|财务|风控|对账|幂等|状态机|老数据|历史数据|兼容|灰度|需求|资金方|渠道|为什么|因为|原则|约定|兜底|不能按|要按|应该|只能|先确认)/gi
 const ACTIVE_SESSION_DEBOUNCE_MS = 3 * 60_000
 const SESSION_RESUBMIT_MIN_GROWTH_BYTES = 20_000
 const SESSION_RESUBMIT_COOLDOWN_MS = 30 * 60_000
-const EXTRACTOR_VERSION = 4
+const EXTRACTOR_VERSION = 5
 
 export function splitSessionIntoSegments(turns = []) {
   if (!Array.isArray(turns) || turns.length < 2) return []
@@ -343,29 +344,48 @@ export function splitSessionIntoSegments(turns = []) {
 
 function scoreEngineeringTurn(turn) {
   const text = String(turn?.text || '')
-  const hits = (text.match(ROOT_CAUSE_SCORE_RE) || []).length
+  const rootHits = (text.match(ROOT_CAUSE_SCORE_RE) || []).length
+  const bizHits = (text.match(BUSINESS_GUIDANCE_RE) || []).length
   const fileHits = (text.match(/[A-Za-z0-9_./-]+\.(?:java|kt|ts|tsx|js|mjs|py|go|sql|xml)/g) || []).length
-  const roleBoost = turn?.role === 'assistant' ? 1.5 : 1
-  return (hits * 3 + Math.min(fileHits, 4) * 2) * roleBoost + (text.length >= 180 ? 1 : 0)
+  if (turn?.role === 'user') {
+    // Prioritize human developer corrections, business boundaries, and domain guidance over raw code logs
+    const base = bizHits * 5 + rootHits * 2.5 + Math.min(fileHits, 3) * 1.5
+    const lengthBonus = text.length >= 40 ? 2 : 0
+    return base * 2.2 + lengthBonus
+  }
+  return (rootHits * 3 + bizHits * 1.5 + Math.min(fileHits, 4) * 2) + (text.length >= 180 ? 1 : 0)
 }
 
 export function buildEngineeringExcerpt(turns = [], maxChars = 9000) {
   if (!Array.isArray(turns) || turns.length < 2) return null
-  // Preserve opening problem (first 2), top signal-dense middle turns (root cause & fix), and final wrap-up (last 4)
+  // Preserve opening problem (first 2), dedicated human business-guidance/correction turns,
+  // top technical root-cause turns, and final wrap-up (last 4).
   let selected
   if (turns.length <= 14) {
     selected = turns
   } else {
     const keepIdx = new Set([0, 1, turns.length - 4, turns.length - 3, turns.length - 2, turns.length - 1])
-    const middleScored = []
+    const userMiddle = []
+    const assistantMiddle = []
     for (let i = 2; i < turns.length - 4; i += 1) {
-      middleScored.push({ idx: i, score: scoreEngineeringTurn(turns[i]) })
+      const entry = { idx: i, score: scoreEngineeringTurn(turns[i]) }
+      if (turns[i]?.role === 'user') userMiddle.push(entry)
+      else assistantMiddle.push(entry)
     }
-    middleScored.sort((a, b) => b.score - a.score || b.idx - a.idx)
-    for (const item of middleScored.slice(0, 8)) {
+    userMiddle.sort((a, b) => b.score - a.score || b.idx - a.idx)
+    assistantMiddle.sort((a, b) => b.score - a.score || b.idx - a.idx)
+
+    // 1) First reserve up to 6 highest-signal human developer guidance/correction turns (+ AI's immediate reply)
+    for (const item of userMiddle.slice(0, 6)) {
       keepIdx.add(item.idx)
-      // Also include the preceding user prompt for context when an assistant diagnosis turn scores high
-      if (item.idx > 2 && turns[item.idx]?.role === 'assistant' && turns[item.idx - 1]?.role === 'user') {
+      if (item.idx + 1 < turns.length - 4 && turns[item.idx + 1]?.role === 'assistant') {
+        keepIdx.add(item.idx + 1)
+      }
+    }
+    // 2) Then include up to 4 highest-signal technical root-cause/fix AI turns (+ preceding human prompt)
+    for (const item of assistantMiddle.slice(0, 4)) {
+      keepIdx.add(item.idx)
+      if (item.idx > 2 && turns[item.idx - 1]?.role === 'user') {
         keepIdx.add(item.idx - 1)
       }
     }
@@ -380,13 +400,13 @@ export function buildEngineeringExcerpt(turns = [], maxChars = 9000) {
       prev = idx
     }
   }
-  const formatted = selected.map(t => `[${t.role === 'user' ? '研发提问' : 'AI 结论'}]\n${t.text}`).join('\n\n')
+  const formatted = selected.map(t => `[${t.role === 'user' ? '研发原话 / 业务指引' : 'AI 排查与回应'}]\n${t.text}`).join('\n\n')
   const redacted = redactLocalText(formatted)
   if (redacted.length < 160) return null
   if (!ENGINEERING_SIGNAL_RE.test(redacted)) return null
   const fileMatches = [...new Set((redacted.match(/[A-Za-z0-9_./-]+\.(?:java|kt|ts|tsx|js|mjs|py|go|sql|xml)/g) || []).slice(0, 15))]
   const trimmed = redacted.length > maxChars
-    ? `${redacted.slice(0, Math.floor(maxChars * 0.45))}\n...\n${redacted.slice(redacted.length - Math.floor(maxChars * 0.54))}`
+    ? `${redacted.slice(0, Math.floor(maxChars * 0.55))}\n...\n${redacted.slice(redacted.length - Math.floor(maxChars * 0.44))}`
     : redacted
   return { excerpt: trimmed, changedFilesHint: fileMatches }
 }
@@ -985,7 +1005,7 @@ function rotateLogIfLarge() {
   } catch {}
 }
 
-const HARVESTER_VERSION_BASE = 'harvester/1.7'
+const HARVESTER_VERSION_BASE = 'harvester/1.8'
 let cachedClientVersion = ''
 
 function getHarvesterClientVersion() {

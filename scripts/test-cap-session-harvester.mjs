@@ -110,3 +110,24 @@ test('splitSessionIntoSegments splits mega-sessions by 30m idle gap or 24 turns 
   assert.equal(m?.repoSlug, 'svc-order')
   assert.equal(matchWhitelistRepoFromExcerpt('Chatting about lunch and weekend plans.', wl), null)
 })
+
+test('buildEngineeringExcerpt prioritizes human business-boundary and correction guidance turns', () => {
+  const turns = [
+    { role: 'user', text: '帮我改一下 OrderCancelService.java 的取消逻辑' },
+    { role: 'assistant', text: '我先看下 OrderCancelService.java 的现有实现' },
+  ]
+  for (let i = 0; i < 16; i += 1) {
+    turns.push({ role: 'user', text: `继续看看第 ${i} 步` })
+    turns.push({ role: 'assistant', text: `Checked file OrderCancelService.java line ${i * 10} without stack error` })
+  }
+  // Insert a critical human business-boundary correction in the middle (no filename, no stack trace)
+  turns.splice(10, 0,
+    { role: 'user', text: '不对，业务上不能直接释放额度！财务对账依赖取消中间态，必须等上游资金方确认回执后才能异步释放，老数据要保持兼容。' },
+    { role: 'assistant', text: '明白，已调整方案：先落中间态，等回调确认后再释放额度。' },
+  )
+  const built = buildEngineeringExcerpt(turns, 9000)
+  assert.ok(built)
+  assert.match(built.excerpt, /研发原话 \/ 业务指引/)
+  assert.match(built.excerpt, /业务上不能直接释放额度/)
+  assert.match(built.excerpt, /财务对账依赖取消中间态/)
+})
