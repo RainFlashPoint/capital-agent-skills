@@ -56,3 +56,17 @@ test('parseCodexSessionJsonl skips internal guardian approval subagent sessions'
   assert.equal(parsed.isInternalSubagent, true)
   assert.equal(parsed.turns.length, 0)
 })
+
+test('buildEngineeringExcerpt preserves high-signal middle root-cause turns in long sessions', () => {
+  const turns = [
+    { role: 'user', text: 'Investigate API 415 failure in OrderController.java' },
+    { role: 'assistant', text: 'Checking controller annotations and request content-type.' },
+  ]
+  for (let i = 0; i < 6; i += 1) turns.push({ role: 'assistant', text: `Routine step ${i}: checking branch list.` })
+  turns.push({ role: 'user', text: 'Why is HttpMediaTypeNotSupportedException thrown on POST?' })
+  turns.push({ role: 'assistant', text: '根因定位：OrderController.java 缺少 consumes=application/json 兼容，且网关转发丢失 charset。修复：改为显式支持 APPLICATION_JSON_VALUE 并补充单测验证。' })
+  for (let i = 0; i < 10; i += 1) turns.push({ role: 'assistant', text: `Wrap-up turn ${i}: git push and PR status checked, all green.` })
+  const res = buildEngineeringExcerpt(turns, 9000)
+  assert.ok(res && res.excerpt.includes('HttpMediaTypeNotSupportedException'))
+  assert.ok(res.excerpt.includes('根因定位'))
+})
