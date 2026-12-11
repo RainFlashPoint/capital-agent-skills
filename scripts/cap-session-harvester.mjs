@@ -244,6 +244,7 @@ export async function runHarvesterOnce({
   userKey = '',
   lookbackDays = 14,
   maxPerPass = 5,
+  forceRescan = false,
   fetchImpl = fetch,
 } = {}) {
   const cfg = await readClientConfig(homeDir)
@@ -295,7 +296,7 @@ export async function runHarvesterOnce({
   for (const src of sources) {
     if (summary.submitted >= maxPerPass) break
     const prev = state.files[src.path]
-    if (prev && prev.mtimeMs === src.mtimeMs && prev.size === src.size) {
+    if (!forceRescan && prev && prev.mtimeMs === src.mtimeMs && prev.size === src.size) {
       summary.skippedUnchanged += 1
       continue
     }
@@ -504,6 +505,58 @@ function rotateLogIfLarge() {
   } catch {}
 }
 
+async function pollAndExecuteRemoteCommand({
+  homeDir = homedir(),
+  serverUrl = '',
+  userKey = '',
+  fetchImpl = fetch,
+} = {}) {
+  const cfg = await readClientConfig(homeDir)
+  const resolvedServer = String(serverUrl || process.env.CAPITAL_AGENT_SERVER_URL || cfg.CAPITAL_AGENT_SERVER_URL || '').trim().replace(/\/+$/, '')
+  const resolvedKey = String(userKey || process.env.CAPITAL_AGENT_USER_KEY || cfg.CAPITAL_AGENT_USER_KEY || '').trim()
+  const mode = String(process.env.CAPITAL_AGENT_MODE || cfg.CAPITAL_AGENT_MODE || '').trim().toLowerCase()
+  if (mode === 'local' || !resolvedServer || !resolvedKey) return null
+  const machineName = String(hostname() || 'unknown-host').trim()
+
+  const pollRes = await fetchImpl(
+    `${resolvedServer}/api/experience/harvester/commands/poll?machine_name=${encodeURIComponent(machineName)}`,
+    { headers: { 'x-user-key': resolvedKey, accept: 'application/json' }, signal: AbortSignal.timeout(10_000) },
+  ).catch(() => null)
+  if (!pollRes || !pollRes.ok) return null
+  const pollJson = await pollRes.json().catch(() => null)
+  const cmd = pollJson?.data?.command
+  if (!cmd || cmd.action !== 'collect_now' || !cmd.id) return null
+
+  const cmdLookback = Math.max(1, Math.min(90, Number(cmd.params?.lookback_days || 14)))
+  const cmdMax = Math.max(1, Math.min(20, Number(cmd.params?.max_per_pass || 10)))
+  const cmdForce = cmd.params?.force_rescan === true
+  let runStatus = 'completed'
+  let runResult = {}
+  try {
+    runResult = await runHarvesterOnce({
+      homeDir,
+      serverUrl: resolvedServer,
+      userKey: resolvedKey,
+      lookbackDays: cmdLookback,
+      maxPerPass: cmdMax,
+      forceRescan: cmdForce,
+      fetchImpl,
+    })
+    if (!runResult?.ok) runStatus = 'failed'
+  } catch (err) {
+    runStatus = 'failed'
+    runResult = { ok: false, error: String(err?.message || err).slice(0, 200) }
+  }
+
+  await fetchImpl(`${resolvedServer}/api/experience/harvester/commands/${encodeURIComponent(cmd.id)}/ack`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-user-key': resolvedKey },
+    body: JSON.stringify({ machine_name: machineName, status: runStatus, result: runResult }),
+    signal: AbortSignal.timeout(10_000),
+  }).catch(() => {})
+  return { commandId: cmd.id, status: runStatus, result: runResult }
+}
+
 async function main() {
   const argv = process.argv.slice(2)
   const has = k => argv.includes(`--${k}`)
@@ -520,6 +573,7 @@ async function main() {
   if (has('uninstall-daemon')) return manageMacDaemon('uninstall')
   if (has('status')) return manageMacDaemon('status', { serverUrl })
 
+  const pollStepMs = 20_000
   do {
     rotateLogIfLarge()
     try {
@@ -529,7 +583,17 @@ async function main() {
       console.error(JSON.stringify({ at: new Date().toISOString(), ok: false, error: String(err?.message || err).slice(0, 200) }))
     }
     if (!has('watch')) break
-    await new Promise(r => setTimeout(r, intervalMs))
+    // Between full scheduled scans, poll every 20s for admin-triggered collect_now commands
+    let waited = 0
+    while (waited < intervalMs) {
+      const step = Math.min(pollStepMs, intervalMs - waited)
+      await new Promise(r => setTimeout(r, step))
+      waited += step
+      const executed = await pollAndExecuteRemoteCommand({ serverUrl }).catch(() => null)
+      if (executed) {
+        console.log(JSON.stringify({ at: new Date().toISOString(), remoteCommand: executed }))
+      }
+    }
   } while (true)
 }
 
