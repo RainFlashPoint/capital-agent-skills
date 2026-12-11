@@ -142,6 +142,37 @@ export function matchBestWhitelistedSubrepo(candidates = [], excerpt = '') {
   return bestScore > 0 ? best : null
 }
 
+export function matchWhitelistRepoFromExcerpt(excerpt = '', whitelist = {}) {
+  const text = String(excerpt || '')
+  const allowedPaths = Array.isArray(whitelist?.allowed_repo_paths) ? whitelist.allowed_repo_paths : []
+  if (!text || allowedPaths.length === 0) return null
+  const GENERIC_SLUGS = new Set(['test', 'tests', 'demo', 'docs', 'main', 'master', 'core', 'common', 'utils', 'tools', 'admin', 'server', 'client', 'mobile', 'android', 'ios'])
+  let best = null
+  let bestScore = 0
+  for (const rawPath of allowedPaths) {
+    const clean = String(rawPath || '').trim().toLowerCase()
+    const slashIdx = clean.indexOf('/')
+    if (slashIdx <= 0) continue
+    const host = clean.slice(0, slashIdx)
+    const repoPath = clean.slice(slashIdx + 1)
+    const repoSlug = repoPath.split('/').pop() || ''
+    if (!repoSlug || repoSlug.length < 3 || GENERIC_SLUGS.has(repoSlug)) continue
+    let score = 0
+    if (repoPath.includes('/') && text.toLowerCase().includes(repoPath)) score += 8
+    const esc = escapeRegExp(repoSlug)
+    const pathHits = (text.match(new RegExp(`(?:^|[^A-Za-z0-9_-])${esc}[\\\\/]|[\\\\/]${esc}(?:[\\\\/]|$|[^A-Za-z0-9_-])`, 'gi')) || []).length
+    const wordHits = repoSlug.length >= 4
+      ? (text.match(new RegExp(`(?:^|[^A-Za-z0-9_-])${esc}(?:$|[^A-Za-z0-9_-])`, 'gi')) || []).length
+      : 0
+    score += pathHits * 4 + wordHits
+    if (score > bestScore) {
+      bestScore = score
+      best = { host, path: repoPath, canonical: `https://${host}/${repoPath}`, repoSlug }
+    }
+  }
+  return bestScore >= 4 ? best : null
+}
+
 function listWorkspaceWhitelistedRepos(workspaceDir, whitelist, gitCache, workspaceCache) {
   const key = String(workspaceDir || '').trim()
   if (!key) return []
@@ -248,7 +279,8 @@ export function parseCodexSessionJsonl(rawText = '') {
       if (p.role === 'assistant' && p.channel && p.channel !== 'final') continue
       const text = extractTextFromContent(p.content)
       if (!text || CODEX_NOISE_TURN_RE.test(text)) continue
-      turns.push({ role: p.role, text: text.slice(0, 2000) })
+      const ts = row?.timestamp ? (Date.parse(row.timestamp) || 0) : 0
+      turns.push({ role: p.role, text: text.slice(0, 2000), ts })
     }
   }
   return { clientType: 'codex', cwd, commitSha, repoUrl, branch, occurredAt: lastTimestamp, isInternalSubagent, turns }
@@ -273,16 +305,41 @@ export function parseClaudeSessionJsonl(rawText = '') {
     const content = row?.message?.content ?? row?.content
     const text = extractTextFromContent(content)
     if (!text) continue
-    turns.push({ role, text: text.slice(0, 2000) })
+    const ts = row?.timestamp ? (Date.parse(row.timestamp) || 0) : 0
+    turns.push({ role, text: text.slice(0, 2000), ts })
   }
   return { clientType: 'claude', cwd, commitSha: '', occurredAt: lastTimestamp, turns }
 }
 
-const ROOT_CAUSE_SCORE_RE = /(?:Exception|Error:|Traceback|根因|原因|修复|改为|解决|兜底|避坑|结论|定位到|排查|diff|patch|NullPointer|Timeout|deadlock|并发|事务|死循环|不兼容|返回码|状态码)/gi
+const ROOT_CAUSE_SCORE_RE = /(?:Exception|Error:|Traceback|根因|原因|修复|改为|解决|兜底|避坑|结论|定位到|排查|diff|patch|NullPointer|Timeout|deadlock|并发|事务|死循环|不兼容|返回码|状态码|约定|边界|契约|字段|配置)/gi
 const ACTIVE_SESSION_DEBOUNCE_MS = 3 * 60_000
 const SESSION_RESUBMIT_MIN_GROWTH_BYTES = 20_000
 const SESSION_RESUBMIT_COOLDOWN_MS = 30 * 60_000
-const EXTRACTOR_VERSION = 3
+const EXTRACTOR_VERSION = 4
+
+export function splitSessionIntoSegments(turns = []) {
+  if (!Array.isArray(turns) || turns.length < 2) return []
+  if (turns.length <= 26) return [{ index: 0, turns }]
+  const segments = []
+  let current = []
+  let prevTs = 0
+  for (const turn of turns) {
+    const ts = Number(turn?.ts || 0)
+    const timeBreak = current.length >= 6 && prevTs > 0 && ts > 0 && (ts - prevTs) >= 30 * 60_000
+    const sizeBreak = current.length >= 24 && turn?.role === 'user'
+    if (timeBreak || sizeBreak) {
+      segments.push({ index: segments.length, turns: current })
+      current = []
+    }
+    current.push(turn)
+    if (ts > 0) prevTs = ts
+  }
+  if (current.length >= 2) {
+    segments.push({ index: segments.length, turns: current })
+  }
+  // Keep up to the latest 5 segments of a mega-session (most recent first for submission priority)
+  return segments.slice(-5).reverse()
+}
 
 function scoreEngineeringTurn(turn) {
   const text = String(turn?.text || '')
@@ -462,20 +519,21 @@ export async function runHarvesterOnce({
       })
     }
     const prev = state.files[src.path]
-    // Re-evaluate once if a session was previously skipped under an older extractor (v1->v2 middle-turn, v2->v3 parent-workspace multi-repo)
+    // Re-evaluate once if a session was previously skipped under an older extractor
+    // (v1->v2 middle-turn, v2->v3 parent-workspace, v3->v4 mega-session slicing + excerpt whitelist repo match)
     const prevVer = Number(prev?.extractorVersion || 1)
     const needsExtractorUpgrade = Boolean(
       prev && (
         (prev.status === 'skipped_low_value' && prevVer < 2)
-        || (prev.status === 'not_git_repo' && prevVer < EXTRACTOR_VERSION)
+        || (['not_git_repo', 'outside_whitelist'].includes(prev.status) && prevVer < EXTRACTOR_VERSION)
       ),
     )
     if (!forceRescan && !needsExtractorUpgrade && prev && prev.mtimeMs === src.mtimeMs && prev.size === src.size) {
       summary.skippedUnchanged += 1
       continue
     }
-    // Avoid re-distilling the same session file on small follow-up messages after it was already evaluated
-    if (!forceRescan && !needsExtractorUpgrade && prev && ['recorded', 'skipped_low_value', 'duplicate'].includes(prev.status)) {
+    // Avoid re-distilling single-segment sessions on tiny follow-ups; mega-sessions still enter per-segment check
+    if (!forceRescan && !needsExtractorUpgrade && prev && !prev.segmented && ['recorded', 'skipped_low_value', 'duplicate'].includes(prev.status)) {
       const growth = Math.max(0, src.size - Number(prev.size || 0))
       const sinceLast = Date.now() - Number(prev.submittedAt || 0)
       if (growth < SESSION_RESUBMIT_MIN_GROWTH_BYTES || sinceLast < SESSION_RESUBMIT_COOLDOWN_MS) {
@@ -495,30 +553,54 @@ export async function runHarvesterOnce({
     const parsed = src.kind === 'codex' ? parseCodexSessionJsonl(raw) : parseClaudeSessionJsonl(raw)
     if (parsed.isInternalSubagent || !parsed.cwd) {
       summary.skippedNonDev += 1
-      state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: parsed.isInternalSubagent ? 'internal_subagent' : 'no_cwd' }
+      state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: parsed.isInternalSubagent ? 'internal_subagent' : 'no_cwd', extractorVersion: EXTRACTOR_VERSION }
       continue
     }
 
-    // Avoid unnecessary filesystem access under macOS TCC-protected folders (Desktop/Documents/Downloads):
-    // 1) Prefer repository_url already recorded in Codex session_meta (zero disk access on cwd).
-    // 2) Skip bare home/Desktop/Documents/Downloads cwds and non-engineering chats before touching cwd.
-    let gitInfo = null
-    let originUrl = String(parsed.repoUrl || '').trim()
-    const built = buildEngineeringExcerpt(parsed.turns, maxExcerptChars)
-    if (!originUrl) {
-      if (isBareProtectedMacDir(parsed.cwd, homeDir)) {
-        summary.skippedOutsideWhitelist += 1
-        state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: 'not_git_repo', extractorVersion: EXTRACTOR_VERSION }
+    const segments = splitSessionIntoSegments(parsed.turns)
+    if (segments.length === 0) {
+      summary.skippedNonDev += 1
+      state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: 'no_engineering_signal', extractorVersion: EXTRACTOR_VERSION }
+      continue
+    }
+
+    const isMegaSession = segments.length > 1
+    let fileAnySubmitted = false
+    let fileAnyAllowed = false
+    let fileAnySignal = false
+    let fileLastStatus = ''
+    let fileLastDocId = ''
+    let baseGitInfo = null
+    let baseOriginUrl = String(parsed.repoUrl || '').trim()
+    let baseChecked = false
+
+    for (const seg of segments) {
+      if (summary.submitted >= maxPerPass) break
+      const segKey = isMegaSession ? `${src.path}#seg:${seg.index}` : src.path
+      const segPrev = isMegaSession ? state.files[segKey] : prev
+      if (isMegaSession && !forceRescan && segPrev && ['recorded', 'skipped_low_value', 'duplicate'].includes(segPrev.status) && segPrev.turnCount === seg.turns.length) {
         continue
       }
-      if (!built) {
-        summary.skippedNonDev += 1
-        state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: 'no_engineering_signal', extractorVersion: EXTRACTOR_VERSION }
-        continue
+      const built = buildEngineeringExcerpt(seg.turns, maxExcerptChars)
+      if (!built) continue
+      fileAnySignal = true
+
+      // Resolve repo identity per segment:
+      // 1) Explicit repo mention in excerpt (handles cross-repo work inside mega-sessions & arbitrary parent dirs with zero disk access)
+      // 2) session_meta.git.repository_url -> inspectGitRepo(cwd) -> 1-level whitelisted child repos
+      let gitInfo = baseGitInfo
+      let originUrl = baseOriginUrl
+      const excerptMatched = matchWhitelistRepoFromExcerpt(built.excerpt, whitelist)
+      if (!originUrl && !baseChecked) {
+        baseChecked = true
+        if (!isBareProtectedMacDir(parsed.cwd, homeDir)) {
+          baseGitInfo = inspectGitRepo(parsed.cwd, gitCache)
+          baseOriginUrl = baseGitInfo?.origin || ''
+          gitInfo = baseGitInfo
+          originUrl = baseOriginUrl
+        }
       }
-      gitInfo = inspectGitRepo(parsed.cwd, gitCache)
-      originUrl = gitInfo?.origin || ''
-      if (!originUrl) {
+      if (!originUrl && !isBareProtectedMacDir(parsed.cwd, homeDir)) {
         const subRepos = listWorkspaceWhitelistedRepos(parsed.cwd, whitelist, gitCache, workspaceCache)
         const matchedSub = matchBestWhitelistedSubrepo(subRepos, built.excerpt)
         if (matchedSub?.gitInfo?.origin) {
@@ -526,85 +608,109 @@ export async function runHarvesterOnce({
           originUrl = matchedSub.gitInfo.origin
         }
       }
-    }
-    if (!originUrl) {
-      summary.skippedOutsideWhitelist += 1
-      state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: 'not_git_repo', extractorVersion: EXTRACTOR_VERSION }
-      continue
-    }
-
-    const allowed = isRepoAllowed(originUrl, whitelist)
-    if (!allowed.allowed) {
-      summary.skippedOutsideWhitelist += 1
-      state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: 'outside_whitelist' }
-      continue
-    }
-
-    if (!built) {
-      summary.skippedNonDev += 1
-      state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: 'no_engineering_signal' }
-      continue
-    }
-
-    const sourceHash = createHash('sha256')
-      .update(`v${EXTRACTOR_VERSION}|${parsed.clientType}|${allowed.locator.canonical}|${src.path}|${src.size}|${built.excerpt.length}|${built.excerpt.slice(-500)}`)
-      .digest('hex')
-
-    const projectSlug = allowed.locator.path.split('/').pop() || ''
-    summary.submitted += 1
-    lastProgressPushAt = Date.now()
-    await emitProgress({
-      percent: computeScanPercent(),
-      stage: 'distilling',
-      current: processedSources,
-      total: totalSources,
-      scanned: summary.scanned,
-      submitted: summary.submitted,
-      recorded: summary.recorded,
-      skippedUnchanged: summary.skippedUnchanged,
-      message: `正在模型提炼 ${projectSlug || '研发会话'}（第 ${summary.submitted}/${maxPerPass} 条）...`,
-    })
-    try {
-      const postRes = await fetchImpl(`${resolvedServer}/api/experience/harvester/distill-and-record`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-user-key': resolvedKey,
-        },
-        body: JSON.stringify({
-          source_hash: sourceHash,
-          source_kind: 'local_session',
-          client_type: parsed.clientType,
-          repo_url: allowed.locator.canonical,
-          project_key: projectSlug,
-          commit_sha: parsed.commitSha || gitInfo?.head || '',
-          branch: parsed.branch || gitInfo?.branch || '',
-          machine_name: machineName,
-          machine_platform: machinePlatform,
-          excerpt: built.excerpt,
-          changed_files: built.changedFilesHint,
-          occurred_at: parsed.occurredAt || new Date(src.mtimeMs).toISOString(),
-        }),
-        signal: AbortSignal.timeout(45_000),
-      })
-      const postJson = await postRes.json().catch(() => ({}))
-      const st = String(postJson?.data?.status || '')
-      if (postRes.ok && postJson?.code === 0 && postJson?.data?.ok !== false && st !== 'record_failed') {
-        if (st === 'recorded') summary.recorded += 1
-        else summary.skippedLowValue += 1
-        state.files[src.path] = {
-          mtimeMs: src.mtimeMs,
-          size: src.size,
-          status: st || 'done',
-          docId: postJson?.data?.docId || '',
-          submittedAt: Date.now(),
-          extractorVersion: EXTRACTOR_VERSION,
+      if (!originUrl && excerptMatched?.canonical) {
+        originUrl = excerptMatched.canonical
+        gitInfo = null
+      } else if (isMegaSession && excerptMatched?.canonical && originUrl) {
+        // In mega-sessions spanning multiple repos, attribute each segment to the specific whitelisted repo discussed in that segment
+        const baseLoc = parseGitRemoteLocator(originUrl)
+        if (!baseLoc || baseLoc.canonical !== excerptMatched.canonical) {
+          originUrl = excerptMatched.canonical
+          gitInfo = null
         }
-      } else {
+      }
+      if (!originUrl) continue
+
+      const allowed = isRepoAllowed(originUrl, whitelist)
+      if (!allowed.allowed) continue
+      fileAnyAllowed = true
+
+      const segTail = built.excerpt.slice(-500)
+      const sourceHash = createHash('sha256')
+        .update(`v${EXTRACTOR_VERSION}|${parsed.clientType}|${allowed.locator.canonical}|${segKey}|${seg.turns.length}|${built.excerpt.length}|${segTail}`)
+        .digest('hex')
+
+      const projectSlug = allowed.locator.path.split('/').pop() || ''
+      summary.submitted += 1
+      fileAnySubmitted = true
+      lastProgressPushAt = Date.now()
+      await emitProgress({
+        percent: computeScanPercent(),
+        stage: 'distilling',
+        current: processedSources,
+        total: totalSources,
+        scanned: summary.scanned,
+        submitted: summary.submitted,
+        recorded: summary.recorded,
+        skippedUnchanged: summary.skippedUnchanged,
+        message: `正在模型提炼 ${projectSlug || '研发会话'}${isMegaSession ? `（片段 ${seg.index + 1}）` : ''}（第 ${summary.submitted}/${maxPerPass} 条）...`,
+      })
+      try {
+        const segOccurred = seg.turns[seg.turns.length - 1]?.ts
+          ? new Date(seg.turns[seg.turns.length - 1].ts).toISOString()
+          : (parsed.occurredAt || new Date(src.mtimeMs).toISOString())
+        const postRes = await fetchImpl(`${resolvedServer}/api/experience/harvester/distill-and-record`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-user-key': resolvedKey,
+          },
+          body: JSON.stringify({
+            source_hash: sourceHash,
+            source_kind: 'local_session',
+            client_type: parsed.clientType,
+            repo_url: allowed.locator.canonical,
+            project_key: projectSlug,
+            commit_sha: (gitInfo?.origin === originUrl ? (parsed.commitSha || gitInfo?.head || '') : (parsed.repoUrl === originUrl ? parsed.commitSha : '')) || '',
+            branch: (gitInfo?.origin === originUrl ? (parsed.branch || gitInfo?.branch || '') : '') || '',
+            machine_name: machineName,
+            machine_platform: machinePlatform,
+            excerpt: built.excerpt,
+            changed_files: built.changedFilesHint,
+            occurred_at: segOccurred,
+          }),
+          signal: AbortSignal.timeout(45_000),
+        })
+        const postJson = await postRes.json().catch(() => ({}))
+        const st = String(postJson?.data?.status || '')
+        if (postRes.ok && postJson?.code === 0 && postJson?.data?.ok !== false && st !== 'record_failed') {
+          if (st === 'recorded') summary.recorded += 1
+          else summary.skippedLowValue += 1
+          fileLastStatus = st || 'done'
+          fileLastDocId = postJson?.data?.docId || fileLastDocId
+          state.files[segKey] = {
+            mtimeMs: src.mtimeMs,
+            size: src.size,
+            turnCount: seg.turns.length,
+            status: st || 'done',
+            docId: postJson?.data?.docId || '',
+            submittedAt: Date.now(),
+            extractorVersion: EXTRACTOR_VERSION,
+          }
+        } else {
+          summary.errors += 1
+        }
+      } catch {
         summary.errors += 1
       }
-    } catch {
-      summary.errors += 1
+    }
+
+    if (!fileAnySignal) {
+      summary.skippedNonDev += 1
+      state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: 'no_engineering_signal', extractorVersion: EXTRACTOR_VERSION }
+    } else if (!fileAnyAllowed) {
+      summary.skippedOutsideWhitelist += 1
+      state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: baseOriginUrl ? 'outside_whitelist' : 'not_git_repo', extractorVersion: EXTRACTOR_VERSION }
+    } else if (isMegaSession) {
+      state.files[src.path] = {
+        mtimeMs: src.mtimeMs,
+        size: src.size,
+        segmented: true,
+        status: fileLastStatus || (fileAnySubmitted ? 'done' : (prev?.status || 'done')),
+        docId: fileLastDocId || prev?.docId || '',
+        submittedAt: Date.now(),
+        extractorVersion: EXTRACTOR_VERSION,
+      }
     }
   }
 
@@ -618,7 +724,7 @@ export async function runHarvesterOnce({
     body: JSON.stringify({
       machine_name: machineName,
       machine_platform: machinePlatform,
-      client_version: 'harvester/1.5',
+      client_version: 'harvester/1.6',
       server_url: resolvedServer,
       summary: {
         scanned: summary.scanned,
@@ -906,7 +1012,7 @@ async function pollAndExecuteRemoteCommand({
   const machinePlatform = String(platform() || '').trim()
 
   const pollRes = await fetchImpl(
-    `${resolvedServer}/api/experience/harvester/commands/poll?machine_name=${encodeURIComponent(machineName)}&platform=${encodeURIComponent(machinePlatform)}&client_version=${encodeURIComponent('harvester/1.5')}`,
+    `${resolvedServer}/api/experience/harvester/commands/poll?machine_name=${encodeURIComponent(machineName)}&platform=${encodeURIComponent(machinePlatform)}&client_version=${encodeURIComponent('harvester/1.6')}`,
     { headers: { 'x-user-key': resolvedKey, accept: 'application/json' }, signal: AbortSignal.timeout(10_000) },
   ).catch(() => null)
   if (!pollRes || !pollRes.ok) return null

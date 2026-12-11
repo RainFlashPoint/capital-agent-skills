@@ -4,10 +4,12 @@ import {
   buildEngineeringExcerpt,
   isRepoAllowed,
   matchBestWhitelistedSubrepo,
+  matchWhitelistRepoFromExcerpt,
   parseClaudeSessionJsonl,
   parseCodexSessionJsonl,
   parseGitRemoteLocator,
   redactLocalText,
+  splitSessionIntoSegments,
 } from './cap-session-harvester.mjs'
 
 test('whitelist enforces enterprise hosts and exact public repos without hardcoding', () => {
@@ -83,4 +85,28 @@ test('matchBestWhitelistedSubrepo attributes multi-repo parent workspace session
   )
   assert.equal(picked?.repoSlug, 'svc-beta')
   assert.equal(matchBestWhitelistedSubrepo(candidates, 'General discussion about unrelated personal notes.'), null)
+})
+
+test('splitSessionIntoSegments splits mega-sessions by 30m idle gap or 24 turns and matches whitelisted repo from excerpt', () => {
+  const baseTs = Date.parse('2026-12-10T02:00:00Z')
+  const turns = []
+  for (let i = 0; i < 16; i += 1) {
+    turns.push({ role: i % 2 === 0 ? 'user' : 'assistant', text: `Task A turn ${i} in svc-pay/PayService.java`, ts: baseTs + i * 60_000 })
+  }
+  // 2 hours later, same mega-session switches to another task/repo
+  for (let i = 0; i < 16; i += 1) {
+    turns.push({ role: i % 2 === 0 ? 'user' : 'assistant', text: `Task B turn ${i} in svc-order/OrderJob.java`, ts: baseTs + 3 * 3600_000 + i * 60_000 })
+  }
+  const segs = splitSessionIntoSegments(turns)
+  assert.equal(segs.length, 2)
+  assert.equal(segs[0].index, 1) // newest first
+  assert.equal(segs[1].index, 0)
+
+  const wl = {
+    allowed_hosts: ['git.corp.example'],
+    allowed_repo_paths: ['git.corp.example/fin/svc-pay', 'git.corp.example/fin/svc-order'],
+  }
+  const m = matchWhitelistRepoFromExcerpt('Fixed deadlock in svc-order/src/OrderJob.java when retrying callback.', wl)
+  assert.equal(m?.repoSlug, 'svc-order')
+  assert.equal(matchWhitelistRepoFromExcerpt('Chatting about lunch and weekend plans.', wl), null)
 })
