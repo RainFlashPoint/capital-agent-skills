@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {
   buildEngineeringExcerpt,
   isRepoAllowed,
+  matchBestWhitelistedSubrepo,
   parseClaudeSessionJsonl,
   parseCodexSessionJsonl,
   parseGitRemoteLocator,
@@ -69,4 +70,17 @@ test('buildEngineeringExcerpt preserves high-signal middle root-cause turns in l
   const res = buildEngineeringExcerpt(turns, 9000)
   assert.ok(res && res.excerpt.includes('HttpMediaTypeNotSupportedException'))
   assert.ok(res.excerpt.includes('根因定位'))
+})
+
+test('matchBestWhitelistedSubrepo attributes multi-repo parent workspace session to the most-referenced whitelisted repo', () => {
+  const candidates = [
+    { dirName: 'svc-alpha', repoSlug: 'svc-alpha', gitInfo: { origin: 'https://git.corp.example/team/svc-alpha' } },
+    { dirName: 'svc-beta', repoSlug: 'svc-beta', gitInfo: { origin: 'https://git.corp.example/team/svc-beta' } },
+  ]
+  const picked = matchBestWhitelistedSubrepo(
+    candidates,
+    'Investigated timeout in svc-beta/src/PaymentClient.java caused by svc-beta retry loop after calling svc-alpha.',
+  )
+  assert.equal(picked?.repoSlug, 'svc-beta')
+  assert.equal(matchBestWhitelistedSubrepo(candidates, 'General discussion about unrelated personal notes.'), null)
 })
