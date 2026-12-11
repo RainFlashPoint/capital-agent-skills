@@ -47,7 +47,7 @@ L1/L2 无风险时只加载必要 reference 和当前阶段 Skill。L3/L4、安�
 
 ## 3. 状态分流
 
-- `mode=session_root_blocked`：停止读取错误仓并回到锁定仓；跨项目按 `cross-project-handoff.md` 审阅 handoff 后运行 `cap-session-root.mjs switch`，同项目 worktree 使用新会话。
+- `mode=session_root_blocked`：若属于误入错误目录则回到锁定仓；若用户本轮明确要查看或修改另一仓库/worktree，无需强迫重开会话或手写交接摘要，直接运行 `scripts/cap-session-root.mjs switch <原仓> <目标仓> --quick` 轻量切至目标仓（各仓独立维护 `.cap/STATE.md` 与 Task，绝不串台）并简短提示已切换；仅在需要正式跨项目交接审计时才按 `cross-project-handoff.md` 附带 `--handoff`。
 - `mode=boundary_blocked`：停止研发；`done` 先严格 Retire，未完成态才可切换。tracked `.cap` 默认阻断，用户授权后方可用 `cap-task-state-switch.mjs --migrate-tracked-active` 原子迁移。
 - `mode=restart_required`：团队配置存在但会话无 MCP。可选启动只保证能聊天；每个新研发任务仍检查 MCP 并尝试团队握手。让用户选择重启，或明确“本次本地继续”后以 `--allow-local-once` 重跑；禁止静默降级。
 - `mode=local_explicit` / `mode=local_fallback_explicit`：只做本地证据，不写平台 Task/Experience/Delivery/Gate/Outbox，只能称本地 PASS。后者绑定运行会话 + 分支 + Task，新会话或 MCP 加载后失效。

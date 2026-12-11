@@ -1,20 +1,24 @@
 {
   "schema": "cap-team-handoff/v1",
   "repository": "remote:github.com/RainFlashPoint/capital-agent-skills",
-  "branch": "feat/harvester-parent-workspace-multirepo",
-  "baseCommit": "8c3aa4fbaf6085d56f1ae814d4c1f0536c8b9177",
-  "sourceCommit": "c6827854f943fb27d3d3171a0896fbfd0571e249",
-  "sourceTree": "57d23629e8e05ba9b870caa49c263764b3300641",
+  "branch": "feat/flywheel-megasession-and-quick-switch",
+  "baseCommit": "1cd8f9e29573ace017de674518521560525168ed",
+  "sourceCommit": "85f741e749a395d3cdfaa1c8f946c5906807643e",
+  "sourceTree": "3b618154794ea97db84a1ca4b69227d4ddb61fb5",
   "changedFiles": [
     "scripts/cap-session-harvester.mjs",
-    "scripts/test-cap-session-harvester.mjs"
+    "scripts/cap-session-root.mjs",
+    "scripts/setup-lib.mjs",
+    "scripts/test-cap-session-harvester.mjs",
+    "skills/cap-flow/references/progress-protocol.md",
+    "skills/cap/SKILL.md"
   ],
-  "intent": "Support multi-repo sessions opened in a parent workspace directory by matching 1-level whitelisted child Git repos against session excerpts.",
-  "decisions": "Add listWorkspaceWhitelistedRepos + matchBestWhitelistedSubrepo (requires >=1 mention, strictly whitelisted), bump EXTRACTOR_VERSION=3 to re-check old not_git_repo once, bump harvester/1.5.",
-  "nextActions": "Merge PR and reload local daemon.",
-  "verification": "node --test scripts/test-cap-session-harvester.mjs (6 ok) and audit-open-source ok.",
-  "invalidatesOn": "Any edit to scripts/cap-session-harvester.mjs or scripts/test-cap-session-harvester.mjs.",
+  "intent": "Slice mega-sessions by idle/turn boundaries, attribute arbitrary-dir sessions via whitelist excerpt matching, and add --quick repo switch to remove forced session restarts.",
+  "decisions": "Add splitSessionIntoSegments & matchWhitelistRepoFromExcerpt (EXTRACTOR_VERSION=4, harvester/1.6), add --quick to switchSessionRoot, and relax forced repo-switch blocking in cap skill + activation rules.",
+  "nextActions": "Merge PR and reload local Mac daemon.",
+  "verification": "60/60 node tests (harvester, session-root, setup, rule-drift), audit-open-source, and validate-skills all ok.",
+  "invalidatesOn": "Any edit to harvester, session-root, setup-lib, cap SKILL.md, or progress-protocol.md.",
   "verificationStatus": "pending-verification",
   "nonTransferable": "Task / Session / authorization / Gate / Delivery / Outbox / PASS",
-  "summarySha256": "e198b88e5894e1d3a9e5f78471c0e5ee3aa8baf8c8789f864ab71a6016a02ce9"
+  "summarySha256": "bbb34c3d1a04486910afc4abd889252f1797748735d5a0536485a2b88b0cd978"
 }

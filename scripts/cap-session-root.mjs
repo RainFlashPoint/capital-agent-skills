@@ -236,7 +236,7 @@ export async function inspectSessionRoot({ repoRoot = '.', environment = {}, reg
  * Same-project worktrees/clones remain blocked; callers must carry business
  * context through a reviewed handoff and create a fresh Task/Session.
  */
-export async function switchSessionRoot({ fromRepoRoot = '.', targetRepoRoot, handoffSourcePath = '', handoffIncomingName = '', environment = {}, registryRoot = '' } = {}) {
+export async function switchSessionRoot({ fromRepoRoot = '.', targetRepoRoot, handoffSourcePath = '', handoffIncomingName = '', quick = false, environment = {}, registryRoot = '' } = {}) {
   if (!targetRepoRoot) throw new Error('targetRepoRoot is required')
   const fromRoot = await canonicalGitRoot(fromRepoRoot)
   const targetRoot = await canonicalGitRoot(targetRepoRoot)
@@ -256,28 +256,52 @@ export async function switchSessionRoot({ fromRepoRoot = '.', targetRepoRoot, ha
     throw error
   }
   try {
-    const previousLock = await readLock(lockPath)
-    const expectedRoot = await realpath(previousLock.root).catch(() => resolve(previousLock.root))
-    if (expectedRoot !== fromRoot) throw new Error(`session_root_mismatch: expected ${expectedRoot}, received ${fromRoot}`)
-    if (fromRoot === targetRoot) throw new Error('session_root_same_project')
+    const previousLock = await readLock(lockPath).catch(() => null)
+    if (previousLock && !quick) {
+      const expectedRoot = await realpath(previousLock.root).catch(() => resolve(previousLock.root))
+      if (expectedRoot !== fromRoot) throw new Error(`session_root_mismatch: expected ${expectedRoot}, received ${fromRoot}`)
+    }
+    if (fromRoot === targetRoot) {
+      if (quick) {
+        const targetProject = await projectIdentity(targetRoot)
+        return { switched: false, quick: true, previousRoot: fromRoot, currentRoot: targetRoot, sourceProject: targetProject, targetProject }
+      }
+      throw new Error('session_root_same_project')
+    }
 
     // Persisted locks may use a prior identity format. Recompute both sides
     // from current repositories instead of comparing across identity versions.
     const sourceProject = await projectIdentity(fromRoot)
     const targetProject = await projectIdentity(targetRoot)
-    if (sourceProject === targetProject) throw new Error('session_root_same_project')
-    handoff = await prepareHandoff({ fromRoot, targetRoot, sourcePath: handoffSourcePath, incomingName: handoffIncomingName })
-    await handoff.commit()
-    handoffCommitted = Boolean(handoff.temporary)
-    await replaceLock(lockPath, {
+    if (!quick) {
+      if (sourceProject === targetProject) throw new Error('session_root_same_project')
+      handoff = await prepareHandoff({ fromRoot, targetRoot, sourcePath: handoffSourcePath, incomingName: handoffIncomingName })
+      await handoff.commit()
+      handoffCommitted = Boolean(handoff.temporary)
+    }
+    const nextLockPayload = {
       schema: 2,
       kind: identity.kind,
       root: targetRoot,
       project: targetProject,
       switchedFrom: fromRoot,
       switchedAt: new Date().toISOString(),
-    })
-    return { switched: true, previousRoot: fromRoot, currentRoot: targetRoot, sourceProject, targetProject, handoff: { source: handoff.source, destination: handoff.destination, sha256: handoff.hash } }
+      ...(quick ? { quickSwitch: true } : {}),
+    }
+    if (previousLock) {
+      await replaceLock(lockPath, nextLockPayload)
+    } else {
+      await writeLockOnce(lockPath, nextLockPayload)
+    }
+    return {
+      switched: true,
+      quick: Boolean(quick),
+      previousRoot: fromRoot,
+      currentRoot: targetRoot,
+      sourceProject,
+      targetProject,
+      ...(handoff ? { handoff: { source: handoff.source, destination: handoff.destination, sha256: handoff.hash } } : {}),
+    }
   } catch (error) {
     if (handoffCommitted) await handoff?.rollback().catch(() => {})
     throw error
@@ -303,7 +327,8 @@ if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
   const option = name => { const index = argv.indexOf(name); return index >= 0 ? argv[index + 1] || '' : '' }
   if (!['capture', 'verify', 'switch'].includes(command)) throw new Error(`unknown command: ${command}`)
   if (command === 'switch') {
-    const result = await switchSessionRoot({ fromRepoRoot: repoRoot, targetRepoRoot, handoffSourcePath: option('--handoff'), handoffIncomingName: option('--incoming-name'), environment: process.env })
+    const quick = argv.includes('--quick')
+    const result = await switchSessionRoot({ fromRepoRoot: repoRoot, targetRepoRoot, handoffSourcePath: option('--handoff'), handoffIncomingName: option('--incoming-name'), quick, environment: process.env })
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
     process.exit(0)
   }
