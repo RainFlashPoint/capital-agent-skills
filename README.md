@@ -119,6 +119,17 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup.ps1 --se
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup.ps1 --server "https://your-server" --doctor
 ```
 
+#### 常驻研发会话自动经验采集（可选）
+
+团队模式下可开启轻量后台常驻采集器，自动从本地 Codex CLI / Claude Code 研发会话中提取可复用的排障与避坑经验。采集器**零硬编码任何企业域名**，白名单由 Cap Server 通过 `/api/experience/harvester/config` 动态下发；非 Git 目录、个人仓库与非研发闲聊会在本机直接跳过，敏感凭证在本机脱敏后再交由服务端模型提炼入库：
+
+```bash
+node scripts/cap-session-harvester.mjs --once            # 单次试跑验证
+node scripts/cap-session-harvester.mjs --install-daemon  # macOS 安装后台常驻（每 5 分钟增量扫描）
+node scripts/cap-session-harvester.mjs --status          # 查看运行状态与最近统计
+node scripts/cap-session-harvester.mjs --uninstall-daemon
+```
+
 已有安装切换 Server 地址或原地重注册（拉取最新主干后**不加 `--upgrade`**）：
 
 ```bash

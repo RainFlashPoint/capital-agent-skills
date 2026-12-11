@@ -1,0 +1,48 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  buildEngineeringExcerpt,
+  isRepoAllowed,
+  parseClaudeSessionJsonl,
+  parseCodexSessionJsonl,
+  parseGitRemoteLocator,
+  redactLocalText,
+} from './cap-session-harvester.mjs'
+
+test('whitelist enforces enterprise hosts and exact public repos without hardcoding', () => {
+  const wl = {
+    allowed_hosts: ['git.corp.example'],
+    allowed_repo_paths: ['git.corp.example/team/svc-a', 'github.com/org/allowed-repo'],
+  }
+  assert.equal(parseGitRemoteLocator('git@git.corp.example:team/svc-b.git').host, 'git.corp.example')
+  assert.equal(isRepoAllowed('git@git.corp.example:team/svc-b.git', wl).allowed, true)
+  assert.equal(isRepoAllowed('https://github.com/org/allowed-repo.git', wl).allowed, true)
+  assert.equal(isRepoAllowed('https://github.com/someone/personal-notes.git', wl).allowed, false)
+})
+
+test('parsers extract Codex and Claude sessions and engineering filter blocks non-dev chatter', () => {
+  const codexRaw = [
+    JSON.stringify({ type: 'session_meta', payload: { cwd: '/tmp/repo-a', git: { commit_hash: 'abcdef1234567890' } } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'NullPointerException in OrderService.java:42 when order is cancelled' }] } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'assistant', channel: 'final', content: [{ type: 'output_text', text: 'Root cause: OrderService.java did not guard null cancelReason before calling trim(). Added Objects.requireNonNullElse and verified with mvn test.' }] } }),
+  ].join('\n')
+  const codex = parseCodexSessionJsonl(codexRaw)
+  assert.equal(codex.cwd, '/tmp/repo-a')
+  assert.equal(codex.turns.length, 2)
+  const excerpt = buildEngineeringExcerpt(codex.turns)
+  assert.ok(excerpt && excerpt.changedFilesHint.includes('OrderService.java'))
+
+  const claudeRaw = [
+    JSON.stringify({ type: 'user', cwd: '/tmp/repo-b', message: { role: 'user', content: '今天中午吃什么好呢？' } }),
+    JSON.stringify({ type: 'assistant', cwd: '/tmp/repo-b', message: { role: 'assistant', content: [{ type: 'text', text: '可以吃拉面或者盖浇饭，天气不错出去走走挺好的。' }] } }),
+  ].join('\n')
+  const claude = parseClaudeSessionJsonl(claudeRaw)
+  assert.equal(buildEngineeringExcerpt(claude.turns), null)
+})
+
+test('redactLocalText strips credentials and PII locally', () => {
+  const out = redactLocalText('Bearer eyJabcdef1234567890 glpat-abc123456789012345 13912345678')
+  assert.ok(!out.includes('glpat-abc123456789012345'))
+  assert.ok(!out.includes('13912345678'))
+  assert.ok(out.includes('[REDACTED_PHONE]'))
+})

@@ -1,0 +1,486 @@
+#!/usr/bin/env node
+/**
+ * Capital Agent Local Session Harvester (Open-Source, Zero Hardcoded Enterprise Domains)
+ *
+ * Incrementally scans local AI coding sessions (Codex CLI & Claude Code), enforces:
+ *   1) Dynamic tenant Git-remote whitelist fetched from GET /api/experience/harvester/config
+ *      (non-Git directories, personal repos, and non-whitelisted hosts are skipped locally)
+ *   2) Engineering-only signal filter (requires code/error/fix substance; skips chatter)
+ *   3) Local secret/PII redaction before sending compact excerpts to
+ *      POST /api/experience/harvester/distill-and-record (server runs configured LLM failover)
+ *
+ * Usage:
+ *   node scripts/cap-session-harvester.mjs --once
+ *   node scripts/cap-session-harvester.mjs --watch --interval 300000
+ *   node scripts/cap-session-harvester.mjs --install-daemon
+ *   node scripts/cap-session-harvester.mjs --uninstall-daemon
+ *   node scripts/cap-session-harvester.mjs --status
+ */
+
+import { createHash } from 'node:crypto'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs'
+import { homedir, platform } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { readClientConfig } from './client-delivery.mjs'
+
+const PUBLIC_GIT_HOSTS = new Set(['github.com', 'gitlab.com', 'gitee.com', 'bitbucket.org'])
+const ENGINEERING_SIGNAL_RE = /(?:\.(?:java|kt|scala|go|py|ts|tsx|js|mjs|cjs|rs|cpp|sql|xml|ya?ml|sh)\b|Exception|Error:|Traceback|stack\s*trace|git\s+(?:diff|commit|status|log)|npm\s+test|mvn\s+|pytest|node\s+--test|根因|修复|报错|异常|堆栈|排查|避坑|回滚|接口|数据库|并发|事务|死循环|空指针)/i
+const MAX_SESSION_FILE_BYTES = 32 * 1024 * 1024
+const MAX_LOG_BYTES = 1024 * 1024
+const DAEMON_LABEL = 'com.capital-agent.session-harvester'
+const LEGACY_DAEMON_LABEL = 'com.capital-agent.offline-experience'
+
+export function parseGitRemoteLocator(rawUrl = '') {
+  const clean = String(rawUrl || '').trim()
+  if (!clean) return null
+  const ssh = clean.match(/^(?:ssh:\/\/)?(?:[^@]+@)?([a-zA-Z0-9.-]+)(?::\d+)?[:/]([^?#]+?)(?:\.git)?\/?$/)
+  if (ssh && !/^https?:\/\//i.test(clean)) {
+    const host = ssh[1].toLowerCase()
+    const path = ssh[2].replace(/^\/+/, '').replace(/\.git$/i, '').toLowerCase()
+    return { host, path, canonical: `https://${host}/${path}` }
+  }
+  try {
+    const u = new URL(clean)
+    const host = u.hostname.toLowerCase()
+    const path = u.pathname.replace(/^\/+/, '').replace(/\.git$/i, '').replace(/\/+$/, '').toLowerCase()
+    if (!host || !path) return null
+    return { host, path, canonical: `https://${host}/${path}` }
+  } catch {
+    return null
+  }
+}
+
+export function isRepoAllowed(repoUrl = '', whitelist = {}) {
+  const loc = parseGitRemoteLocator(repoUrl)
+  if (!loc) return { allowed: false, reason: 'invalid_repo_url', locator: null }
+  const hosts = new Set((Array.isArray(whitelist?.allowed_hosts) ? whitelist.allowed_hosts : []).map(h => String(h || '').toLowerCase()))
+  const exact = new Set((Array.isArray(whitelist?.allowed_repo_paths) ? whitelist.allowed_repo_paths : []).map(p => String(p || '').toLowerCase()))
+  const fullKey = `${loc.host}/${loc.path}`
+  if (exact.has(fullKey)) return { allowed: true, reason: 'exact_repo_match', locator: loc }
+  if (!PUBLIC_GIT_HOSTS.has(loc.host) && hosts.has(loc.host)) {
+    return { allowed: true, reason: 'enterprise_host_match', locator: loc }
+  }
+  return { allowed: false, reason: 'repo_not_in_whitelist', locator: loc }
+}
+
+export function redactLocalText(input = '') {
+  return String(input || '')
+    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]')
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{12,}/gi, '$1 [REDACTED_TOKEN]')
+    .replace(/\b(PRIVATE-TOKEN|x-user-key|api[_-]?key|token|secret|password|passwd)\s*[:=]\s*["']?[A-Za-z0-9._~+/=-]{8,}["']?/gi, '$1=[REDACTED]')
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{16,}|gh[opsu]_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|car_[A-Za-z0-9_-]{16,}|runner_[A-Za-z0-9_-]{20,})\b/g, '[REDACTED_SECRET]')
+    .replace(/\b1[3-9]\d{9}\b/g, '[REDACTED_PHONE]')
+    .replace(/\b\d{17}[\dXx]\b/g, '[REDACTED_ID]')
+}
+
+function inspectGitRepo(cwd, cache) {
+  const key = String(cwd || '').trim()
+  if (!key) return null
+  if (cache.has(key)) return cache.get(key)
+  if (!existsSync(key)) {
+    cache.set(key, null)
+    return null
+  }
+  try {
+    const top = execFileSync('git', ['-C', key, 'rev-parse', '--show-toplevel'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }).trim()
+    const origin = execFileSync('git', ['-C', top, 'remote', 'get-url', 'origin'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }).trim()
+    const head = execFileSync('git', ['-C', top, 'rev-parse', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }).trim()
+    const branch = execFileSync('git', ['-C', top, 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }).trim()
+    const info = { top, origin, head, branch }
+    cache.set(key, info)
+    return info
+  } catch {
+    cache.set(key, null)
+    return null
+  }
+}
+
+function walkJsonlFiles(rootDir, { maxFiles = 250, maxDepth = 5, minMtimeMs = 0 } = {}) {
+  const out = []
+  if (!rootDir || !existsSync(rootDir)) return out
+  const walk = (dir, depth) => {
+    if (depth > maxDepth || out.length >= maxFiles) return
+    let entries = []
+    try { entries = readdirSync(dir, { withFileTypes: true }) } catch { return }
+    entries.sort((a, b) => b.name.localeCompare(a.name))
+    for (const ent of entries) {
+      if (out.length >= maxFiles) break
+      if (ent.isSymbolicLink()) continue
+      const full = join(dir, ent.name)
+      if (ent.isDirectory()) {
+        walk(full, depth + 1)
+      } else if (ent.isFile() && ent.name.endsWith('.jsonl')) {
+        try {
+          const st = statSync(full)
+          if (st.size > 200 && st.size <= MAX_SESSION_FILE_BYTES && st.mtimeMs >= minMtimeMs) {
+            out.push({ path: full, mtimeMs: st.mtimeMs, size: st.size })
+          }
+        } catch {}
+      }
+    }
+  }
+  walk(rootDir, 0)
+  out.sort((a, b) => b.mtimeMs - a.mtimeMs)
+  return out
+}
+
+function extractTextFromContent(content) {
+  if (typeof content === 'string') return content.trim()
+  if (!Array.isArray(content)) return ''
+  return content
+    .filter(item => item && typeof item === 'object' && ['text', 'output_text', 'input_text'].includes(item.type) && typeof item.text === 'string')
+    .map(item => item.text.trim())
+    .filter(Boolean)
+    .join('\n')
+}
+
+export function parseCodexSessionJsonl(rawText = '') {
+  let cwd = ''
+  let commitSha = ''
+  let repoUrl = ''
+  let branch = ''
+  let lastTimestamp = ''
+  const turns = []
+  for (const line of String(rawText || '').split('\n')) {
+    if (!line.trim()) continue
+    let row
+    try { row = JSON.parse(line) } catch { continue }
+    if (row?.timestamp) lastTimestamp = String(row.timestamp)
+    const p = row?.payload
+    if (!p || typeof p !== 'object') continue
+    if (row.type === 'session_meta') {
+      if (p.cwd) cwd = String(p.cwd)
+      if (p.git?.commit_hash) commitSha = String(p.git.commit_hash)
+      if (p.git?.repository_url) repoUrl = String(p.git.repository_url)
+      if (p.git?.branch) branch = String(p.git.branch)
+      continue
+    }
+    if (row.type === 'turn_context' && p.cwd && !cwd) {
+      cwd = String(p.cwd)
+      continue
+    }
+    if (row.type === 'response_item' && p.type === 'message' && ['user', 'assistant'].includes(p.role)) {
+      if (p.role === 'assistant' && p.channel && p.channel !== 'final') continue
+      const text = extractTextFromContent(p.content)
+      if (!text || text.startsWith('# AGENTS.md') || text.startsWith('<environment_context>')) continue
+      turns.push({ role: p.role, text: text.slice(0, 2000) })
+    }
+  }
+  return { clientType: 'codex', cwd, commitSha, repoUrl, branch, occurredAt: lastTimestamp, turns }
+}
+
+export function parseClaudeSessionJsonl(rawText = '') {
+  let cwd = ''
+  let lastTimestamp = ''
+  const turns = []
+  for (const line of String(rawText || '').split('\n')) {
+    if (!line.trim()) continue
+    let row
+    try { row = JSON.parse(line) } catch { continue }
+    if (row?.cwd && !cwd) cwd = String(row.cwd)
+    if (row?.timestamp) lastTimestamp = String(row.timestamp)
+    const role = row?.type === 'user' || row?.message?.role === 'user'
+      ? 'user'
+      : row?.type === 'assistant' || row?.message?.role === 'assistant'
+        ? 'assistant'
+        : ''
+    if (!role) continue
+    const content = row?.message?.content ?? row?.content
+    const text = extractTextFromContent(content)
+    if (!text) continue
+    turns.push({ role, text: text.slice(0, 2000) })
+  }
+  return { clientType: 'claude', cwd, commitSha: '', occurredAt: lastTimestamp, turns }
+}
+
+export function buildEngineeringExcerpt(turns = [], maxChars = 5800) {
+  if (!Array.isArray(turns) || turns.length < 2) return null
+  const recent = turns.slice(-14)
+  const formatted = recent.map(t => `[${t.role === 'user' ? '研发提问' : 'AI 结论'}]\n${t.text}`).join('\n\n')
+  const redacted = redactLocalText(formatted)
+  if (redacted.length < 160) return null
+  if (!ENGINEERING_SIGNAL_RE.test(redacted)) return null
+  const fileMatches = [...new Set((redacted.match(/[A-Za-z0-9_./-]+\.(?:java|kt|ts|tsx|js|mjs|py|go|sql|xml)/g) || []).slice(0, 15))]
+  const trimmed = redacted.length > maxChars ? redacted.slice(redacted.length - maxChars) : redacted
+  return { excerpt: trimmed, changedFilesHint: fileMatches }
+}
+
+function loadState(stateFile) {
+  try {
+    const parsed = JSON.parse(readFileSync(stateFile, 'utf8'))
+    if (parsed && typeof parsed === 'object') return parsed
+  } catch {}
+  return { files: {}, lastRunAt: '', lastSummary: null }
+}
+
+function saveState(stateFile, state) {
+  mkdirSync(dirname(stateFile), { recursive: true })
+  // Keep state compact (latest 1500 entries)
+  const entries = Object.entries(state.files || {})
+  if (entries.length > 1500) {
+    entries.sort((a, b) => Number(b[1]?.mtimeMs || 0) - Number(a[1]?.mtimeMs || 0))
+    state.files = Object.fromEntries(entries.slice(0, 1500))
+  }
+  writeFileSync(stateFile, JSON.stringify(state, null, 2), 'utf8')
+}
+
+export async function runHarvesterOnce({
+  homeDir = homedir(),
+  serverUrl = '',
+  userKey = '',
+  lookbackDays = 7,
+  maxPerPass = 5,
+  fetchImpl = fetch,
+} = {}) {
+  const cfg = await readClientConfig(homeDir)
+  const resolvedServer = String(serverUrl || process.env.CAPITAL_AGENT_SERVER_URL || cfg.CAPITAL_AGENT_SERVER_URL || '').trim().replace(/\/+$/, '')
+  const resolvedKey = String(userKey || process.env.CAPITAL_AGENT_USER_KEY || cfg.CAPITAL_AGENT_USER_KEY || '').trim()
+  const mode = String(process.env.CAPITAL_AGENT_MODE || cfg.CAPITAL_AGENT_MODE || '').trim().toLowerCase()
+  if (mode === 'local' || !resolvedServer || !resolvedKey) {
+    return { ok: false, skipped: true, reason: 'client_not_configured' }
+  }
+
+  // 1) Fetch dynamic whitelist from server (zero hardcoded company domains in open-source client)
+  const cfgRes = await fetchImpl(`${resolvedServer}/api/experience/harvester/config`, {
+    headers: { 'x-user-key': resolvedKey, accept: 'application/json' },
+    signal: AbortSignal.timeout(15_000),
+  })
+  if (!cfgRes.ok) {
+    return { ok: false, reason: `whitelist_fetch_http_${cfgRes.status}` }
+  }
+  const cfgJson = await cfgRes.json()
+  const whitelist = cfgJson?.data || {}
+  const maxExcerptChars = Math.max(2000, Math.min(6000, Number(whitelist.max_excerpt_chars || 5800)))
+
+  const stateFile = join(homeDir, '.capital-agent', 'harvester-state.json')
+  const state = loadState(stateFile)
+  const minMtimeMs = Date.now() - Math.max(1, lookbackDays) * 86_400_000
+
+  const sources = [
+    ...walkJsonlFiles(join(homeDir, '.codex', 'sessions'), { maxFiles: 200, minMtimeMs }).map(f => ({ ...f, kind: 'codex' })),
+    ...walkJsonlFiles(join(homeDir, '.claude', 'projects'), { maxFiles: 200, minMtimeMs }).map(f => ({ ...f, kind: 'claude' })),
+  ].sort((a, b) => b.mtimeMs - a.mtimeMs)
+
+  const gitCache = new Map()
+  const summary = {
+    ok: true,
+    scanned: 0,
+    submitted: 0,
+    recorded: 0,
+    skippedLowValue: 0,
+    skippedOutsideWhitelist: 0,
+    skippedNonDev: 0,
+    skippedUnchanged: 0,
+    errors: 0,
+    whitelistHosts: (whitelist.allowed_hosts || []).length,
+    whitelistRepos: (whitelist.allowed_repo_paths || []).length,
+  }
+
+  for (const src of sources) {
+    if (summary.submitted >= maxPerPass) break
+    const prev = state.files[src.path]
+    if (prev && prev.mtimeMs === src.mtimeMs && prev.size === src.size) {
+      summary.skippedUnchanged += 1
+      continue
+    }
+    summary.scanned += 1
+
+    let raw = ''
+    try { raw = readFileSync(src.path, 'utf8') } catch { continue }
+    const parsed = src.kind === 'codex' ? parseCodexSessionJsonl(raw) : parseClaudeSessionJsonl(raw)
+    if (!parsed.cwd) {
+      summary.skippedNonDev += 1
+      state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: 'no_cwd' }
+      continue
+    }
+
+    const gitInfo = inspectGitRepo(parsed.cwd, gitCache)
+    const originUrl = gitInfo?.origin || parsed.repoUrl || ''
+    if (!originUrl) {
+      summary.skippedOutsideWhitelist += 1
+      state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: 'not_git_repo' }
+      continue
+    }
+
+    const allowed = isRepoAllowed(originUrl, whitelist)
+    if (!allowed.allowed) {
+      summary.skippedOutsideWhitelist += 1
+      state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: 'outside_whitelist' }
+      continue
+    }
+
+    const built = buildEngineeringExcerpt(parsed.turns, maxExcerptChars)
+    if (!built) {
+      summary.skippedNonDev += 1
+      state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: 'no_engineering_signal' }
+      continue
+    }
+
+    const sourceHash = createHash('sha256')
+      .update(`${parsed.clientType}|${allowed.locator.canonical}|${src.path}|${src.size}|${built.excerpt.slice(-500)}`)
+      .digest('hex')
+
+    summary.submitted += 1
+    try {
+      const postRes = await fetchImpl(`${resolvedServer}/api/experience/harvester/distill-and-record`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-user-key': resolvedKey,
+        },
+        body: JSON.stringify({
+          source_hash: sourceHash,
+          source_kind: 'local_session',
+          client_type: parsed.clientType,
+          repo_url: allowed.locator.canonical,
+          project_key: allowed.locator.path.split('/').pop() || '',
+          commit_sha: parsed.commitSha || gitInfo?.head || '',
+          branch: parsed.branch || gitInfo?.branch || '',
+          excerpt: built.excerpt,
+          changed_files: built.changedFilesHint,
+          occurred_at: parsed.occurredAt || new Date(src.mtimeMs).toISOString(),
+        }),
+        signal: AbortSignal.timeout(45_000),
+      })
+      const postJson = await postRes.json().catch(() => ({}))
+      const st = String(postJson?.data?.status || '')
+      if (postRes.ok && postJson?.code === 0) {
+        if (st === 'recorded') summary.recorded += 1
+        else summary.skippedLowValue += 1
+        state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: st || 'done', docId: postJson?.data?.docId || '' }
+      } else {
+        summary.errors += 1
+      }
+    } catch {
+      summary.errors += 1
+    }
+  }
+
+  state.lastRunAt = new Date().toISOString()
+  state.lastSummary = summary
+  saveState(stateFile, state)
+  return summary
+}
+
+function manageMacDaemon(action, { intervalMs = 300_000 } = {}) {
+  if (platform() !== 'darwin') {
+    console.log(JSON.stringify({ ok: false, reason: 'launchd_daemon_only_supported_on_macos', hint: 'Use --watch with systemd or cron on Linux.' }))
+    process.exit(1)
+  }
+  const home = homedir()
+  const launchDir = join(home, 'Library', 'LaunchAgents')
+  const plistPath = join(launchDir, `${DAEMON_LABEL}.plist`)
+  const legacyPlistPath = join(launchDir, `${LEGACY_DAEMON_LABEL}.plist`)
+  const logDir = join(home, '.capital-agent')
+  const logPath = join(logDir, 'harvester.log')
+  const scriptPath = fileURLToPath(import.meta.url)
+
+  if (action === 'uninstall') {
+    try { execFileSync('launchctl', ['unload', '-w', plistPath], { stdio: 'ignore' }) } catch {}
+    if (existsSync(plistPath)) unlinkSync(plistPath)
+    console.log(JSON.stringify({ ok: true, action: 'uninstalled', label: DAEMON_LABEL }))
+    return
+  }
+
+  if (action === 'status') {
+    const stateFile = join(logDir, 'harvester-state.json')
+    const state = loadState(stateFile)
+    let loaded = false
+    try {
+      const out = execFileSync('launchctl', ['list'], { encoding: 'utf8' })
+      loaded = out.includes(DAEMON_LABEL)
+    } catch {}
+    console.log(JSON.stringify({
+      ok: true,
+      installed: existsSync(plistPath),
+      loaded,
+      label: DAEMON_LABEL,
+      plistPath,
+      logPath,
+      lastRunAt: state.lastRunAt || null,
+      lastSummary: state.lastSummary || null,
+    }, null, 2))
+    return
+  }
+
+  // install: first unload legacy offline-experience daemon if still running
+  if (existsSync(legacyPlistPath)) {
+    try { execFileSync('launchctl', ['unload', '-w', legacyPlistPath], { stdio: 'ignore' }) } catch {}
+    try { unlinkSync(legacyPlistPath) } catch {}
+  }
+  const legacyLog = join(home, '.capital-agent', 'offline', 'watch.log')
+  if (existsSync(legacyLog)) {
+    try { truncateSync(legacyLog, 0) } catch {}
+  }
+
+  mkdirSync(launchDir, { recursive: true })
+  mkdirSync(logDir, { recursive: true })
+  const plist = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>${DAEMON_LABEL}</string>
+  <key>ProgramArguments</key><array>
+    <string>${process.execPath}</string>
+    <string>${scriptPath}</string>
+    <string>--watch</string>
+    <string>--interval</string>
+    <string>${intervalMs}</string>
+  </array>
+  <key>EnvironmentVariables</key><dict>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>60</integer>
+  <key>StandardOutPath</key><string>${logPath}</string>
+  <key>StandardErrorPath</key><string>${logPath}</string>
+</dict></plist>
+`
+  try { execFileSync('launchctl', ['unload', '-w', plistPath], { stdio: 'ignore' }) } catch {}
+  writeFileSync(plistPath, plist, 'utf8')
+  execFileSync('launchctl', ['load', '-w', plistPath], { stdio: 'ignore' })
+  console.log(JSON.stringify({ ok: true, action: 'installed', label: DAEMON_LABEL, plistPath, logPath, intervalMs }))
+}
+
+function rotateLogIfLarge() {
+  const logPath = join(homedir(), '.capital-agent', 'harvester.log')
+  try {
+    if (existsSync(logPath) && statSync(logPath).size > MAX_LOG_BYTES) {
+      truncateSync(logPath, 0)
+    }
+  } catch {}
+}
+
+async function main() {
+  const argv = process.argv.slice(2)
+  const has = k => argv.includes(`--${k}`)
+  const get = (k, d = '') => {
+    const i = argv.indexOf(`--${k}`)
+    return i >= 0 && argv[i + 1] ? argv[i + 1] : d
+  }
+  const intervalMs = Math.max(60_000, Number(get('interval', '300000')) || 300_000)
+  const maxPerPass = Math.max(1, Math.min(20, Number(get('max-per-pass', '5')) || 5))
+  const lookbackDays = Math.max(1, Math.min(30, Number(get('lookback-days', '7')) || 7))
+
+  if (has('install-daemon')) return manageMacDaemon('install', { intervalMs })
+  if (has('uninstall-daemon')) return manageMacDaemon('uninstall')
+  if (has('status')) return manageMacDaemon('status')
+
+  do {
+    rotateLogIfLarge()
+    try {
+      const res = await runHarvesterOnce({ lookbackDays, maxPerPass })
+      console.log(JSON.stringify({ at: new Date().toISOString(), ...res }))
+    } catch (err) {
+      console.error(JSON.stringify({ at: new Date().toISOString(), ok: false, error: String(err?.message || err).slice(0, 200) }))
+    }
+    if (!has('watch')) break
+    await new Promise(r => setTimeout(r, intervalMs))
+  } while (true)
+}
+
+if (resolve(process.argv[1] || '') === resolve(fileURLToPath(import.meta.url))) {
+  main()
+}
