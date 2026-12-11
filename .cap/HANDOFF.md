@@ -1,19 +1,19 @@
 {
   "schema": "cap-team-handoff/v1",
   "repository": "remote:github.com/RainFlashPoint/capital-agent-skills",
-  "branch": "fix/setup-reauth-on-401",
-  "baseCommit": "9306c8891f662d6dba6eb81f705716c95f2f295f",
-  "sourceCommit": "d42ffec5769c930d7a0ebc2714429d8ecb1e6ab9",
-  "sourceTree": "2cf7b3be5d92ea6fe41b3c2e7f8959d096ce1c85",
+  "branch": "feat/harvester-live-progress-and-signal",
+  "baseCommit": "f1781983310409ea3bed5a7298b34b176752a112",
+  "sourceCommit": "a961868b4016d7479392166f0d679186b27990af",
+  "sourceTree": "3adeb85698efb215d2e57914d2704b9d029f5f94",
   "changedFiles": [
-    "scripts/setup.mjs"
+    "scripts/cap-session-harvester.mjs"
   ],
-  "intent": "Re-trigger browser device auth in setup.mjs when existing CAPITAL_AGENT_USER_KEY in ~/.config/capital-agent/env is rejected with 401/403.",
-  "decisions": "Call checkPlatformHandshake before skipping device auth; clear stale userKey when HTTP status is 401 or 403.",
-  "nextActions": "Merge PR so re-running the team one-liner automatically refreshes expired keys.",
+  "intent": "Report real-time 0-100% progress during remote collect and self_update, and send platform/version on 20s poll for live connection signal.",
+  "decisions": "Add onProgress callback to runHarvesterOnce, post to /commands/:id/progress during scan/distill/update, and bump client_version to harvester/1.4.",
+  "nextActions": "Merge PR and reload local daemon.",
   "verification": "node --test scripts/test-cap-session-harvester.mjs (5 ok) and audit-open-source ok.",
-  "invalidatesOn": "Any edit to scripts/setup.mjs.",
+  "invalidatesOn": "Any edit to scripts/cap-session-harvester.mjs.",
   "verificationStatus": "pending-verification",
   "nonTransferable": "Task / Session / authorization / Gate / Delivery / Outbox / PASS",
-  "summarySha256": "321e34f36bba6e4768a944a8fed89ef194c257b316935ab455e1009bb2d03b10"
+  "summarySha256": "a2acb3671fbf24b492f9b24fb582e11788a512990106cdcb0cb4e1557a4e79cc"
 }
