@@ -20,7 +20,7 @@
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs'
-import { homedir, platform } from 'node:os'
+import { homedir, hostname, platform } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { readClientConfig } from './client-delivery.mjs'
@@ -136,12 +136,15 @@ function extractTextFromContent(content) {
     .join('\n')
 }
 
+const CODEX_NOISE_TURN_RE = /^(?:<(?:permissions|collaboration_mode|turn_aborted|app-context|environment_context|INSTRUCTIONS|system-reminder)\b|#\s*AGENTS\.md|The following is the Codex agent history added since your last approval assessment|\s*\{\s*"risk_level"\s*:)/i
+
 export function parseCodexSessionJsonl(rawText = '') {
   let cwd = ''
   let commitSha = ''
   let repoUrl = ''
   let branch = ''
   let lastTimestamp = ''
+  let isInternalSubagent = false
   const turns = []
   for (const line of String(rawText || '').split('\n')) {
     if (!line.trim()) continue
@@ -151,6 +154,10 @@ export function parseCodexSessionJsonl(rawText = '') {
     const p = row?.payload
     if (!p || typeof p !== 'object') continue
     if (row.type === 'session_meta') {
+      if (p.source && typeof p.source === 'object' && /guardian|approval/i.test(JSON.stringify(p.source))) {
+        isInternalSubagent = true
+        return { clientType: 'codex', cwd: '', commitSha: '', repoUrl: '', branch: '', occurredAt: lastTimestamp, isInternalSubagent, turns: [] }
+      }
       if (p.cwd) cwd = String(p.cwd)
       if (p.git?.commit_hash) commitSha = String(p.git.commit_hash)
       if (p.git?.repository_url) repoUrl = String(p.git.repository_url)
@@ -164,11 +171,11 @@ export function parseCodexSessionJsonl(rawText = '') {
     if (row.type === 'response_item' && p.type === 'message' && ['user', 'assistant'].includes(p.role)) {
       if (p.role === 'assistant' && p.channel && p.channel !== 'final') continue
       const text = extractTextFromContent(p.content)
-      if (!text || text.startsWith('# AGENTS.md') || text.startsWith('<environment_context>')) continue
+      if (!text || CODEX_NOISE_TURN_RE.test(text)) continue
       turns.push({ role: p.role, text: text.slice(0, 2000) })
     }
   }
-  return { clientType: 'codex', cwd, commitSha, repoUrl, branch, occurredAt: lastTimestamp, turns }
+  return { clientType: 'codex', cwd, commitSha, repoUrl, branch, occurredAt: lastTimestamp, isInternalSubagent, turns }
 }
 
 export function parseClaudeSessionJsonl(rawText = '') {
@@ -197,13 +204,18 @@ export function parseClaudeSessionJsonl(rawText = '') {
 
 export function buildEngineeringExcerpt(turns = [], maxChars = 5800) {
   if (!Array.isArray(turns) || turns.length < 2) return null
-  const recent = turns.slice(-14)
-  const formatted = recent.map(t => `[${t.role === 'user' ? '研发提问' : 'AI 结论'}]\n${t.text}`).join('\n\n')
+  // Keep initial problem context (first 2 turns) + final diagnosis/resolution (last 10 turns)
+  const selected = turns.length <= 12
+    ? turns
+    : [...turns.slice(0, 2), { role: 'assistant', text: '...（中间探索步骤已折叠）...' }, ...turns.slice(-10)]
+  const formatted = selected.map(t => `[${t.role === 'user' ? '研发提问' : 'AI 结论'}]\n${t.text}`).join('\n\n')
   const redacted = redactLocalText(formatted)
   if (redacted.length < 160) return null
   if (!ENGINEERING_SIGNAL_RE.test(redacted)) return null
   const fileMatches = [...new Set((redacted.match(/[A-Za-z0-9_./-]+\.(?:java|kt|ts|tsx|js|mjs|py|go|sql|xml)/g) || []).slice(0, 15))]
-  const trimmed = redacted.length > maxChars ? redacted.slice(redacted.length - maxChars) : redacted
+  const trimmed = redacted.length > maxChars
+    ? `${redacted.slice(0, 1200)}\n...\n${redacted.slice(redacted.length - (maxChars - 1210))}`
+    : redacted
   return { excerpt: trimmed, changedFilesHint: fileMatches }
 }
 
@@ -230,7 +242,7 @@ export async function runHarvesterOnce({
   homeDir = homedir(),
   serverUrl = '',
   userKey = '',
-  lookbackDays = 7,
+  lookbackDays = 14,
   maxPerPass = 5,
   fetchImpl = fetch,
 } = {}) {
@@ -241,6 +253,8 @@ export async function runHarvesterOnce({
   if (mode === 'local' || !resolvedServer || !resolvedKey) {
     return { ok: false, skipped: true, reason: 'client_not_configured' }
   }
+  const machineName = String(hostname() || 'unknown-host').trim()
+  const machinePlatform = String(platform() || '').trim()
 
   // 1) Fetch dynamic whitelist from server (zero hardcoded company domains in open-source client)
   const cfgRes = await fetchImpl(`${resolvedServer}/api/experience/harvester/config`, {
@@ -259,8 +273,8 @@ export async function runHarvesterOnce({
   const minMtimeMs = Date.now() - Math.max(1, lookbackDays) * 86_400_000
 
   const sources = [
-    ...walkJsonlFiles(join(homeDir, '.codex', 'sessions'), { maxFiles: 200, minMtimeMs }).map(f => ({ ...f, kind: 'codex' })),
-    ...walkJsonlFiles(join(homeDir, '.claude', 'projects'), { maxFiles: 200, minMtimeMs }).map(f => ({ ...f, kind: 'claude' })),
+    ...walkJsonlFiles(join(homeDir, '.codex', 'sessions'), { maxFiles: 800, minMtimeMs }).map(f => ({ ...f, kind: 'codex' })),
+    ...walkJsonlFiles(join(homeDir, '.claude', 'projects'), { maxFiles: 400, minMtimeMs }).map(f => ({ ...f, kind: 'claude' })),
   ].sort((a, b) => b.mtimeMs - a.mtimeMs)
 
   const gitCache = new Map()
@@ -290,9 +304,9 @@ export async function runHarvesterOnce({
     let raw = ''
     try { raw = readFileSync(src.path, 'utf8') } catch { continue }
     const parsed = src.kind === 'codex' ? parseCodexSessionJsonl(raw) : parseClaudeSessionJsonl(raw)
-    if (!parsed.cwd) {
+    if (parsed.isInternalSubagent || !parsed.cwd) {
       summary.skippedNonDev += 1
-      state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: 'no_cwd' }
+      state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: parsed.isInternalSubagent ? 'internal_subagent' : 'no_cwd' }
       continue
     }
 
@@ -338,6 +352,8 @@ export async function runHarvesterOnce({
           project_key: allowed.locator.path.split('/').pop() || '',
           commit_sha: parsed.commitSha || gitInfo?.head || '',
           branch: parsed.branch || gitInfo?.branch || '',
+          machine_name: machineName,
+          machine_platform: machinePlatform,
           excerpt: built.excerpt,
           changed_files: built.changedFilesHint,
           occurred_at: parsed.occurredAt || new Date(src.mtimeMs).toISOString(),
@@ -358,13 +374,40 @@ export async function runHarvesterOnce({
     }
   }
 
+  // Send lightweight machine heartbeat so the console always reflects active daemon machines
+  await fetchImpl(`${resolvedServer}/api/experience/harvester/heartbeat`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-user-key': resolvedKey,
+    },
+    body: JSON.stringify({
+      machine_name: machineName,
+      machine_platform: machinePlatform,
+      client_version: 'harvester/1.1',
+      server_url: resolvedServer,
+      summary: {
+        scanned: summary.scanned,
+        submitted: summary.submitted,
+        recorded: summary.recorded,
+        skippedLowValue: summary.skippedLowValue,
+        skippedOutsideWhitelist: summary.skippedOutsideWhitelist,
+        skippedNonDev: summary.skippedNonDev,
+        lookbackDays,
+      },
+    }),
+    signal: AbortSignal.timeout(10_000),
+  }).catch(() => {})
+
   state.lastRunAt = new Date().toISOString()
+  state.lastServerUrl = resolvedServer
+  state.machineName = machineName
   state.lastSummary = summary
   saveState(stateFile, state)
-  return summary
+  return { ...summary, machineName, serverUrl: resolvedServer }
 }
 
-function manageMacDaemon(action, { intervalMs = 300_000 } = {}) {
+function manageMacDaemon(action, { intervalMs = 300_000, serverUrl = '', lookbackDays = 14 } = {}) {
   if (platform() !== 'darwin') {
     console.log(JSON.stringify({ ok: false, reason: 'launchd_daemon_only_supported_on_macos', hint: 'Use --watch with systemd or cron on Linux.' }))
     process.exit(1)
@@ -397,6 +440,8 @@ function manageMacDaemon(action, { intervalMs = 300_000 } = {}) {
       installed: existsSync(plistPath),
       loaded,
       label: DAEMON_LABEL,
+      machineName: state.machineName || hostname(),
+      serverUrl: state.lastServerUrl || serverUrl || null,
       plistPath,
       logPath,
       lastRunAt: state.lastRunAt || null,
@@ -417,6 +462,11 @@ function manageMacDaemon(action, { intervalMs = 300_000 } = {}) {
 
   mkdirSync(launchDir, { recursive: true })
   mkdirSync(logDir, { recursive: true })
+  const extraArgs = [
+    `<string>--lookback-days</string>`,
+    `<string>${lookbackDays}</string>`,
+    ...(serverUrl ? [`<string>--server</string>`, `<string>${String(serverUrl).replace(/[<>&"']/g, '')}</string>`] : []),
+  ].map(line => `    ${line}`).join('\n')
   const plist = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -427,6 +477,7 @@ function manageMacDaemon(action, { intervalMs = 300_000 } = {}) {
     <string>--watch</string>
     <string>--interval</string>
     <string>${intervalMs}</string>
+${extraArgs}
   </array>
   <key>EnvironmentVariables</key><dict>
     <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
@@ -441,7 +492,7 @@ function manageMacDaemon(action, { intervalMs = 300_000 } = {}) {
   try { execFileSync('launchctl', ['unload', '-w', plistPath], { stdio: 'ignore' }) } catch {}
   writeFileSync(plistPath, plist, 'utf8')
   execFileSync('launchctl', ['load', '-w', plistPath], { stdio: 'ignore' })
-  console.log(JSON.stringify({ ok: true, action: 'installed', label: DAEMON_LABEL, plistPath, logPath, intervalMs }))
+  console.log(JSON.stringify({ ok: true, action: 'installed', label: DAEMON_LABEL, machineName: hostname(), serverUrl: serverUrl || '(from env)', lookbackDays, plistPath, logPath, intervalMs }))
 }
 
 function rotateLogIfLarge() {
@@ -462,16 +513,17 @@ async function main() {
   }
   const intervalMs = Math.max(60_000, Number(get('interval', '300000')) || 300_000)
   const maxPerPass = Math.max(1, Math.min(20, Number(get('max-per-pass', '5')) || 5))
-  const lookbackDays = Math.max(1, Math.min(30, Number(get('lookback-days', '7')) || 7))
+  const lookbackDays = Math.max(1, Math.min(90, Number(get('lookback-days', '14')) || 14))
+  const serverUrl = String(get('server', '')).trim().replace(/\/+$/, '')
 
-  if (has('install-daemon')) return manageMacDaemon('install', { intervalMs })
+  if (has('install-daemon')) return manageMacDaemon('install', { intervalMs, serverUrl, lookbackDays })
   if (has('uninstall-daemon')) return manageMacDaemon('uninstall')
-  if (has('status')) return manageMacDaemon('status')
+  if (has('status')) return manageMacDaemon('status', { serverUrl })
 
   do {
     rotateLogIfLarge()
     try {
-      const res = await runHarvesterOnce({ lookbackDays, maxPerPass })
+      const res = await runHarvesterOnce({ serverUrl, lookbackDays, maxPerPass })
       console.log(JSON.stringify({ at: new Date().toISOString(), ...res }))
     } catch (err) {
       console.error(JSON.stringify({ at: new Date().toISOString(), ok: false, error: String(err?.message || err).slice(0, 200) }))
