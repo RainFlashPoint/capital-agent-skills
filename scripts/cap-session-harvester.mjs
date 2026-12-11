@@ -483,12 +483,14 @@ export async function runHarvesterOnce({
     scanned: 0,
     submitted: 0,
     recorded: 0,
+    queuedAsync: 0,
     skippedLowValue: 0,
     skippedOutsideWhitelist: 0,
     skippedNonDev: 0,
     skippedActive: 0,
     skippedUnchanged: 0,
     errors: 0,
+    lastError: '',
     whitelistHosts: (whitelist.allowed_hosts || []).length,
     whitelistRepos: (whitelist.allowed_repo_paths || []).length,
   }
@@ -533,7 +535,7 @@ export async function runHarvesterOnce({
       continue
     }
     // Avoid re-distilling single-segment sessions on tiny follow-ups; mega-sessions still enter per-segment check
-    if (!forceRescan && !needsExtractorUpgrade && prev && !prev.segmented && ['recorded', 'skipped_low_value', 'duplicate'].includes(prev.status)) {
+    if (!forceRescan && !needsExtractorUpgrade && prev && !prev.segmented && ['recorded', 'skipped_low_value', 'duplicate', 'queued_async', 'already_processed'].includes(prev.status)) {
       const growth = Math.max(0, src.size - Number(prev.size || 0))
       const sinceLast = Date.now() - Number(prev.submittedAt || 0)
       if (growth < SESSION_RESUBMIT_MIN_GROWTH_BYTES || sinceLast < SESSION_RESUBMIT_COOLDOWN_MS) {
@@ -578,7 +580,7 @@ export async function runHarvesterOnce({
       if (summary.submitted >= maxPerPass) break
       const segKey = isMegaSession ? `${src.path}#seg:${seg.index}` : src.path
       const segPrev = isMegaSession ? state.files[segKey] : prev
-      if (isMegaSession && !forceRescan && segPrev && ['recorded', 'skipped_low_value', 'duplicate'].includes(segPrev.status) && segPrev.turnCount === seg.turns.length) {
+      if (isMegaSession && !forceRescan && segPrev && ['recorded', 'skipped_low_value', 'duplicate', 'queued_async', 'already_processed'].includes(segPrev.status) && segPrev.turnCount === seg.turns.length) {
         continue
       }
       const built = buildEngineeringExcerpt(seg.turns, maxExcerptChars)
@@ -675,6 +677,7 @@ export async function runHarvesterOnce({
         const st = String(postJson?.data?.status || '')
         if (postRes.ok && postJson?.code === 0 && postJson?.data?.ok !== false && st !== 'record_failed') {
           if (st === 'recorded') summary.recorded += 1
+          else if (st === 'queued_async') summary.queuedAsync += 1
           else summary.skippedLowValue += 1
           fileLastStatus = st || 'done'
           fileLastDocId = postJson?.data?.docId || fileLastDocId
@@ -689,9 +692,11 @@ export async function runHarvesterOnce({
           }
         } else {
           summary.errors += 1
+          summary.lastError = String(postJson?.data?.reason || postJson?.msg || `http_${postRes.status}`).slice(0, 140)
         }
-      } catch {
+      } catch (err) {
         summary.errors += 1
+        summary.lastError = String(err?.message || err || 'fetch_error').slice(0, 140)
       }
     }
 
@@ -724,7 +729,7 @@ export async function runHarvesterOnce({
     body: JSON.stringify({
       machine_name: machineName,
       machine_platform: machinePlatform,
-      client_version: 'harvester/1.6',
+      client_version: getHarvesterClientVersion(),
       server_url: resolvedServer,
       summary: {
         scanned: summary.scanned,
@@ -980,20 +985,47 @@ function rotateLogIfLarge() {
   } catch {}
 }
 
+const HARVESTER_VERSION_BASE = 'harvester/1.7'
+let cachedClientVersion = ''
+
+function getHarvesterClientVersion() {
+  if (cachedClientVersion) return cachedClientVersion
+  try {
+    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+    const sha = execFileSync('git', ['-C', repoRoot, 'rev-parse', '--short=7', 'HEAD'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 3000,
+      windowsHide: true,
+    }).trim()
+    cachedClientVersion = sha ? `${HARVESTER_VERSION_BASE}@${sha}` : HARVESTER_VERSION_BASE
+  } catch {
+    cachedClientVersion = HARVESTER_VERSION_BASE
+  }
+  return cachedClientVersion
+}
+
 function trySafeSelfFastForwardDetailed() {
   try {
     const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-    const gitOpts = { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000, windowsHide: true }
+    const gitOpts = { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 4000, windowsHide: true }
     const branch = execFileSync('git', ['-C', repoRoot, 'rev-parse', '--abbrev-ref', 'HEAD'], gitOpts).trim()
     if (branch !== 'main') return { ok: false, updated: false, reason: `branch_${branch}` }
     const dirty = execFileSync('git', ['-C', repoRoot, 'status', '--porcelain'], gitOpts).trim()
     if (dirty) return { ok: false, updated: false, reason: 'working_tree_dirty' }
     const before = execFileSync('git', ['-C', repoRoot, 'rev-parse', '--short=7', 'HEAD'], gitOpts).trim()
-    execFileSync('git', ['-C', repoRoot, 'pull', '--ff-only', '--quiet', 'origin', 'main'], { stdio: 'ignore', timeout: 25_000, windowsHide: true })
+    execFileSync('git', ['-C', repoRoot, 'pull', '--ff-only', '--quiet', 'origin', 'main'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 45_000,
+      windowsHide: true,
+    })
     const after = execFileSync('git', ['-C', repoRoot, 'rev-parse', '--short=7', 'HEAD'], gitOpts).trim()
     return { ok: true, updated: Boolean(before && after && before !== after), before, after, reason: before === after ? 'already_up_to_date' : 'updated' }
   } catch (err) {
-    return { ok: false, updated: false, reason: String(err?.message || 'git_pull_failed').slice(0, 120) }
+    const stderr = String(err?.stderr || '').trim().replace(/\s+/g, ' ')
+    const detail = stderr || String(err?.message || 'git_pull_failed')
+    return { ok: false, updated: false, reason: detail.slice(0, 140) }
   }
 }
 
@@ -1012,7 +1044,7 @@ async function pollAndExecuteRemoteCommand({
   const machinePlatform = String(platform() || '').trim()
 
   const pollRes = await fetchImpl(
-    `${resolvedServer}/api/experience/harvester/commands/poll?machine_name=${encodeURIComponent(machineName)}&platform=${encodeURIComponent(machinePlatform)}&client_version=${encodeURIComponent('harvester/1.6')}`,
+    `${resolvedServer}/api/experience/harvester/commands/poll?machine_name=${encodeURIComponent(machineName)}&platform=${encodeURIComponent(machinePlatform)}&client_version=${encodeURIComponent(getHarvesterClientVersion())}`,
     { headers: { 'x-user-key': resolvedKey, accept: 'application/json' }, signal: AbortSignal.timeout(10_000) },
   ).catch(() => null)
   if (!pollRes || !pollRes.ok) return null
