@@ -46,3 +46,13 @@ test('redactLocalText strips credentials and PII locally', () => {
   assert.ok(!out.includes('13912345678'))
   assert.ok(out.includes('[REDACTED_PHONE]'))
 })
+
+test('parseCodexSessionJsonl skips internal guardian approval subagent sessions', () => {
+  const guardianRaw = [
+    JSON.stringify({ type: 'session_meta', payload: { cwd: '/tmp/repo-a', source: { subagent: { other: 'guardian' } } } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'assistant', channel: 'final', content: [{ type: 'output_text', text: '{"risk_level":"low","outcome":"allow"}' }] } }),
+  ].join('\n')
+  const parsed = parseCodexSessionJsonl(guardianRaw)
+  assert.equal(parsed.isInternalSubagent, true)
+  assert.equal(parsed.turns.length, 0)
+})
