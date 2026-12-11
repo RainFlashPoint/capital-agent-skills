@@ -305,8 +305,13 @@ export async function runHarvesterOnce({
   maxPerPass = 5,
   forceRescan = false,
   debounceActiveMs = ACTIVE_SESSION_DEBOUNCE_MS,
+  onProgress = null,
   fetchImpl = fetch,
 } = {}) {
+  const emitProgress = async (payload) => {
+    if (typeof onProgress !== 'function') return
+    try { await onProgress(payload) } catch {}
+  }
   const cfg = await readClientConfig(homeDir)
   const resolvedServer = cleanEnvValue(serverUrl || process.env.CAPITAL_AGENT_SERVER_URL || cfg.CAPITAL_AGENT_SERVER_URL).replace(/\/+$/, '')
   const resolvedKey = cleanEnvValue(userKey || process.env.CAPITAL_AGENT_USER_KEY || cfg.CAPITAL_AGENT_USER_KEY)
@@ -316,6 +321,8 @@ export async function runHarvesterOnce({
   }
   const machineName = String(hostname() || 'unknown-host').trim()
   const machinePlatform = String(platform() || '').trim()
+
+  await emitProgress({ percent: 8, stage: 'fetching_whitelist', message: '客户端本机已接单，正在同步白名单...' })
 
   // 1) Fetch dynamic whitelist from server (zero hardcoded company domains in open-source client)
   const cfgRes = await fetchImpl(`${resolvedServer}/api/experience/harvester/config`, {
@@ -343,6 +350,15 @@ export async function runHarvesterOnce({
     ...walkJsonlFiles(join(homeDir, '.claude', 'projects'), { maxFiles: 400, minMtimeMs }).map(f => ({ ...f, kind: 'claude' })),
   ].sort((a, b) => b.mtimeMs - a.mtimeMs)
 
+  const totalSources = sources.length
+  await emitProgress({
+    percent: 15,
+    stage: 'scanning',
+    current: 0,
+    total: totalSources,
+    message: totalSources > 0 ? `发现近 ${lookbackDays} 天共 ${totalSources} 个本地会话，开始扫描...` : `近 ${lookbackDays} 天暂无本地会话文件`,
+  })
+
   const gitCache = new Map()
   const summary = {
     ok: true,
@@ -359,8 +375,31 @@ export async function runHarvesterOnce({
     whitelistRepos: (whitelist.allowed_repo_paths || []).length,
   }
 
+  let lastProgressPushAt = 0
+  let processedSources = 0
+  const computeScanPercent = () => {
+    const fileRatio = totalSources > 0 ? processedSources / totalSources : 1
+    const submitRatio = maxPerPass > 0 ? summary.submitted / maxPerPass : 0
+    return Math.min(95, Math.max(15, Math.round(15 + Math.max(fileRatio, submitRatio * 0.95) * 80)))
+  }
+
   for (const src of sources) {
     if (summary.submitted >= maxPerPass) break
+    processedSources += 1
+    if (typeof onProgress === 'function' && (Date.now() - lastProgressPushAt) >= 1200) {
+      lastProgressPushAt = Date.now()
+      await emitProgress({
+        percent: computeScanPercent(),
+        stage: 'scanning',
+        current: processedSources,
+        total: totalSources,
+        scanned: summary.scanned,
+        submitted: summary.submitted,
+        recorded: summary.recorded,
+        skippedUnchanged: summary.skippedUnchanged,
+        message: `正在本机扫描会话（${processedSources}/${totalSources}）...`,
+      })
+    }
     const prev = state.files[src.path]
     // Re-evaluate once if a session was previously skipped under an older truncated extractor (v1 -> v2 middle-turn root-cause extraction)
     const needsExtractorUpgrade = Boolean(prev && prev.status === 'skipped_low_value' && Number(prev.extractorVersion || 1) < EXTRACTOR_VERSION)
@@ -436,7 +475,20 @@ export async function runHarvesterOnce({
       .update(`v${EXTRACTOR_VERSION}|${parsed.clientType}|${allowed.locator.canonical}|${src.path}|${src.size}|${built.excerpt.length}|${built.excerpt.slice(-500)}`)
       .digest('hex')
 
+    const projectSlug = allowed.locator.path.split('/').pop() || ''
     summary.submitted += 1
+    lastProgressPushAt = Date.now()
+    await emitProgress({
+      percent: computeScanPercent(),
+      stage: 'distilling',
+      current: processedSources,
+      total: totalSources,
+      scanned: summary.scanned,
+      submitted: summary.submitted,
+      recorded: summary.recorded,
+      skippedUnchanged: summary.skippedUnchanged,
+      message: `正在模型提炼 ${projectSlug || '研发会话'}（第 ${summary.submitted}/${maxPerPass} 条）...`,
+    })
     try {
       const postRes = await fetchImpl(`${resolvedServer}/api/experience/harvester/distill-and-record`, {
         method: 'POST',
@@ -449,7 +501,7 @@ export async function runHarvesterOnce({
           source_kind: 'local_session',
           client_type: parsed.clientType,
           repo_url: allowed.locator.canonical,
-          project_key: allowed.locator.path.split('/').pop() || '',
+          project_key: projectSlug,
           commit_sha: parsed.commitSha || gitInfo?.head || '',
           branch: parsed.branch || gitInfo?.branch || '',
           machine_name: machineName,
@@ -491,7 +543,7 @@ export async function runHarvesterOnce({
     body: JSON.stringify({
       machine_name: machineName,
       machine_platform: machinePlatform,
-      client_version: 'harvester/1.3',
+      client_version: 'harvester/1.4',
       server_url: resolvedServer,
       summary: {
         scanned: summary.scanned,
@@ -511,6 +563,17 @@ export async function runHarvesterOnce({
   state.machineName = machineName
   state.lastSummary = summary
   saveState(stateFile, state)
+  await emitProgress({
+    percent: 100,
+    stage: 'done',
+    current: totalSources,
+    total: totalSources,
+    scanned: summary.scanned,
+    submitted: summary.submitted,
+    recorded: summary.recorded,
+    skippedUnchanged: summary.skippedUnchanged,
+    message: `采集完成：新扫 ${summary.scanned} · 提 ${summary.submitted} · 入库 ${summary.recorded}`,
+  })
   return { ...summary, machineName, serverUrl: resolvedServer }
 }
 
@@ -765,9 +828,10 @@ async function pollAndExecuteRemoteCommand({
   const mode = cleanEnvValue(process.env.CAPITAL_AGENT_MODE || cfg.CAPITAL_AGENT_MODE).toLowerCase()
   if (mode === 'local' || !resolvedServer || !resolvedKey) return null
   const machineName = String(hostname() || 'unknown-host').trim()
+  const machinePlatform = String(platform() || '').trim()
 
   const pollRes = await fetchImpl(
-    `${resolvedServer}/api/experience/harvester/commands/poll?machine_name=${encodeURIComponent(machineName)}`,
+    `${resolvedServer}/api/experience/harvester/commands/poll?machine_name=${encodeURIComponent(machineName)}&platform=${encodeURIComponent(machinePlatform)}&client_version=${encodeURIComponent('harvester/1.4')}`,
     { headers: { 'x-user-key': resolvedKey, accept: 'application/json' }, signal: AbortSignal.timeout(10_000) },
   ).catch(() => null)
   if (!pollRes || !pollRes.ok) return null
@@ -775,13 +839,24 @@ async function pollAndExecuteRemoteCommand({
   const cmd = pollJson?.data?.command
   if (!cmd || !['collect_now', 'self_update'].includes(cmd.action) || !cmd.id) return null
 
+  const postProgress = async (progress) => {
+    await fetchImpl(`${resolvedServer}/api/experience/harvester/commands/${encodeURIComponent(cmd.id)}/progress`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-user-key': resolvedKey },
+      body: JSON.stringify({ machine_name: machineName, progress }),
+      signal: AbortSignal.timeout(5000),
+    }).catch(() => {})
+  }
+
   if (cmd.action === 'self_update') {
+    await postProgress({ percent: 25, stage: 'updating', message: '客户端本机已接单，正在 git pull 拉取最新采集脚本...' })
     const upd = trySafeSelfFastForwardDetailed()
     const status = upd.ok ? 'completed' : 'failed'
+    await postProgress({ percent: 90, stage: 'restarting', message: upd.updated ? `客户端本机已更新 ${upd.before} → ${upd.after}，准备重启...` : '客户端本机已是最新版' })
     await fetchImpl(`${resolvedServer}/api/experience/harvester/commands/${encodeURIComponent(cmd.id)}/ack`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-user-key': resolvedKey },
-      body: JSON.stringify({ machine_name: machineName, status, result: upd }),
+      body: JSON.stringify({ machine_name: machineName, status, result: { ...upd, progress: { percent: 100, stage: 'done' } } }),
       signal: AbortSignal.timeout(10_000),
     }).catch(() => {})
     return { commandId: cmd.id, action: 'self_update', status, result: upd, shouldRestart: upd.updated === true }
@@ -801,6 +876,7 @@ async function pollAndExecuteRemoteCommand({
       maxPerPass: cmdMax,
       forceRescan: cmdForce,
       debounceActiveMs: 0,
+      onProgress: postProgress,
       fetchImpl,
     })
     if (!runResult?.ok) runStatus = 'failed'
@@ -812,7 +888,11 @@ async function pollAndExecuteRemoteCommand({
   await fetchImpl(`${resolvedServer}/api/experience/harvester/commands/${encodeURIComponent(cmd.id)}/ack`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-user-key': resolvedKey },
-    body: JSON.stringify({ machine_name: machineName, status: runStatus, result: runResult }),
+    body: JSON.stringify({
+      machine_name: machineName,
+      status: runStatus,
+      result: { ...runResult, progress: { percent: 100, stage: runStatus === 'completed' ? 'done' : 'failed' } },
+    }),
     signal: AbortSignal.timeout(10_000),
   }).catch(() => {})
   return { commandId: cmd.id, action: 'collect_now', status: runStatus, result: runResult, shouldRestart: false }
