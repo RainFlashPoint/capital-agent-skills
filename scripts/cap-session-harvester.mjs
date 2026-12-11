@@ -216,19 +216,55 @@ export function parseClaudeSessionJsonl(rawText = '') {
   return { clientType: 'claude', cwd, commitSha: '', occurredAt: lastTimestamp, turns }
 }
 
-export function buildEngineeringExcerpt(turns = [], maxChars = 5800) {
+const ROOT_CAUSE_SCORE_RE = /(?:Exception|Error:|Traceback|根因|原因|修复|改为|解决|兜底|避坑|结论|定位到|排查|diff|patch|NullPointer|Timeout|deadlock|并发|事务|死循环|不兼容|返回码|状态码)/gi
+const ACTIVE_SESSION_DEBOUNCE_MS = 3 * 60_000
+
+function scoreEngineeringTurn(turn) {
+  const text = String(turn?.text || '')
+  const hits = (text.match(ROOT_CAUSE_SCORE_RE) || []).length
+  const fileHits = (text.match(/[A-Za-z0-9_./-]+\.(?:java|kt|ts|tsx|js|mjs|py|go|sql|xml)/g) || []).length
+  const roleBoost = turn?.role === 'assistant' ? 1.5 : 1
+  return (hits * 3 + Math.min(fileHits, 4) * 2) * roleBoost + (text.length >= 180 ? 1 : 0)
+}
+
+export function buildEngineeringExcerpt(turns = [], maxChars = 9000) {
   if (!Array.isArray(turns) || turns.length < 2) return null
-  // Keep initial problem context (first 2 turns) + final diagnosis/resolution (last 10 turns)
-  const selected = turns.length <= 12
-    ? turns
-    : [...turns.slice(0, 2), { role: 'assistant', text: '...（中间探索步骤已折叠）...' }, ...turns.slice(-10)]
+  // Preserve opening problem (first 2), top signal-dense middle turns (root cause & fix), and final wrap-up (last 4)
+  let selected
+  if (turns.length <= 14) {
+    selected = turns
+  } else {
+    const keepIdx = new Set([0, 1, turns.length - 4, turns.length - 3, turns.length - 2, turns.length - 1])
+    const middleScored = []
+    for (let i = 2; i < turns.length - 4; i += 1) {
+      middleScored.push({ idx: i, score: scoreEngineeringTurn(turns[i]) })
+    }
+    middleScored.sort((a, b) => b.score - a.score || b.idx - a.idx)
+    for (const item of middleScored.slice(0, 8)) {
+      keepIdx.add(item.idx)
+      // Also include the preceding user prompt for context when an assistant diagnosis turn scores high
+      if (item.idx > 2 && turns[item.idx]?.role === 'assistant' && turns[item.idx - 1]?.role === 'user') {
+        keepIdx.add(item.idx - 1)
+      }
+    }
+    const sortedIndices = [...keepIdx].sort((a, b) => a - b)
+    selected = []
+    let prev = -1
+    for (const idx of sortedIndices) {
+      if (prev >= 0 && idx - prev > 1) {
+        selected.push({ role: 'assistant', text: '...（低信号探索步骤已略）...' })
+      }
+      selected.push(turns[idx])
+      prev = idx
+    }
+  }
   const formatted = selected.map(t => `[${t.role === 'user' ? '研发提问' : 'AI 结论'}]\n${t.text}`).join('\n\n')
   const redacted = redactLocalText(formatted)
   if (redacted.length < 160) return null
   if (!ENGINEERING_SIGNAL_RE.test(redacted)) return null
   const fileMatches = [...new Set((redacted.match(/[A-Za-z0-9_./-]+\.(?:java|kt|ts|tsx|js|mjs|py|go|sql|xml)/g) || []).slice(0, 15))]
   const trimmed = redacted.length > maxChars
-    ? `${redacted.slice(0, 1200)}\n...\n${redacted.slice(redacted.length - (maxChars - 1210))}`
+    ? `${redacted.slice(0, Math.floor(maxChars * 0.45))}\n...\n${redacted.slice(redacted.length - Math.floor(maxChars * 0.54))}`
     : redacted
   return { excerpt: trimmed, changedFilesHint: fileMatches }
 }
@@ -259,6 +295,7 @@ export async function runHarvesterOnce({
   lookbackDays = 14,
   maxPerPass = 5,
   forceRescan = false,
+  debounceActiveMs = ACTIVE_SESSION_DEBOUNCE_MS,
   fetchImpl = fetch,
 } = {}) {
   const cfg = await readClientConfig(homeDir)
@@ -281,7 +318,7 @@ export async function runHarvesterOnce({
   }
   const cfgJson = await cfgRes.json()
   const whitelist = cfgJson?.data || {}
-  const maxExcerptChars = Math.max(2000, Math.min(6000, Number(whitelist.max_excerpt_chars || 5800)))
+  const maxExcerptChars = Math.max(2000, Math.min(9500, Number(whitelist.max_excerpt_chars || 9000)))
 
   const stateFile = join(homeDir, '.capital-agent', 'harvester-state.json')
   const state = loadState(stateFile)
@@ -301,6 +338,7 @@ export async function runHarvesterOnce({
     skippedLowValue: 0,
     skippedOutsideWhitelist: 0,
     skippedNonDev: 0,
+    skippedActive: 0,
     skippedUnchanged: 0,
     errors: 0,
     whitelistHosts: (whitelist.allowed_hosts || []).length,
@@ -312,6 +350,11 @@ export async function runHarvesterOnce({
     const prev = state.files[src.path]
     if (!forceRescan && prev && prev.mtimeMs === src.mtimeMs && prev.size === src.size) {
       summary.skippedUnchanged += 1
+      continue
+    }
+    // Wait until active chat has been idle for debounceActiveMs (default 3m) so we capture complete diagnosis & fix
+    if (debounceActiveMs > 0 && (Date.now() - src.mtimeMs) < debounceActiveMs) {
+      summary.skippedActive += 1
       continue
     }
     summary.scanned += 1
@@ -416,7 +459,7 @@ export async function runHarvesterOnce({
     body: JSON.stringify({
       machine_name: machineName,
       machine_platform: machinePlatform,
-      client_version: 'harvester/1.1',
+      client_version: 'harvester/1.2',
       server_url: resolvedServer,
       summary: {
         scanned: summary.scanned,
@@ -588,6 +631,22 @@ async function pollAndExecuteRemoteCommand({
   return { commandId: cmd.id, status: runStatus, result: runResult }
 }
 
+function trySafeSelfFastForward() {
+  try {
+    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+    const branch = execFileSync('git', ['-C', repoRoot, 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000 }).trim()
+    if (branch !== 'main') return false
+    const dirty = execFileSync('git', ['-C', repoRoot, 'status', '--porcelain'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000 }).trim()
+    if (dirty) return false
+    const before = execFileSync('git', ['-C', repoRoot, 'rev-parse', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000 }).trim()
+    execFileSync('git', ['-C', repoRoot, 'pull', '--ff-only', '--quiet', 'origin', 'main'], { stdio: 'ignore', timeout: 20_000 })
+    const after = execFileSync('git', ['-C', repoRoot, 'rev-parse', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000 }).trim()
+    return Boolean(before && after && before !== after)
+  } catch {
+    return false
+  }
+}
+
 async function main() {
   const argv = process.argv.slice(2)
   const has = k => argv.includes(`--${k}`)
@@ -605,15 +664,29 @@ async function main() {
   if (has('status')) return manageMacDaemon('status', { serverUrl })
 
   const pollStepMs = 20_000
+  const selfUpdateIntervalMs = 6 * 3600_000
+  let lastSelfUpdateAt = Date.now()
   do {
     rotateLogIfLarge()
     try {
-      const res = await runHarvesterOnce({ serverUrl, lookbackDays, maxPerPass })
+      const res = await runHarvesterOnce({
+        serverUrl,
+        lookbackDays,
+        maxPerPass,
+        debounceActiveMs: has('watch') ? ACTIVE_SESSION_DEBOUNCE_MS : 0,
+      })
       console.log(JSON.stringify({ at: new Date().toISOString(), ...res }))
     } catch (err) {
       console.error(JSON.stringify({ at: new Date().toISOString(), ok: false, error: String(err?.message || err).slice(0, 200) }))
     }
     if (!has('watch')) break
+    if (Date.now() - lastSelfUpdateAt >= selfUpdateIntervalMs) {
+      lastSelfUpdateAt = Date.now()
+      if (trySafeSelfFastForward()) {
+        console.log(JSON.stringify({ at: new Date().toISOString(), selfUpdated: true, action: 'restarting_for_new_version' }))
+        process.exit(0)
+      }
+    }
     // Between full scheduled scans, poll every 20s for admin-triggered collect_now commands
     let waited = 0
     while (waited < intervalMs) {
