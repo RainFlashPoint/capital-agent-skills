@@ -75,6 +75,20 @@ export function redactLocalText(input = '') {
     .replace(/\b\d{17}[\dXx]\b/g, '[REDACTED_ID]')
 }
 
+function isBareProtectedMacDir(cwd = '', homeDir = homedir()) {
+  const clean = String(cwd || '').trim().replace(/\/+$/, '')
+  if (!clean) return true
+  const bareDirs = new Set([
+    homeDir,
+    join(homeDir, 'Desktop'),
+    join(homeDir, 'Documents'),
+    join(homeDir, 'Downloads'),
+    '/tmp',
+    '/private/tmp',
+  ])
+  return bareDirs.has(clean)
+}
+
 function inspectGitRepo(cwd, cache) {
   const key = String(cwd || '').trim()
   if (!key) return null
@@ -311,8 +325,26 @@ export async function runHarvesterOnce({
       continue
     }
 
-    const gitInfo = inspectGitRepo(parsed.cwd, gitCache)
-    const originUrl = gitInfo?.origin || parsed.repoUrl || ''
+    // Avoid unnecessary filesystem access under macOS TCC-protected folders (Desktop/Documents/Downloads):
+    // 1) Prefer repository_url already recorded in Codex session_meta (zero disk access on cwd).
+    // 2) Skip bare home/Desktop/Documents/Downloads cwds and non-engineering chats before touching cwd.
+    let gitInfo = null
+    let originUrl = String(parsed.repoUrl || '').trim()
+    const built = buildEngineeringExcerpt(parsed.turns, maxExcerptChars)
+    if (!originUrl) {
+      if (isBareProtectedMacDir(parsed.cwd, homeDir)) {
+        summary.skippedOutsideWhitelist += 1
+        state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: 'not_git_repo' }
+        continue
+      }
+      if (!built) {
+        summary.skippedNonDev += 1
+        state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: 'no_engineering_signal' }
+        continue
+      }
+      gitInfo = inspectGitRepo(parsed.cwd, gitCache)
+      originUrl = gitInfo?.origin || ''
+    }
     if (!originUrl) {
       summary.skippedOutsideWhitelist += 1
       state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: 'not_git_repo' }
@@ -326,7 +358,6 @@ export async function runHarvesterOnce({
       continue
     }
 
-    const built = buildEngineeringExcerpt(parsed.turns, maxExcerptChars)
     if (!built) {
       summary.skippedNonDev += 1
       state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: 'no_engineering_signal' }
