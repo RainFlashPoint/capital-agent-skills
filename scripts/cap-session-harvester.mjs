@@ -18,7 +18,7 @@
  */
 
 import { createHash } from 'node:crypto'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir, hostname, platform } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -76,8 +76,9 @@ export function redactLocalText(input = '') {
 }
 
 function isBareProtectedMacDir(cwd = '', homeDir = homedir()) {
-  const clean = String(cwd || '').trim().replace(/\/+$/, '')
+  const clean = String(cwd || '').trim().replace(/[\\/]+$/, '')
   if (!clean) return true
+  const norm = p => (platform() === 'win32' ? resolve(p).toLowerCase() : resolve(p))
   const bareDirs = new Set([
     homeDir,
     join(homeDir, 'Desktop'),
@@ -85,8 +86,8 @@ function isBareProtectedMacDir(cwd = '', homeDir = homedir()) {
     join(homeDir, 'Downloads'),
     '/tmp',
     '/private/tmp',
-  ])
-  return bareDirs.has(clean)
+  ].map(norm))
+  return bareDirs.has(norm(clean))
 }
 
 function inspectGitRepo(cwd, cache) {
@@ -98,10 +99,11 @@ function inspectGitRepo(cwd, cache) {
     return null
   }
   try {
-    const top = execFileSync('git', ['-C', key, 'rev-parse', '--show-toplevel'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }).trim()
-    const origin = execFileSync('git', ['-C', top, 'remote', 'get-url', 'origin'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }).trim()
-    const head = execFileSync('git', ['-C', top, 'rev-parse', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }).trim()
-    const branch = execFileSync('git', ['-C', top, 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }).trim()
+    const gitOpts = { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000, windowsHide: true }
+    const top = execFileSync('git', ['-C', key, 'rev-parse', '--show-toplevel'], gitOpts).trim()
+    const origin = execFileSync('git', ['-C', top, 'remote', 'get-url', 'origin'], gitOpts).trim()
+    const head = execFileSync('git', ['-C', top, 'rev-parse', 'HEAD'], gitOpts).trim()
+    const branch = execFileSync('git', ['-C', top, 'rev-parse', '--abbrev-ref', 'HEAD'], gitOpts).trim()
     const info = { top, origin, head, branch }
     cache.set(key, info)
     return info
@@ -499,11 +501,136 @@ export async function runHarvesterOnce({
   return { ...summary, machineName, serverUrl: resolvedServer }
 }
 
-function manageMacDaemon(action, { intervalMs = 300_000, serverUrl = '', lookbackDays = 14 } = {}) {
-  if (platform() !== 'darwin') {
-    console.log(JSON.stringify({ ok: false, reason: 'launchd_daemon_only_supported_on_macos', hint: 'Use --watch with systemd or cron on Linux.' }))
-    process.exit(1)
+function isPidAlive(pid) {
+  const n = Number(pid)
+  if (!Number.isInteger(n) || n <= 0) return false
+  try {
+    process.kill(n, 0)
+    return true
+  } catch {
+    return false
   }
+}
+
+function stopWindowsHarvesterProcesses(pidFile) {
+  try {
+    if (existsSync(pidFile)) {
+      const pid = Number(readFileSync(pidFile, 'utf8').trim())
+      if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) {
+        try { execFileSync('taskkill', ['/F', '/PID', String(pid), '/T'], { stdio: 'ignore', timeout: 5000, windowsHide: true }) } catch {}
+      }
+      try { unlinkSync(pidFile) } catch {}
+    }
+  } catch {}
+  try {
+    const psCmd = `Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne ${process.pid} -and ($_.CommandLine -like '*harvester-runner.cmd*' -or $_.CommandLine -like '*cap-session-harvester.mjs*--watch*') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`
+    execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', psCmd], {
+      stdio: 'ignore',
+      timeout: 8000,
+      windowsHide: true,
+    })
+  } catch {}
+}
+
+function manageWindowsDaemon(action, { intervalMs = 300_000, serverUrl = '', lookbackDays = 14 } = {}) {
+  const home = homedir()
+  const logDir = join(home, '.capital-agent')
+  const logPath = join(logDir, 'harvester.log')
+  const pidFile = join(logDir, 'harvester.pid')
+  const runnerCmd = join(logDir, 'harvester-runner.cmd')
+  const appData = process.env.APPDATA || join(home, 'AppData', 'Roaming')
+  const startupDir = join(appData, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup')
+  const vbsPath = join(startupDir, 'CapitalAgentHarvester.vbs')
+  const scriptPath = fileURLToPath(import.meta.url)
+
+  if (action === 'uninstall') {
+    stopWindowsHarvesterProcesses(pidFile)
+    if (existsSync(vbsPath)) try { unlinkSync(vbsPath) } catch {}
+    if (existsSync(runnerCmd)) try { unlinkSync(runnerCmd) } catch {}
+    console.log(JSON.stringify({ ok: true, action: 'uninstalled', platform: 'win32', label: DAEMON_LABEL }))
+    return
+  }
+
+  if (action === 'status') {
+    const stateFile = join(logDir, 'harvester-state.json')
+    const state = loadState(stateFile)
+    const pid = existsSync(pidFile) ? Number(readFileSync(pidFile, 'utf8').trim()) : null
+    const loaded = pid ? isPidAlive(pid) : false
+    console.log(JSON.stringify({
+      ok: true,
+      platform: 'win32',
+      installed: existsSync(vbsPath) && existsSync(runnerCmd),
+      loaded,
+      pid: loaded ? pid : null,
+      label: DAEMON_LABEL,
+      machineName: state.machineName || hostname(),
+      serverUrl: state.lastServerUrl || serverUrl || null,
+      startupPath: vbsPath,
+      runnerPath: runnerCmd,
+      logPath,
+      lastRunAt: state.lastRunAt || null,
+      lastSummary: state.lastSummary || null,
+    }, null, 2))
+    return
+  }
+
+  // install: stop any old watcher, write silent auto-restart runner + Startup VBS, launch hidden now
+  stopWindowsHarvesterProcesses(pidFile)
+  mkdirSync(logDir, { recursive: true })
+  mkdirSync(startupDir, { recursive: true })
+  const cleanServer = String(serverUrl || '').replace(/["&|<>^%]/g, '')
+  const serverArg = cleanServer ? ` --server "${cleanServer}"` : ''
+  const cmdContent = [
+    '@echo off',
+    'chcp 65001 >nul',
+    ':loop',
+    `"${process.execPath}" "${scriptPath}" --watch --interval ${intervalMs} --lookback-days ${lookbackDays}${serverArg} >> "${logPath}" 2>&1`,
+    'timeout /t 10 /nobreak >nul',
+    'goto loop',
+    '',
+  ].join('\r\n')
+  writeFileSync(runnerCmd, cmdContent, 'utf8')
+
+  const escapedCmd = runnerCmd.replace(/"/g, '""')
+  const vbsContent = [
+    'Set WshShell = CreateObject("WScript.Shell")',
+    `WshShell.Run """${escapedCmd}""", 0, False`,
+    '',
+  ].join('\r\n')
+  writeFileSync(vbsPath, vbsContent, 'utf8')
+
+  const child = spawn('wscript.exe', [vbsPath], { detached: true, stdio: 'ignore', windowsHide: true })
+  child.unref()
+
+  console.log(JSON.stringify({
+    ok: true,
+    action: 'installed',
+    platform: 'win32',
+    label: DAEMON_LABEL,
+    machineName: hostname(),
+    serverUrl: serverUrl || '(from env)',
+    lookbackDays,
+    startupPath: vbsPath,
+    runnerPath: runnerCmd,
+    logPath,
+    intervalMs,
+  }))
+}
+
+function manageDaemon(action, opts = {}) {
+  const os = platform()
+  if (os === 'darwin') return manageMacDaemon(action, opts)
+  if (os === 'win32') return manageWindowsDaemon(action, opts)
+  console.log(JSON.stringify({
+    ok: false,
+    reason: 'daemon_installer_supports_macos_and_windows',
+    platform: os,
+    hint: 'On Linux, run `node scripts/cap-session-harvester.mjs --watch` under systemd or tmux.',
+  }))
+  process.exit(1)
+}
+
+function manageMacDaemon(action, { intervalMs = 300_000, serverUrl = '', lookbackDays = 14 } = {}) {
   const home = homedir()
   const launchDir = join(home, 'Library', 'LaunchAgents')
   const plistPath = join(launchDir, `${DAEMON_LABEL}.plist`)
@@ -599,13 +726,14 @@ function rotateLogIfLarge() {
 function trySafeSelfFastForwardDetailed() {
   try {
     const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-    const branch = execFileSync('git', ['-C', repoRoot, 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000 }).trim()
+    const gitOpts = { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000, windowsHide: true }
+    const branch = execFileSync('git', ['-C', repoRoot, 'rev-parse', '--abbrev-ref', 'HEAD'], gitOpts).trim()
     if (branch !== 'main') return { ok: false, updated: false, reason: `branch_${branch}` }
-    const dirty = execFileSync('git', ['-C', repoRoot, 'status', '--porcelain'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000 }).trim()
+    const dirty = execFileSync('git', ['-C', repoRoot, 'status', '--porcelain'], gitOpts).trim()
     if (dirty) return { ok: false, updated: false, reason: 'working_tree_dirty' }
-    const before = execFileSync('git', ['-C', repoRoot, 'rev-parse', '--short=7', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000 }).trim()
-    execFileSync('git', ['-C', repoRoot, 'pull', '--ff-only', '--quiet', 'origin', 'main'], { stdio: 'ignore', timeout: 25_000 })
-    const after = execFileSync('git', ['-C', repoRoot, 'rev-parse', '--short=7', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000 }).trim()
+    const before = execFileSync('git', ['-C', repoRoot, 'rev-parse', '--short=7', 'HEAD'], gitOpts).trim()
+    execFileSync('git', ['-C', repoRoot, 'pull', '--ff-only', '--quiet', 'origin', 'main'], { stdio: 'ignore', timeout: 25_000, windowsHide: true })
+    const after = execFileSync('git', ['-C', repoRoot, 'rev-parse', '--short=7', 'HEAD'], gitOpts).trim()
     return { ok: true, updated: Boolean(before && after && before !== after), before, after, reason: before === after ? 'already_up_to_date' : 'updated' }
   } catch (err) {
     return { ok: false, updated: false, reason: String(err?.message || 'git_pull_failed').slice(0, 120) }
@@ -693,9 +821,17 @@ async function main() {
   const lookbackDays = Math.max(1, Math.min(90, Number(get('lookback-days', '14')) || 14))
   const serverUrl = String(get('server', '')).trim().replace(/\/+$/, '')
 
-  if (has('install-daemon')) return manageMacDaemon('install', { intervalMs, serverUrl, lookbackDays })
-  if (has('uninstall-daemon')) return manageMacDaemon('uninstall')
-  if (has('status')) return manageMacDaemon('status', { serverUrl })
+  if (has('install-daemon')) return manageDaemon('install', { intervalMs, serverUrl, lookbackDays })
+  if (has('uninstall-daemon')) return manageDaemon('uninstall')
+  if (has('status')) return manageDaemon('status', { serverUrl })
+
+  if (has('watch')) {
+    try {
+      const logDir = join(homedir(), '.capital-agent')
+      mkdirSync(logDir, { recursive: true })
+      writeFileSync(join(logDir, 'harvester.pid'), String(process.pid), 'utf8')
+    } catch {}
+  }
 
   const pollStepMs = 20_000
   const selfUpdateIntervalMs = 6 * 3600_000
