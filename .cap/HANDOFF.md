@@ -1,19 +1,19 @@
 {
   "schema": "cap-team-handoff/v1",
   "repository": "remote:github.com/RainFlashPoint/capital-agent-skills",
-  "branch": "feat/harvester-handle-remote-self-update",
-  "baseCommit": "7bc4c299c23d48d2484f166e027dcf129befacaf",
-  "sourceCommit": "15a367c5866a2b80c4b55edaf4ed9130c74d0e1b",
-  "sourceTree": "4db03acba5ab7ffea43a2818bb97273021b6d49e",
+  "branch": "fix/harvester-dedupe-30d",
+  "baseCommit": "8c2f4a5d3a7cfcb3c46a8592b3db1f7bc8f899f8",
+  "sourceCommit": "bb261a320f509528372ad7c3b62635c47daac599",
+  "sourceTree": "9b4a29c4211eb650dae70458832fbb4195648f95",
   "changedFiles": [
     "scripts/cap-session-harvester.mjs"
   ],
-  "intent": "Handle fixed self_update command safely via clean main ff-only git pull and ack before clean exit for LaunchAgent restart.",
-  "decisions": "Handle action=self_update with trySafeSelfFastForwardDetailed, ack before exit(0), and set debounceActiveMs=0 on remote collect_now.",
-  "nextActions": "Merge PR and reload local daemon.",
-  "verification": "node --test test-cap-session-harvester (5 ok) and audit-open-source PASS.",
+  "intent": "Avoid redundant re-distillation on small follow-up edits to evaluated sessions and raise maxPerPass cap to 40 for 30d remote backfill.",
+  "decisions": "Gate re-submit on 20KB growth + 30m cooldown, treat record_failed as retryable, and raise maxPerPass cap to 40.",
+  "nextActions": "Merge PR and pull on local Mac daemon.",
+  "verification": "node --test scripts/test-cap-session-harvester.mjs (5 ok) and audit-open-source ok.",
   "invalidatesOn": "Any edit to scripts/cap-session-harvester.mjs.",
   "verificationStatus": "pending-verification",
   "nonTransferable": "Task / Session / authorization / Gate / Delivery / Outbox / PASS",
-  "summarySha256": "ecd9c3728989999f19ff83d0f6c8ef82f00050c7afbeb9c2833c4f4d5b9e8626"
+  "summarySha256": "449ea7c1e2d5006f4b8337164386e8a0f9255ce463dbda36523671b02e1bc858"
 }
