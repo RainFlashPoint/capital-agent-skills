@@ -113,6 +113,66 @@ function inspectGitRepo(cwd, cache) {
   }
 }
 
+function escapeRegExp(s = '') {
+  return String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+export function matchBestWhitelistedSubrepo(candidates = [], excerpt = '') {
+  if (!Array.isArray(candidates) || candidates.length === 0 || !excerpt) return null
+  const text = String(excerpt || '')
+  let best = null
+  let bestScore = 0
+  for (const item of candidates) {
+    const tokens = [...new Set([
+      String(item?.dirName || '').trim(),
+      String(item?.repoSlug || '').trim(),
+    ].filter(t => t.length >= 2))]
+    let score = 0
+    for (const tok of tokens) {
+      const esc = escapeRegExp(tok)
+      const pathHits = (text.match(new RegExp(`(?:^|[^A-Za-z0-9_-])${esc}[\\\\/]`, 'gi')) || []).length
+      const wordHits = (text.match(new RegExp(`(?:^|[^A-Za-z0-9_-])${esc}(?:$|[^A-Za-z0-9_-])`, 'gi')) || []).length
+      score += pathHits * 3 + wordHits
+    }
+    if (score > bestScore) {
+      bestScore = score
+      best = item
+    }
+  }
+  return bestScore > 0 ? best : null
+}
+
+function listWorkspaceWhitelistedRepos(workspaceDir, whitelist, gitCache, workspaceCache) {
+  const key = String(workspaceDir || '').trim()
+  if (!key) return []
+  if (workspaceCache.has(key)) return workspaceCache.get(key)
+  const found = []
+  try {
+    const entries = readdirSync(key, { withFileTypes: true })
+    let checked = 0
+    for (const ent of entries) {
+      if (checked >= 40) break
+      if (!ent.isDirectory() || ent.isSymbolicLink()) continue
+      if (ent.name.startsWith('.') || ent.name === 'node_modules') continue
+      const childDir = join(key, ent.name)
+      if (!existsSync(join(childDir, '.git'))) continue
+      checked += 1
+      const info = inspectGitRepo(childDir, gitCache)
+      if (!info?.origin) continue
+      const check = isRepoAllowed(info.origin, whitelist)
+      if (!check.allowed) continue
+      found.push({
+        dirName: ent.name,
+        repoSlug: check.locator.path.split('/').pop() || ent.name,
+        gitInfo: info,
+        locator: check.locator,
+      })
+    }
+  } catch {}
+  workspaceCache.set(key, found)
+  return found
+}
+
 function walkJsonlFiles(rootDir, { maxFiles = 250, maxDepth = 5, minMtimeMs = 0 } = {}) {
   const out = []
   if (!rootDir || !existsSync(rootDir)) return out
@@ -222,7 +282,7 @@ const ROOT_CAUSE_SCORE_RE = /(?:Exception|Error:|Traceback|根因|原因|修复|
 const ACTIVE_SESSION_DEBOUNCE_MS = 3 * 60_000
 const SESSION_RESUBMIT_MIN_GROWTH_BYTES = 20_000
 const SESSION_RESUBMIT_COOLDOWN_MS = 30 * 60_000
-const EXTRACTOR_VERSION = 2
+const EXTRACTOR_VERSION = 3
 
 function scoreEngineeringTurn(turn) {
   const text = String(turn?.text || '')
@@ -360,6 +420,7 @@ export async function runHarvesterOnce({
   })
 
   const gitCache = new Map()
+  const workspaceCache = new Map()
   const summary = {
     ok: true,
     scanned: 0,
@@ -401,8 +462,14 @@ export async function runHarvesterOnce({
       })
     }
     const prev = state.files[src.path]
-    // Re-evaluate once if a session was previously skipped under an older truncated extractor (v1 -> v2 middle-turn root-cause extraction)
-    const needsExtractorUpgrade = Boolean(prev && prev.status === 'skipped_low_value' && Number(prev.extractorVersion || 1) < EXTRACTOR_VERSION)
+    // Re-evaluate once if a session was previously skipped under an older extractor (v1->v2 middle-turn, v2->v3 parent-workspace multi-repo)
+    const prevVer = Number(prev?.extractorVersion || 1)
+    const needsExtractorUpgrade = Boolean(
+      prev && (
+        (prev.status === 'skipped_low_value' && prevVer < 2)
+        || (prev.status === 'not_git_repo' && prevVer < EXTRACTOR_VERSION)
+      ),
+    )
     if (!forceRescan && !needsExtractorUpgrade && prev && prev.mtimeMs === src.mtimeMs && prev.size === src.size) {
       summary.skippedUnchanged += 1
       continue
@@ -441,20 +508,28 @@ export async function runHarvesterOnce({
     if (!originUrl) {
       if (isBareProtectedMacDir(parsed.cwd, homeDir)) {
         summary.skippedOutsideWhitelist += 1
-        state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: 'not_git_repo' }
+        state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: 'not_git_repo', extractorVersion: EXTRACTOR_VERSION }
         continue
       }
       if (!built) {
         summary.skippedNonDev += 1
-        state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: 'no_engineering_signal' }
+        state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: 'no_engineering_signal', extractorVersion: EXTRACTOR_VERSION }
         continue
       }
       gitInfo = inspectGitRepo(parsed.cwd, gitCache)
       originUrl = gitInfo?.origin || ''
+      if (!originUrl) {
+        const subRepos = listWorkspaceWhitelistedRepos(parsed.cwd, whitelist, gitCache, workspaceCache)
+        const matchedSub = matchBestWhitelistedSubrepo(subRepos, built.excerpt)
+        if (matchedSub?.gitInfo?.origin) {
+          gitInfo = matchedSub.gitInfo
+          originUrl = matchedSub.gitInfo.origin
+        }
+      }
     }
     if (!originUrl) {
       summary.skippedOutsideWhitelist += 1
-      state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: 'not_git_repo' }
+      state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: 'not_git_repo', extractorVersion: EXTRACTOR_VERSION }
       continue
     }
 
@@ -543,7 +618,7 @@ export async function runHarvesterOnce({
     body: JSON.stringify({
       machine_name: machineName,
       machine_platform: machinePlatform,
-      client_version: 'harvester/1.4',
+      client_version: 'harvester/1.5',
       server_url: resolvedServer,
       summary: {
         scanned: summary.scanned,
@@ -831,7 +906,7 @@ async function pollAndExecuteRemoteCommand({
   const machinePlatform = String(platform() || '').trim()
 
   const pollRes = await fetchImpl(
-    `${resolvedServer}/api/experience/harvester/commands/poll?machine_name=${encodeURIComponent(machineName)}&platform=${encodeURIComponent(machinePlatform)}&client_version=${encodeURIComponent('harvester/1.4')}`,
+    `${resolvedServer}/api/experience/harvester/commands/poll?machine_name=${encodeURIComponent(machineName)}&platform=${encodeURIComponent(machinePlatform)}&client_version=${encodeURIComponent('harvester/1.5')}`,
     { headers: { 'x-user-key': resolvedKey, accept: 'application/json' }, signal: AbortSignal.timeout(10_000) },
   ).catch(() => null)
   if (!pollRes || !pollRes.ok) return null
