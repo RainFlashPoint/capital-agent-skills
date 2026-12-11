@@ -171,6 +171,13 @@ if (args.local) {
   process.stdout.write(`Capital Agent 本地模式安装完成。${installed.join('，')}${migrationDetail(legacyMigration)}。不会连接平台、创建 Task、调用 MCP/Harness 或累积 Outbox；测试与评审证据保留在本地。配置保存在 ${configFile}。\n${clientRestartNotice()}\n`)
   process.exit()
 }
+if (userKey && !args.local && serverUrl) {
+  const probe = await checkPlatformHandshake(serverUrl, userKey, fetch, { clientId, clientName: hostname(), clientVersion: 'setup', mcpReachable: true, capabilities: {} }).catch(() => ({ ok: false, status: 0 }))
+  if (probe?.status === 401 || probe?.status === 403) {
+    process.stdout.write('检测到本机已有登录凭证已失效（401），正在重新发起浏览器设备授权...\n')
+    userKey = ''
+  }
+}
 if (!userKey) {
   const response = await fetch(`${serverUrl}/api/device-auth/start`,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})
   const body = await response.json(); if (!response.ok) throw new Error(body.msg || '无法启动设备授权')
