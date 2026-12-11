@@ -1,19 +1,19 @@
 {
   "schema": "cap-team-handoff/v1",
   "repository": "remote:github.com/RainFlashPoint/capital-agent-skills",
-  "branch": "fix/harvester-dedupe-30d",
-  "baseCommit": "8c2f4a5d3a7cfcb3c46a8592b3db1f7bc8f899f8",
-  "sourceCommit": "bb261a320f509528372ad7c3b62635c47daac599",
-  "sourceTree": "9b4a29c4211eb650dae70458832fbb4195648f95",
+  "branch": "feat/harvester-windows-daemon",
+  "baseCommit": "ee8a6ae9ee29d63cecce5720c6ad171ee04dce68",
+  "sourceCommit": "fd6696f0af46a9dbe6dbf5630c562c0ef018899c",
+  "sourceTree": "1b1fc9f79bdd7967c0d66d1cbd4f38873a3dbf81",
   "changedFiles": [
     "scripts/cap-session-harvester.mjs"
   ],
-  "intent": "Avoid redundant re-distillation on small follow-up edits to evaluated sessions and raise maxPerPass cap to 40 for 30d remote backfill.",
-  "decisions": "Gate re-submit on 20KB growth + 30m cooldown, treat record_failed as retryable, and raise maxPerPass cap to 40.",
-  "nextActions": "Merge PR and pull on local Mac daemon.",
-  "verification": "node --test scripts/test-cap-session-harvester.mjs (5 ok) and audit-open-source ok.",
+  "intent": "Support --install-daemon, --status, and --uninstall-daemon natively on Windows without admin/UAC or terminal popups.",
+  "decisions": "Use silent Startup VBS + auto-restarting cmd loop on win32, set windowsHide on all git/powershell child calls, and write harvester.pid in watch mode.",
+  "nextActions": "Merge PR and instruct Windows teammates to re-run the one-liner.",
+  "verification": "node --test scripts/test-cap-session-harvester.mjs (5 ok), audit-open-source ok, --status ok on macOS.",
   "invalidatesOn": "Any edit to scripts/cap-session-harvester.mjs.",
   "verificationStatus": "pending-verification",
   "nonTransferable": "Task / Session / authorization / Gate / Delivery / Outbox / PASS",
-  "summarySha256": "449ea7c1e2d5006f4b8337164386e8a0f9255ce463dbda36523671b02e1bc858"
+  "summarySha256": "1b998b68ffdb2c315c9060a330e3ae1768094be579686164516a7d87c6ca08f9"
 }
