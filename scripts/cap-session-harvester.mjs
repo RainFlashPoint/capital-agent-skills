@@ -293,6 +293,10 @@ function saveState(stateFile, state) {
   writeFileSync(stateFile, JSON.stringify(state, null, 2), 'utf8')
 }
 
+function cleanEnvValue(value = '') {
+  return String(value || '').trim().replace(/^(['"])(.*)\1$/, '$2').trim()
+}
+
 export async function runHarvesterOnce({
   homeDir = homedir(),
   serverUrl = '',
@@ -304,9 +308,9 @@ export async function runHarvesterOnce({
   fetchImpl = fetch,
 } = {}) {
   const cfg = await readClientConfig(homeDir)
-  const resolvedServer = String(serverUrl || process.env.CAPITAL_AGENT_SERVER_URL || cfg.CAPITAL_AGENT_SERVER_URL || '').trim().replace(/\/+$/, '')
-  const resolvedKey = String(userKey || process.env.CAPITAL_AGENT_USER_KEY || cfg.CAPITAL_AGENT_USER_KEY || '').trim()
-  const mode = String(process.env.CAPITAL_AGENT_MODE || cfg.CAPITAL_AGENT_MODE || '').trim().toLowerCase()
+  const resolvedServer = cleanEnvValue(serverUrl || process.env.CAPITAL_AGENT_SERVER_URL || cfg.CAPITAL_AGENT_SERVER_URL).replace(/\/+$/, '')
+  const resolvedKey = cleanEnvValue(userKey || process.env.CAPITAL_AGENT_USER_KEY || cfg.CAPITAL_AGENT_USER_KEY)
+  const mode = cleanEnvValue(process.env.CAPITAL_AGENT_MODE || cfg.CAPITAL_AGENT_MODE).toLowerCase()
   if (mode === 'local' || !resolvedServer || !resolvedKey) {
     return { ok: false, skipped: true, reason: 'client_not_configured' }
   }
@@ -319,7 +323,11 @@ export async function runHarvesterOnce({
     signal: AbortSignal.timeout(15_000),
   })
   if (!cfgRes.ok) {
-    return { ok: false, reason: `whitelist_fetch_http_${cfgRes.status}` }
+    return {
+      ok: false,
+      reason: `whitelist_fetch_http_${cfgRes.status}`,
+      ...(cfgRes.status === 401 ? { hint: 'CAPITAL_AGENT_USER_KEY rejected (401). Re-run setup.sh to refresh login credentials.' } : {}),
+    }
   }
   const cfgJson = await cfgRes.json()
   const whitelist = cfgJson?.data || {}
@@ -331,6 +339,7 @@ export async function runHarvesterOnce({
 
   const sources = [
     ...walkJsonlFiles(join(homeDir, '.codex', 'sessions'), { maxFiles: 800, minMtimeMs }).map(f => ({ ...f, kind: 'codex' })),
+    ...walkJsonlFiles(join(homeDir, '.codex', 'archived_sessions'), { maxFiles: 400, minMtimeMs }).map(f => ({ ...f, kind: 'codex' })),
     ...walkJsonlFiles(join(homeDir, '.claude', 'projects'), { maxFiles: 400, minMtimeMs }).map(f => ({ ...f, kind: 'claude' })),
   ].sort((a, b) => b.mtimeMs - a.mtimeMs)
 
@@ -751,9 +760,9 @@ async function pollAndExecuteRemoteCommand({
   fetchImpl = fetch,
 } = {}) {
   const cfg = await readClientConfig(homeDir)
-  const resolvedServer = String(serverUrl || process.env.CAPITAL_AGENT_SERVER_URL || cfg.CAPITAL_AGENT_SERVER_URL || '').trim().replace(/\/+$/, '')
-  const resolvedKey = String(userKey || process.env.CAPITAL_AGENT_USER_KEY || cfg.CAPITAL_AGENT_USER_KEY || '').trim()
-  const mode = String(process.env.CAPITAL_AGENT_MODE || cfg.CAPITAL_AGENT_MODE || '').trim().toLowerCase()
+  const resolvedServer = cleanEnvValue(serverUrl || process.env.CAPITAL_AGENT_SERVER_URL || cfg.CAPITAL_AGENT_SERVER_URL).replace(/\/+$/, '')
+  const resolvedKey = cleanEnvValue(userKey || process.env.CAPITAL_AGENT_USER_KEY || cfg.CAPITAL_AGENT_USER_KEY)
+  const mode = cleanEnvValue(process.env.CAPITAL_AGENT_MODE || cfg.CAPITAL_AGENT_MODE).toLowerCase()
   if (mode === 'local' || !resolvedServer || !resolvedKey) return null
   const machineName = String(hostname() || 'unknown-host').trim()
 
