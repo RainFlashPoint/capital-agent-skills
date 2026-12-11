@@ -579,6 +579,22 @@ function rotateLogIfLarge() {
   } catch {}
 }
 
+function trySafeSelfFastForwardDetailed() {
+  try {
+    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+    const branch = execFileSync('git', ['-C', repoRoot, 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000 }).trim()
+    if (branch !== 'main') return { ok: false, updated: false, reason: `branch_${branch}` }
+    const dirty = execFileSync('git', ['-C', repoRoot, 'status', '--porcelain'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000 }).trim()
+    if (dirty) return { ok: false, updated: false, reason: 'working_tree_dirty' }
+    const before = execFileSync('git', ['-C', repoRoot, 'rev-parse', '--short=7', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000 }).trim()
+    execFileSync('git', ['-C', repoRoot, 'pull', '--ff-only', '--quiet', 'origin', 'main'], { stdio: 'ignore', timeout: 25_000 })
+    const after = execFileSync('git', ['-C', repoRoot, 'rev-parse', '--short=7', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000 }).trim()
+    return { ok: true, updated: Boolean(before && after && before !== after), before, after, reason: before === after ? 'already_up_to_date' : 'updated' }
+  } catch (err) {
+    return { ok: false, updated: false, reason: String(err?.message || 'git_pull_failed').slice(0, 120) }
+  }
+}
+
 async function pollAndExecuteRemoteCommand({
   homeDir = homedir(),
   serverUrl = '',
@@ -599,7 +615,19 @@ async function pollAndExecuteRemoteCommand({
   if (!pollRes || !pollRes.ok) return null
   const pollJson = await pollRes.json().catch(() => null)
   const cmd = pollJson?.data?.command
-  if (!cmd || cmd.action !== 'collect_now' || !cmd.id) return null
+  if (!cmd || !['collect_now', 'self_update'].includes(cmd.action) || !cmd.id) return null
+
+  if (cmd.action === 'self_update') {
+    const upd = trySafeSelfFastForwardDetailed()
+    const status = upd.ok ? 'completed' : 'failed'
+    await fetchImpl(`${resolvedServer}/api/experience/harvester/commands/${encodeURIComponent(cmd.id)}/ack`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-user-key': resolvedKey },
+      body: JSON.stringify({ machine_name: machineName, status, result: upd }),
+      signal: AbortSignal.timeout(10_000),
+    }).catch(() => {})
+    return { commandId: cmd.id, action: 'self_update', status, result: upd, shouldRestart: upd.updated === true }
+  }
 
   const cmdLookback = Math.max(1, Math.min(90, Number(cmd.params?.lookback_days || 14)))
   const cmdMax = Math.max(1, Math.min(20, Number(cmd.params?.max_per_pass || 10)))
@@ -614,6 +642,7 @@ async function pollAndExecuteRemoteCommand({
       lookbackDays: cmdLookback,
       maxPerPass: cmdMax,
       forceRescan: cmdForce,
+      debounceActiveMs: 0,
       fetchImpl,
     })
     if (!runResult?.ok) runStatus = 'failed'
@@ -628,23 +657,11 @@ async function pollAndExecuteRemoteCommand({
     body: JSON.stringify({ machine_name: machineName, status: runStatus, result: runResult }),
     signal: AbortSignal.timeout(10_000),
   }).catch(() => {})
-  return { commandId: cmd.id, status: runStatus, result: runResult }
+  return { commandId: cmd.id, action: 'collect_now', status: runStatus, result: runResult, shouldRestart: false }
 }
 
 function trySafeSelfFastForward() {
-  try {
-    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-    const branch = execFileSync('git', ['-C', repoRoot, 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000 }).trim()
-    if (branch !== 'main') return false
-    const dirty = execFileSync('git', ['-C', repoRoot, 'status', '--porcelain'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000 }).trim()
-    if (dirty) return false
-    const before = execFileSync('git', ['-C', repoRoot, 'rev-parse', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000 }).trim()
-    execFileSync('git', ['-C', repoRoot, 'pull', '--ff-only', '--quiet', 'origin', 'main'], { stdio: 'ignore', timeout: 20_000 })
-    const after = execFileSync('git', ['-C', repoRoot, 'rev-parse', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000 }).trim()
-    return Boolean(before && after && before !== after)
-  } catch {
-    return false
-  }
+  return trySafeSelfFastForwardDetailed().updated === true
 }
 
 async function main() {
@@ -696,6 +713,7 @@ async function main() {
       const executed = await pollAndExecuteRemoteCommand({ serverUrl }).catch(() => null)
       if (executed) {
         console.log(JSON.stringify({ at: new Date().toISOString(), remoteCommand: executed }))
+        if (executed.shouldRestart) process.exit(0)
       }
     }
   } while (true)
