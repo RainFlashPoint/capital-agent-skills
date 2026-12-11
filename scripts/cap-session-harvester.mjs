@@ -218,6 +218,8 @@ export function parseClaudeSessionJsonl(rawText = '') {
 
 const ROOT_CAUSE_SCORE_RE = /(?:Exception|Error:|Traceback|根因|原因|修复|改为|解决|兜底|避坑|结论|定位到|排查|diff|patch|NullPointer|Timeout|deadlock|并发|事务|死循环|不兼容|返回码|状态码)/gi
 const ACTIVE_SESSION_DEBOUNCE_MS = 3 * 60_000
+const SESSION_RESUBMIT_MIN_GROWTH_BYTES = 20_000
+const SESSION_RESUBMIT_COOLDOWN_MS = 30 * 60_000
 
 function scoreEngineeringTurn(turn) {
   const text = String(turn?.text || '')
@@ -352,6 +354,15 @@ export async function runHarvesterOnce({
       summary.skippedUnchanged += 1
       continue
     }
+    // Avoid re-distilling the same session file on small follow-up messages after it was already evaluated
+    if (!forceRescan && prev && ['recorded', 'skipped_low_value', 'duplicate'].includes(prev.status)) {
+      const growth = Math.max(0, src.size - Number(prev.size || 0))
+      const sinceLast = Date.now() - Number(prev.submittedAt || 0)
+      if (growth < SESSION_RESUBMIT_MIN_GROWTH_BYTES || sinceLast < SESSION_RESUBMIT_COOLDOWN_MS) {
+        summary.skippedUnchanged += 1
+        continue
+      }
+    }
     // Wait until active chat has been idle for debounceActiveMs (default 3m) so we capture complete diagnosis & fix
     if (debounceActiveMs > 0 && (Date.now() - src.mtimeMs) < debounceActiveMs) {
       summary.skippedActive += 1
@@ -437,10 +448,16 @@ export async function runHarvesterOnce({
       })
       const postJson = await postRes.json().catch(() => ({}))
       const st = String(postJson?.data?.status || '')
-      if (postRes.ok && postJson?.code === 0) {
+      if (postRes.ok && postJson?.code === 0 && postJson?.data?.ok !== false && st !== 'record_failed') {
         if (st === 'recorded') summary.recorded += 1
         else summary.skippedLowValue += 1
-        state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: st || 'done', docId: postJson?.data?.docId || '' }
+        state.files[src.path] = {
+          mtimeMs: src.mtimeMs,
+          size: src.size,
+          status: st || 'done',
+          docId: postJson?.data?.docId || '',
+          submittedAt: Date.now(),
+        }
       } else {
         summary.errors += 1
       }
@@ -459,7 +476,7 @@ export async function runHarvesterOnce({
     body: JSON.stringify({
       machine_name: machineName,
       machine_platform: machinePlatform,
-      client_version: 'harvester/1.2',
+      client_version: 'harvester/1.3',
       server_url: resolvedServer,
       summary: {
         scanned: summary.scanned,
@@ -630,7 +647,7 @@ async function pollAndExecuteRemoteCommand({
   }
 
   const cmdLookback = Math.max(1, Math.min(90, Number(cmd.params?.lookback_days || 14)))
-  const cmdMax = Math.max(1, Math.min(20, Number(cmd.params?.max_per_pass || 10)))
+  const cmdMax = Math.max(1, Math.min(40, Number(cmd.params?.max_per_pass || 10)))
   const cmdForce = cmd.params?.force_rescan === true
   let runStatus = 'completed'
   let runResult = {}
@@ -672,7 +689,7 @@ async function main() {
     return i >= 0 && argv[i + 1] ? argv[i + 1] : d
   }
   const intervalMs = Math.max(60_000, Number(get('interval', '300000')) || 300_000)
-  const maxPerPass = Math.max(1, Math.min(20, Number(get('max-per-pass', '5')) || 5))
+  const maxPerPass = Math.max(1, Math.min(40, Number(get('max-per-pass', '5')) || 5))
   const lookbackDays = Math.max(1, Math.min(90, Number(get('lookback-days', '14')) || 14))
   const serverUrl = String(get('server', '')).trim().replace(/\/+$/, '')
 
