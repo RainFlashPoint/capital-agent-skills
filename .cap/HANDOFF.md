@@ -1,20 +1,21 @@
 {
   "schema": "cap-team-handoff/v1",
   "repository": "remote:github.com/RainFlashPoint/capital-agent-skills",
-  "branch": "fix/audit-hardening-skills",
-  "baseCommit": "3519780cabfc121b1212ebcbc6d4a77bd7b725e5",
-  "sourceCommit": "d93b656aacd094d4c30bf19cf5298a9ed5e67e62",
-  "sourceTree": "373cd2eb2da6e9ea13b805d25df6b02fbbe84e7e",
+  "branch": "feat/harvester-v2-streaming-episodes",
+  "baseCommit": "251050f739c653f6212deabbce7338a59f43bb66",
+  "sourceCommit": "a482a86aee7f7d19c0e4312617f7bf3c77312072",
+  "sourceTree": "f927a31ddb17aa487eb1f1161243bbed01dc9eb7",
   "changedFiles": [
     "scripts/cap-session-harvester.mjs",
-    "scripts/test-cap-session-harvester.mjs"
+    "scripts/harvester-stream-v2.mjs",
+    "scripts/test-harvester-stream-v2.mjs"
   ],
-  "intent": "Fix Skills harvester audit items: #8 stop caching queued_async as terminal (re-check after 10m grace window), #9 mark interrupted or errored mega-sessions incomplete so remaining segments resume next pass, #12 reserve dedicated budget for top human corrections/business-boundary turns during maxChars truncation.",
-  "decisions": "Bump EXTRACTOR_VERSION to 6 and preserve backward-compatible state file format.",
-  "nextActions": "Merge PR to main; online daemons can self-update.",
-  "verification": "node --test scripts/test-cap-session-harvester.mjs (10/10 passed).",
-  "invalidatesOn": "Edits to scripts/cap-session-harvester.mjs.",
+  "intent": "Upgrade local session harvester to v2.0: remove 32MiB cap with native byte-offset streaming + .jsonl.zst Zstd streaming decompression, line-1 early abort for all subagent/exec sessions, cross-pass pendingEpisode preservation, repo-isolated Episode aggregation with 5-slot human-correction-first formatting, full-content SHA-256 deduplication, structured JSON/JDBC/PEM redaction, and server+user scoped durable JSONL outbox with pre-send live whitelist verification and exponential backoff.",
+  "decisions": "Keep zero third-party native dependencies (Node built-in zlib.createZstdDecompress with zstd CLI fallback, atomic JSON state + JSONL outbox) for seamless macOS and Windows Git Bash installs.",
+  "nextActions": "Merge PR #43 to main; align Server compat PR and let online daemons self-update.",
+  "verification": "node --test scripts/test-harvester-stream-v2.mjs scripts/test-cap-session-harvester.mjs (21/21 passed) + full 4,747-file real dry-run (0 parse errors, 842 Episodes, 190 human corrections).",
+  "invalidatesOn": "Edits to scripts/harvester-stream-v2.mjs or scripts/cap-session-harvester.mjs.",
   "verificationStatus": "pending-verification",
   "nonTransferable": "Task / Session / authorization / Gate / Delivery / Outbox / PASS",
-  "summarySha256": "217c827a88f066ae9ec0ba89c16f1ad0b1201e3155cb41e6770dd6f02e3124e8"
+  "summarySha256": "73a1c5dbe708d903de3d0c3056aaccdfafa93d90a390c61b62d3fcbf9765154e"
 }
