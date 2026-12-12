@@ -33,11 +33,11 @@ const BUSINESS_CONSTRAINT_RE = /(?:业务上|业务规则|业务边界|口径|�
 const BUSINESS_DOMAIN_RE = /(?:支付|退款|退货|绑卡|解绑|代付|放款|还款|分账|清结算|对账|账单|账期|授信|风控|决策引擎|特征|额度|注销|开户|资方|资金方|渠道|回调|通知应答|幂等|防重|DTS|双向同步|数据迁移|状态机|查单|短信|送达回执)/i
 const ROOT_CAUSE_RE = /(?:根因|根本原因|原因在于|定位到|排查发现|实际是因为|问题出在|fixed|root cause|bug|exception|stacktrace|timeout|503|502|500|NullPointer|IllegalState|OutOfBounds|SQLSyntax|Deadlock|Connection refused)/i
 const VERIFIED_L3_PROD_RE = /(?:线上验证通过|生产验证通过|生产已验证|线上已恢复|生产无回归|线上无回归|(?<![a-zA-Z0-9_])prod(?:uction)?\s+verified\b|verified\s+in\s+prod)/i
-const VERIFIED_L2_CI_RE = /(?:(?:GitHub\s+Actions|GitLab\s+CI|CI|pipeline|流水线)[^\n。]{0,30}(?:全绿|通过|green|passed)|已合入\s*(?:main|master)|merged\s+(?:to|into)\s+(?:main|master)|已上线并验证|发布验证通过)/i
+const VERIFIED_L2_CI_RE = /(?:(?:GitHub\s+Actions|GitLab\s+CI|\bCI\b|(?<![a-zA-Z0-9_])pipeline\b|流水线)[^\n。]{0,30}(?:全绿|通过|(?<![a-zA-Z0-9_])green\b|(?<![a-zA-Z0-9_])passed\b)|已合入\s*(?:main|master)|merged\s+(?:to|into)\s+(?:main|master)|已上线并验证|发布验证通过)/i
 const VERIFIED_L1_LOCAL_RE = /(?:验证通过|测试通过|单测通过|回归通过|(?<![a-zA-Z0-9_])passed\b|\b0\s+failed\b|all\s+green|exit\s+code\s+0|(?<![a-zA-Z0-9_])verified\b(?![a-zA-Z0-9_]))/i
 const UNDEPLOYED_CAVEAT_RE = /(?:尚未部署|还未部署|未部署|未上线|还未上线|未发布|仅本地|待上线|待发布|正在构建|还没有[^\n。]{0,16}(?:验收|启动|上线|验证)|尚未验收|待验收|未验收|not\s+yet\s+deployed|not\s+deployed)/i
 const CONDITIONAL_VERIFIED_RE = /(?:只有[^\n。]{0,48}(?:验证通过|测试通过|通过后)|(?:验证|测试|回归)通过后(?:才|再|方)|(?:如果|若|待|需|需要|要求|必须|应当)[^\n。]{0,30}(?:验证通过|测试通过|通过后)|通过后方可|only\s+after[^\n.]{0,30}(?:pass|verified))/i
-const NEGATED_VERIFIED_RE = /(?:(?:未|未能|没有|没|不|并非|尚未|还没|仍未|失败|无法)\s*(?:验证通过|测试通过|回归通过|完全修复|修复|上线|通过|生效|验证)|(?:不能说|仍不能|尚不能|不可说|不能宣称|不能算|不算|不代表|不能证明|无法证明)[^\n。]{0,24}(?:通过|全绿|验证|修复|passed|verified)|(?:not|never|didn'?t|did\s+not|failed\s+to|hasn'?t|have\s+not|cannot\s+claim)\s+(?:pass|passed|verify|verified|fix|fixed)|(?:验证|测试|单测|回归|构建|部署)\s*(?:失败|未通过|不通过|没通过)|(?:tests?|verification|build|deploy)\s+failed|\b0\s+passed\b)/i
+const NEGATED_VERIFIED_RE = /(?:(?:未|未能|没有|没|不|并非|尚未|还没|仍未|失败|无法)\s*(?:验证通过|测试通过|回归通过|完全修复|修复|上线|通过|生效|验证)|(?:不能说|仍不能|尚不能|不可说|不能宣称|不能算|不算|不代表|不能证明|无法证明)[^\n。]{0,24}(?:通过|全绿|验证|修复|passed|verified)|最后报[^\n。]{0,30}(?:失败|错误|无镜像|binding|error)|(?:not|never|didn'?t|did\s+not|failed\s+to|hasn'?t|have\s+not|cannot\s+claim)\s+(?:pass|passed|verify|verified|fix|fixed)|(?:验证|测试|单测|回归|构建|部署)\s*(?:失败|未通过|不通过|没通过)|(?:tests?|verification|build|deploy)\s+failed|\b0\s+passed\b)/i
 const USER_REFUTE_VERIFIED_RE = /(?:还是报错|仍然报错|依然报错|没修好|未修好|没生效|不通过|未通过|没通过|验证失败|测试失败|回归失败|不对|搞错了|不是这样|推翻|回滚了|still\s+fail|not\s+fixed|still\s+broken|did\s+not\s+pass|didn'?t\s+pass)/i
 const REJECTED_RE = /(?:否决|放弃|回退|回滚|不可行|行不通|失败了|还是报错|没生效|不采纳|revert|rolled back|failed)/i
 const ENGINEERING_SIGNAL_RE = /(?:error|exception|stack|bug|fix|patch|commit|sql|select|update|docker|nginx|systemd|k8s|redis|mysql|postgres|rabbitmq|git|api|http|50[0-4]|40[0-9]|timeout|nullpointer|排查|报错|异常|修复|上线|发版|回滚|根因|日志|接口|配置|权限|数据库|代码|单测|回归|脚本|构建|部署|对账|额度|还款|绑卡|开户|注销|业务规则|口径|分账|代付|退款|账期|DTS|授信)/i
@@ -1304,13 +1304,19 @@ export function resolveEpisodeRepositories({
   const sessionOriginCanon = parseGitRemoteLocator(explicit || cwdUrl)?.canonical || ''
 
   const buildResult = (primaryCanon, reason) => {
-    const extraRelated = [...allowedModified, ...allowedTouched].filter(u => norm(u) !== norm(primaryCanon))
+    const primaryNorm = norm(primaryCanon)
+    const primarySlug = primaryNorm.split('/').pop() || ''
+    const extraRelated = [...allowedModified, ...allowedTouched].filter(u => norm(u) !== primaryNorm)
     const textRelated = findRelatedWhitelistedRepos(excerptText, primaryCanon, whitelist, [...cwdSubrepoUrls, ...extraRelated], parseGitRemoteLocator, isRepoAllowed)
     const mergedRel = []
-    const seenRel = new Set([norm(primaryCanon)])
+    const seenRel = new Set([primaryNorm])
+    const seenSlugs = new Set(primarySlug ? [primarySlug] : [])
     for (const r of [...extraRelated.map(norm), ...textRelated]) {
       if (!r || seenRel.has(r)) continue
+      const slug = r.split('/').pop() || ''
+      if (slug && seenSlugs.has(slug)) continue
       seenRel.add(r)
+      if (slug) seenSlugs.add(slug)
       mergedRel.push(r)
     }
     return {

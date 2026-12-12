@@ -1086,6 +1086,21 @@ test('v2.2 #2 rejects all 5 real verification false positives (#79, #149, #238, 
   checkL0('https://git.corp.example/fin/gu-bei', [], '根因在配置开关：只有配置校验、凭据检查和最小验证通过后，才能显式启用。', '#244 conditional')
   // #273: meta-negation ("仍不能说全绿测试通过")
   checkL0('https://git.corp.example/fin/gu-bei', [], '根因已定位；两条诚实边界（仍不能说"全绿测试通过"）：待继续补测。', '#273 meta-negation')
+  // "cipher" / "financial" must NEVER match `\bCI\b` as L2_ci_or_merge!
+  const fCipher = scoreAndFormatEpisode({
+    cwd: '/work/rule-engine',
+    startTs: 1000,
+    endTs: 2000,
+    changedFiles: ['RuleService.java'],
+    referencedFiles: ['RuleService.java'],
+    exceptionNames: ['RuntimeException'],
+    turns: [
+      { role: 'user', text: '排查 RuleService.java cipher 报错', ts: 1000 },
+      { role: 'assistant', text: 'spawn 空 cipher 泄漏已 RED→GREEN 修复，单测验证通过 passed。', ts: 2000 },
+    ],
+  }, { maxChars: 4000, sourceRepo: 'https://git.corp.example/fin/rule-engine', primaryRepo: 'https://git.corp.example/fin/rule-engine' })
+  assert.ok(fCipher)
+  assert.equal(fCipher.verificationLevel, 'L1_local_test', 'substring "cipher" must NOT trigger L2_ci_or_merge')
 })
 
 test('v2.2 #3 cross-repo read-only tmpdir path extraction, #188 non-whitelisted subdir rejection, mirror-host dedup, and "能不能直接" non-correction', async () => {
