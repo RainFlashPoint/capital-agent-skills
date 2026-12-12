@@ -1353,3 +1353,38 @@ test('v2.3 #3 redaction closes space-separated AccessKey/token, Chinese password
   assert.ok(fmt.excerpt.includes('internal-git/fin/svc-pay'), 'formatted metadata must use internal-git display host')
   assert.equal(fmt.redactionRisk.highRisk, false)
 })
+
+test('v2.4 async recheck counts already_processed(recorded/quarantined) accurately without misclassifying as skippedLowValue', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hv24-async-stats-'))
+  try {
+    const sessDir = join(dir, '.codex', 'sessions', '2026', '12', '12')
+    mkdirSync(sessDir, { recursive: true })
+    writeFileSync(join(sessDir, 'async-ok.jsonl'), [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'a1', cwd: '/work/svc-a', git: { repository_url: 'https://git.corp.example/fin/svc-a.git' } } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-12T01:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '不对，ASYNC_RULE_A 不能覆盖历史对账状态，排查 SyncService.java！' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-12T01:01:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已在 SyncService.java 修复并单测验证通过 passed。' }] } }),
+    ].join('\n') + '\n', 'utf8')
+
+    const res = await runHarvesterOnce({
+      homeDir: dir,
+      serverUrl: 'https://agent.corp.example',
+      userKey: 'u1',
+      lookbackDays: 30,
+      debounceActiveMs: 0,
+      fetchImpl: async (url) => {
+        if (String(url).endsWith('/config')) {
+          return { ok: true, status: 200, json: async () => ({ code: 0, data: { allowed_hosts: ['git.corp.example'], allowed_repo_paths: [] } }) }
+        }
+        if (String(url).endsWith('/distill-and-record')) {
+          return { ok: true, status: 200, json: async () => ({ code: 0, data: { ok: true, status: 'already_processed', previousStatus: 'recorded', docId: 'doc_async_1' } }) }
+        }
+        return { ok: true, status: 200, json: async () => ({ code: 0, data: { ok: true } }) }
+      },
+    })
+    assert.equal(res.ok, true)
+    assert.equal(res.recorded, 1, 'already_processed with previousStatus=recorded MUST count as recorded')
+    assert.equal(res.skippedLowValue, 0, 'already_processed(recorded) MUST NOT count as skippedLowValue')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

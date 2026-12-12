@@ -1140,11 +1140,26 @@ export async function runHarvesterOnce({
           reasons: postJson?.data?.reasons || ['server_sensitive_risk'],
           updatedAt: Date.now(),
         }
-      } else if (postRes.ok && postJson?.code === 0 && postJson?.data?.ok !== false && st !== 'record_failed' && st !== 'partial_record_failed') {
-        if (st === 'recorded') summary.recorded += 1
-        else if (st === 'queued_async') summary.queuedAsync += 1
-        else summary.skippedLowValue += 1
-        const finalStatus = st || 'done'
+      } else if (postRes.ok && postJson?.code === 0 && postJson?.data?.ok !== false && st !== 'record_failed' && st !== 'partial_record_failed' && st !== 'receipt_persist_failed') {
+        const prevSt = String(postJson?.data?.previousStatus || '')
+        let finalStatus = st || 'done'
+        if (st === 'recorded') {
+          summary.recorded += 1
+        } else if (st === 'queued_async' || st === 'in_progress') {
+          summary.queuedAsync += 1
+          finalStatus = 'queued_async'
+        } else if (st === 'already_processed') {
+          if (prevSt === 'recorded' || postJson?.data?.docId) {
+            summary.recorded += 1
+          } else if (prevSt === 'quarantined_sensitive_risk') {
+            summary.quarantinedSensitiveRisk += 1
+            finalStatus = 'quarantined_sensitive_risk'
+          } else {
+            summary.skippedLowValue += 1
+          }
+        } else {
+          summary.skippedLowValue += 1
+        }
         v2State.receipts[item.episodeHash] = {
           status: finalStatus,
           docId: postJson?.data?.docId || '',
