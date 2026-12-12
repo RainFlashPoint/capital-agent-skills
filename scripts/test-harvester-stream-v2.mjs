@@ -1388,3 +1388,67 @@ test('v2.4 async recheck counts already_processed(recorded/quarantined) accurate
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('v2.5 P1 cross-repo boundary blocks out-of-whitelist modified repo from falling back to whitelisted read-only reference repo, and passes session_id', async () => {
+  const whitelist = {
+    allowed_hosts: ['git.corp.example'],
+    allowed_repo_paths: ['git.corp.example/fin/svc-ref'],
+  }
+  const blocked = resolveEpisodeRepositories({
+    modifiedRepoUrls: ['https://github.com/personal/private-app.git'],
+    touchedRepoUrls: ['https://git.corp.example/fin/svc-ref.git'],
+    excerptText: '修改了 private-app 的核心逻辑，同时参考了 svc-ref 的接口定义。',
+    whitelist,
+    parseGitRemoteLocator,
+    isRepoAllowed,
+  })
+  assert.equal(blocked.allowed, false, 'out-of-whitelist modified repo MUST NOT fall back to whitelisted read-only reference repo')
+  assert.equal(blocked.reason, 'modified_repos_outside_whitelist')
+
+  // Pure read-only investigation (ZERO modified repos) referencing whitelisted svc-ref still resolves cleanly!
+  const readOnly = resolveEpisodeRepositories({
+    modifiedRepoUrls: [],
+    touchedRepoUrls: ['https://git.corp.example/fin/svc-ref.git'],
+    excerptText: '只读排查 svc-ref 的回调超时问题并定位根因。',
+    whitelist,
+    parseGitRemoteLocator,
+    isRepoAllowed,
+  })
+  assert.equal(readOnly.allowed, true)
+  assert.equal(readOnly.primaryRepository, 'https://git.corp.example/fin/svc-ref')
+
+  // End-to-end session_id forwarding + no stale workspace HEAD fallback on >24h historical session
+  const dir = mkdtempSync(join(tmpdir(), 'hv25-sess-id-'))
+  try {
+    const sessDir = join(dir, '.codex', 'sessions', '2026', '12', '01')
+    mkdirSync(sessDir, { recursive: true })
+    writeFileSync(join(sessDir, 'hist-session.jsonl'), [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'sess_hist_trace_99', cwd: '/work/svc-ref', git: { repository_url: 'https://git.corp.example/fin/svc-ref.git' } } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-01T01:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '不对，HIST_TRACE_RULE 严禁覆盖历史账期，排查 LedgerSync.java！' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-01T01:02:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已确认 HIST_TRACE_RULE 并在 LedgerSync.java 修复验证通过 passed。' }] } }),
+    ].join('\n') + '\n', 'utf8')
+    const posted = []
+    const res = await runHarvesterOnce({
+      homeDir: dir,
+      serverUrl: 'https://agent.corp.example',
+      userKey: 'u1',
+      lookbackDays: 30,
+      debounceActiveMs: 0,
+      fetchImpl: async (url, init) => {
+        if (String(url).endsWith('/config')) {
+          return { ok: true, status: 200, json: async () => ({ code: 0, data: { allowed_hosts: ['git.corp.example'], allowed_repo_paths: [] } }) }
+        }
+        if (String(url).endsWith('/distill-and-record')) {
+          posted.push(JSON.parse(init.body))
+          return { ok: true, status: 200, json: async () => ({ code: 0, data: { ok: true, status: 'recorded', docId: 'doc_hist_1' } }) }
+        }
+        return { ok: true, status: 200, json: async () => ({ code: 0, data: { ok: true } }) }
+      },
+    })
+    assert.equal(res.ok, true)
+    assert.equal(posted.length, 1)
+    assert.equal(posted[0].session_id, 'sess_hist_trace_99', 'harvester POST MUST include stable session_id')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

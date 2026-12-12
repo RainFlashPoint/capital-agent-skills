@@ -1340,6 +1340,7 @@ export function resolveEpisodeRepositories({
     return out
   }
 
+  const rawModified = [...new Set((modifiedRepoUrls || []).map(u => parseGitRemoteLocator(u)?.canonical || String(u || '').trim()).filter(Boolean))]
   const allowedModified = filterAllowed(modifiedRepoUrls)
   const allowedTouched = filterAllowed(touchedRepoUrls)
   const explicit = cwdChangedFromSession ? '' : String(explicitRepoUrl || '').trim()
@@ -1369,6 +1370,7 @@ export function resolveEpisodeRepositories({
       primaryRepository: primaryCanon,
       sessionOriginRepository: sessionOriginCanon || primaryCanon,
       modifiedRepositories: allowedModified,
+      rawModifiedRepositories: rawModified,
       relatedRepositories: mergedRel.slice(0, 8),
     }
   }
@@ -1377,6 +1379,20 @@ export function resolveEpisodeRepositories({
   //    (Requires real on-disk .git verified via `git remote get-url origin` — NEVER text laundering!)
   if (allowedModified.length > 0) {
     return buildResult(allowedModified[0], 'verified_modified_git_repo')
+  }
+
+  // 1b) Hard cross-repo boundary: if this episode explicitly modified code and ALL modified repos
+  //     are outside the enterprise whitelist, NEVER fall back to a read-only reference/touched repo!
+  if (rawModified.length > 0 && allowedModified.length === 0) {
+    return {
+      allowed: false,
+      reason: 'modified_repos_outside_whitelist',
+      sourceRepository: '',
+      primaryRepository: '',
+      modifiedRepositories: [],
+      rawModifiedRepositories: rawModified,
+      relatedRepositories: [],
+    }
   }
 
   // 2) Multi-repo parent workspace (e.g. ~/Desktop/lzsk1 with >=3 child .git repos, even if root has an
