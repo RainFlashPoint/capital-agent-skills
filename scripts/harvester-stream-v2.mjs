@@ -19,7 +19,7 @@ import * as zlib from 'node:zlib'
 
 const nativeZstdDecompress = typeof zlib.createZstdDecompress === 'function' ? zlib.createZstdDecompress : null
 
-export const HARVESTER_V2_VERSION = 9
+export const HARVESTER_V2_VERSION = 10
 
 // ── Signal & classification regexes ─────────────────────────────────────────
 const JIRA_KEY_RE = /\b([A-Z][A-Z0-9]{1,12}-\d{1,7})\b/g
@@ -29,19 +29,26 @@ const COMMIT_SHA_RE = /\b([0-9a-f]{40})\b/
 
 const HUMAN_CORRECTION_RE = /(?:(?<!对)不对|不是这样|不能这么|不能直接|搞错了|理解错|方向不对|别这么|别改|别动|不要直接|不要改|先别|重新看|换个思路|不是这个|不应该|你漏了|其实不是|实际上是|错在|误判|不要用|别用|不能用|不行[，,。!！]|有问题[，,。!！])/i
 const BUSINESS_CONSTRAINT_RE = /(?:业务上|业务规则|业务边界|口径|红线|禁止|绝对不能|必须|只能|老数据|历史数据|财务|对账|幂等|状态机|资金方|渠道|清结算|兜底|兼容|灰度|风控|开户|还款|额度|注销|首次交易|不能覆盖|不能按|要按|约定|原则)/i
+const BUSINESS_DOMAIN_RE = /(?:支付|退款|退货|绑卡|解绑|代付|放款|还款|分账|清结算|对账|账单|账期|授信|风控|决策引擎|特征|额度|注销|开户|资方|资金方|渠道|回调|通知应答|幂等|防重|DTS|双向同步|数据迁移|状态机|查单|短信|送达回执)/i
 const ROOT_CAUSE_RE = /(?:根因|根本原因|原因在于|定位到|排查发现|实际是因为|问题出在|fixed|root cause|bug|exception|stacktrace|timeout|503|502|500|NullPointer|IllegalState|OutOfBounds|SQLSyntax|Deadlock|Connection refused)/i
-const VERIFIED_RE = /(?:验证通过|测试通过|已修复|已上线|回归通过|已合入|passed|0 failed|all green|verified|exit code 0|ok:\s*true|PR\s*#\d+)/i
+const VERIFIED_L3_PROD_RE = /(?:线上验证通过|生产验证通过|生产已验证|线上已恢复|生产无回归|线上无回归|(?<![a-zA-Z0-9_])prod(?:uction)?\s+verified\b|verified\s+in\s+prod)/i
+const VERIFIED_L2_CI_RE = /(?:CI\s*(?:全绿|通过|green|passed)|GitHub\s+Actions[^\n。]{0,30}(?:通过|passed|green)|已合入\s*(?:main|master)|merged\s+(?:to|into)\s+(?:main|master)|all\s+checks?\s+(?:passed|green|successful)|已上线并验证|发布验证通过)/i
+const VERIFIED_L1_LOCAL_RE = /(?:验证通过|测试通过|单测通过|回归通过|(?<![a-zA-Z0-9_])passed\b|\b0\s+failed\b|all\s+green|exit\s+code\s+0|(?<![a-zA-Z0-9_])verified\b(?![a-zA-Z0-9_]))/i
+const UNDEPLOYED_CAVEAT_RE = /(?:尚未部署|还未部署|未部署|未上线|还未上线|未发布|仅本地|待上线|待发布|not\s+yet\s+deployed|not\s+deployed)/i
 const NEGATED_VERIFIED_RE = /(?:(?:未|未能|没有|没|不|并非|尚未|还没|仍未|失败|无法)\s*(?:验证通过|测试通过|回归通过|完全修复|修复|上线|通过|生效|验证)|(?:not|never|didn'?t|did\s+not|failed\s+to|hasn'?t|have\s+not)\s+(?:pass|passed|verify|verified|fix|fixed)|(?:验证|测试|单测|回归|构建|部署)\s*(?:失败|未通过|不通过|没通过)|(?:tests?|verification|build|deploy)\s+failed|\b0\s+passed\b)/i
 const USER_REFUTE_VERIFIED_RE = /(?:还是报错|仍然报错|依然报错|没修好|未修好|没生效|不通过|未通过|没通过|验证失败|测试失败|回归失败|不对|搞错了|不是这样|推翻|回滚了|still\s+fail|not\s+fixed|still\s+broken|did\s+not\s+pass|didn'?t\s+pass)/i
 const REJECTED_RE = /(?:否决|放弃|回退|回滚|不可行|行不通|失败了|还是报错|没生效|不采纳|revert|rolled back|failed)/i
-const ENGINEERING_SIGNAL_RE = /(?:error|exception|stack|bug|fix|patch|commit|sql|select|update|docker|nginx|systemd|k8s|redis|mysql|postgres|rabbitmq|git|api|http|50[0-4]|40[0-9]|timeout|nullpointer|排查|报错|异常|修复|上线|发版|回滚|根因|日志|接口|配置|权限|数据库|代码|单测|回归|脚本|构建|部署|对账|额度|还款|绑卡|开户|注销|业务规则|口径)/i
+const ENGINEERING_SIGNAL_RE = /(?:error|exception|stack|bug|fix|patch|commit|sql|select|update|docker|nginx|systemd|k8s|redis|mysql|postgres|rabbitmq|git|api|http|50[0-4]|40[0-9]|timeout|nullpointer|排查|报错|异常|修复|上线|发版|回滚|根因|日志|接口|配置|权限|数据库|代码|单测|回归|脚本|构建|部署|对账|额度|还款|绑卡|开户|注销|业务规则|口径|分账|代付|退款|账期|DTS|授信)/i
 const TEMP_COMMAND_ONLY_RE = /^(?:今天先别部署|先停一下|稍等|继续|好的|可以|ok|行|嗯|谢谢|收到|明白|没问题|再看看|等等|先这样)[。！!.？?\s]*$/i
 
-const BOILERPLATE_PREFIX_RE = /^(?:#\s*AGENTS\.md|<(?:environment_context|permissions instructions|collaboration_mode|user_instructions|INSTRUCTIONS|TURN_ABORTED|turn_aborted|system_instruction|CONTEXT_SUMMARY|SYSTEM_MESSAGE|subagent_notification)|The following is a <SYSTEM_MESSAGE>|This session is being continued from a previous conversation that ran out of context)/i
+const BOILERPLATE_PREFIX_RE = /^(?:#\s*AGENTS\.md|<(?:environment_context|permissions instructions|collaboration_mode|user_instructions|INSTRUCTIONS|TURN_ABORTED|turn_aborted|system_instruction|CONTEXT_SUMMARY|SYSTEM_MESSAGE|subagent_notification|heartbeat|automation_id|skill|cap_handoff)\b|The following is a <SYSTEM_MESSAGE>|This session is being continued from a previous conversation that ran out of context)/i
+const AUTOMATION_TEMPLATE_TURN_RE = /(?:<heartbeat>|<automation_id>|<skill>\s*<name>|cap-team-handoff\/v\d|本次为定时自动巡检|请按以下固定模板|你是.*自动化巡检|不要直接执行写操作[\s\S]{0,80}仅只读巡检)/i
+const SKILL_INVOCATION_PREFIX_RE = /^\s*\[\$[^\]]+\]\([^)]+SKILL\.md\)\s*/i
 const BASE64_BLOB_RE = /(?:data:image\/[a-z0-9+.-]+;base64,[A-Za-z0-9+/=]{120,}|[A-Za-z0-9+/=]{300,})/g
 
 const REDACT_RULES = [
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]'],
+  [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, '[REDACTED_JWT]'],
   [/glpat-[A-Za-z0-9_-]{12,}/g, '[REDACTED_GITLAB_TOKEN]'],
   [/gh[pousr]_[A-Za-z0-9]{20,}/g, '[REDACTED_GITHUB_TOKEN]'],
   [/github_pat_[A-Za-z0-9_]{20,}/g, '[REDACTED_GITHUB_PAT]'],
@@ -50,14 +57,36 @@ const REDACT_RULES = [
   [/((?:["'](?:(?:set-)?cookie|authorization|proxy-authorization|x-auth-token|x-user-key|x-api-key|x-internal-token|private-token)["'])\s*:\s*["'])[^"'\r\n]+(["'])/gi, '$1[REDACTED_HEADER]$2'],
   [/^(\s*(?:(?:Set-)?Cookie|Authorization|Proxy-Authorization|X-Auth-Token|X-User-Key|X-Api-Key|X-Internal-Token|Private-Token)\s*:\s*)[^\r\n]+/gim, '$1[REDACTED_HEADER]'],
   [/(\b(?:(?:Set-)?Cookie|Authorization|Proxy-Authorization|X-Auth-Token|X-User-Key|X-Api-Key|X-Internal-Token|Private-Token)\s*:\s*)[^\r\n"'}]+/gi, '$1[REDACTED_HEADER]'],
+  // URL query parameter credentials (?auth=..., &token=..., &sign=..., &key=...)
+  [/([?&](?:auth|token|access_?token|refresh_?token|key|api_?key|secret|sign|sig|signature|password|passwd|pwd|session|session_?id|sid|cookie|ticket)=)[^&\s"'<>]+/gi, '$1[REDACTED_PARAM]'],
   [/Bearer\s+[A-Za-z0-9._-]{12,}/gi, 'Bearer [REDACTED_TOKEN]'],
   [/Basic\s+[A-Za-z0-9+/=]{12,}/gi, 'Basic [REDACTED_BASIC_AUTH]'],
   [/([a-z][a-z0-9+.-]*:\/\/[^:\s/@"']+:)\S+?(@[^\s"']+)/gi, '$1[REDACTED]$2'],
-  // Matches both key=val AND JSON "password": "val" / 'secret': 'val'
-  [/((?:["']?(?:password|passwd|pwd|secret|app_?secret|client_?secret|private_?key|token|access_?token|refresh_?token|auth_?token|api[_-]?key|access[_-]?key|secret[_-]?key|cookie|set-cookie|authorization|x-auth-token|x-user-key|x-api-key|db_?pass|mysql_?pwd|redis_?pwd|jdbc_?password)["']?)\s*[:=]\s*["']?)[^\r\n"';}{\\]+/gi, '$1[REDACTED]'],
+  // Structured secrets, crypto keys, channel signing/cert creds, and JSON/kv credentials
+  [/((?:["']?(?:password|passwd|pwd|secret|app_?secret|client_?secret|private_?key|public_?key|aes_?key|des_?key|rsa_?key|mch_?key|app_?key|sign_?key|signature|sign|cipher|salt|cert_?pwd|pfx_?pwd|keystore_?pwd|token|access_?token|refresh_?token|auth_?token|api[_-]?key|access[_-]?key|secret[_-]?key|cookie|set-cookie|authorization|x-auth-token|x-user-key|x-api-key|db_?pass|mysql_?pwd|redis_?pwd|jdbc_?password|jsessionid|session_?id|csrftoken)["']?)\s*[:=]\s*["']?)[^\r\n"';}{\\&\s]+/gi, '$1[REDACTED]'],
+  // Structured user / customer / merchant / bank-card / account identifiers (anonymize identity while keeping business facts)
+  [/((?:["']?(?:user_?id|userid|uid|open_?id|openid|cust_?id|customer_?id|account_?id|acct_?id|card_?no|bank_?card(?:_?no)?|cert_?no|id_?no|id_?card|merchant_?id|mch_?id|mchid|mobile|phone_?no)["']?)\s*[:=]\s*["']?)[A-Za-z0-9_+/@.-]{5,80}/gi, '$1[REDACTED_ID]'],
+  // RFC1918 private IPv4 addresses (internal network topology)
+  [/(?<![.\d])(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})(?![.\d])/g, '[REDACTED_IP]'],
+  // Non-example email addresses / account handles (e.g. account@digits or corp@domain)
+  [/\b[A-Za-z0-9._%+-]+@(?!example\.(?:com|org|invalid)\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/gi, '[REDACTED_EMAIL]'],
+  [/\b[A-Za-z0-9._%+-]+@\d{10,24}\b/g, '[REDACTED_ACCOUNT]'],
+  // Standalone Chinese mobile, ID card, and 15-24 digit bank-card / account / snowflake IDs
   [/(?<![0-9])1[3-9]\d{9}(?![0-9])/g, '[REDACTED_PHONE]'],
   [/(?<![0-9])[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?![0-9])/g, '[REDACTED_IDNO]'],
+  [/(?<![0-9])\d{15,24}(?![0-9])/g, '[REDACTED_NUM_ID]'],
 ]
+
+export function assessRedactionRisk(input = '') {
+  const txt = String(input || '')
+  const reasons = []
+  if (/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(txt)) reasons.push('private_key_pem')
+  if (/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\./.test(txt)) reasons.push('jwt_token')
+  if (/[?&](?:auth|token|secret|sign|key|password)=[^&\s\[]/i.test(txt)) reasons.push('url_query_secret')
+  if (/(?<![.\d])(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})(?![.\d])/.test(txt)) reasons.push('private_ip')
+  if (/(?<![0-9a-f])(?:[0-9a-f]{32}|[0-9a-f]{64})(?![0-9a-f])/i.test(txt) && !/(?:commit|sha|hash|head|md5|trace)/i.test(txt)) reasons.push('uncontextualized_hex_token')
+  return { highRisk: reasons.length > 0, reasons }
+}
 
 export function redactText(input = '') {
   let out = String(input || '').replace(BASE64_BLOB_RE, '[OMITTED_BLOB]')
@@ -205,24 +234,37 @@ function stripBoilerplateText(text = '') {
     }
   }
   if (!clean || BOILERPLATE_PREFIX_RE.test(clean)) return ''
-  if (clean.includes('<permissions instructions>') || clean.includes('<environment_context>')) {
+  // Strip embedded system / skill / heartbeat automation blocks so they never pollute human corrections
+  if (
+    clean.includes('<permissions instructions>')
+    || clean.includes('<environment_context>')
+    || clean.includes('<heartbeat>')
+    || clean.includes('<skill>')
+  ) {
     clean = clean
-      .replace(/<permissions instructions>[\s\S]*?<\/permissions instructions>/g, '')
-      .replace(/<environment_context>[\s\S]*?<\/environment_context>/g, '')
-      .replace(/<collaboration_mode>[\s\S]*?<\/collaboration_mode>/g, '')
+      .replace(/<permissions instructions>[\s\S]*?<\/permissions instructions>/gi, '')
+      .replace(/<environment_context>[\s\S]*?<\/environment_context>/gi, '')
+      .replace(/<collaboration_mode>[\s\S]*?<\/collaboration_mode>/gi, '')
+      .replace(/<heartbeat>[\s\S]*?<\/heartbeat>/gi, '')
+      .replace(/<skill>[\s\S]*?<\/skill>/gi, '')
       .trim()
   }
+  if (SKILL_INVOCATION_PREFIX_RE.test(clean)) {
+    clean = clean.replace(SKILL_INVOCATION_PREFIX_RE, '').trim()
+  }
+  if (!clean || BOILERPLATE_PREFIX_RE.test(clean) || AUTOMATION_TEMPLATE_TURN_RE.test(clean)) return ''
   return clean
 }
 
 function extractToolFileHints(payload = {}) {
   const name = String(payload?.name || '').toLowerCase()
   const raw = String(payload?.input || payload?.arguments || '')
-  if (!raw) return { files: [], commitHint: '' }
-  const isEditOrGit = /patch|edit|write|exec|shell|bash|run_command|terminal/.test(name)
-  if (!isEditOrGit) return { files: [], commitHint: '' }
+  if (!raw) return { files: [], modifiedLocalPaths: [], inspectedLocalPaths: [], commitHint: '' }
+  const isWriteTool = /patch|edit|write/.test(name)
+  const isShellOrReadTool = /exec|shell|bash|run_command|terminal|read|view|grep|find|search/.test(name)
+  if (!isWriteTool && !isShellOrReadTool) return { files: [], modifiedLocalPaths: [], inspectedLocalPaths: [], commitHint: '' }
   // Decode both single- and double-escaped newlines inside tool JSON/JS inputs
-  const slice = raw.slice(0, 4000).replace(/\\+r?\\+n/g, '\n')
+  const slice = raw.slice(0, 6000).replace(/\\+r?\\+n/g, '\n')
   const cleanFilePath = (rawPath) => {
     let p = String(rawPath || '').trim().split(/[\\"'`\s]/)[0] || ''
     // Strip local machine home/worktree prefix to keep clean repo-relative paths (and no local username!)
@@ -232,11 +274,39 @@ function extractToolFileHints(payload = {}) {
     return p
   }
   const files = []
-  const patchMatches = slice.matchAll(/\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*([^\n\r\\"'`\s]{2,240})/g)
+  const modifiedLocalPaths = new Set()
+  const inspectedLocalPaths = new Set()
+
+  const addLocalPath = (p, isMod) => {
+    const clean = String(p || '').trim().replace(/^["']|["']$/g, '').split(/[\s"'`|;&)]/)[0] || ''
+    if (!clean || clean.length < 4 || clean.length > 260 || !clean.startsWith('/')) return
+    if (isMod) modifiedLocalPaths.add(clean)
+    else inspectedLocalPaths.add(clean)
+  }
+
+  // 1) Patch file paths (definite modifications)
+  const patchMatches = slice.matchAll(/\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*([^\n\r\\"'`\s]{2,260})/g)
   for (const m of patchMatches) {
-    const p = cleanFilePath(m[1])
+    const rawP = String(m[1] || '').trim()
+    addLocalPath(rawP, true)
+    const p = cleanFilePath(rawP)
     if (p) files.push(p)
   }
+
+  // 2) JSON workdir / cwd / Path fields in tool arguments (kept ONLY locally in memory for disk .git verification)
+  for (const m of slice.matchAll(/"(?:workdir|cwd|Path|path|file_path|target_file)"\s*:\s*"(\/[^"\n\r]{3,240})"/g)) {
+    addLocalPath(m[1], isWriteTool)
+  }
+
+  // 3) Shell `git -C <dir>` and `cd <dir>` plus absolute workspace paths in commands
+  const hasGitWrite = /\bgit\s+(?:add|commit|push|checkout|merge|rebase|apply)\b/.test(slice)
+  for (const m of slice.matchAll(/\b(?:git\s+-C|cd)\s+["']?(\/[^\s"'`|;&)]{3,220})["']?/g)) {
+    addLocalPath(m[1], isWriteTool || hasGitWrite)
+  }
+  for (const m of slice.matchAll(/(\/(?:Users|home)\/[^/\s"'`]+\/[^\s"'`|;&)]{3,220})/g)) {
+    addLocalPath(m[1], isWriteTool)
+  }
+
   if (files.length === 0 && /git\s+(?:add|commit|diff)|edit_file|write_file/.test(slice)) {
     const refs = slice.match(FILE_REF_RE) || []
     for (const r of refs.slice(0, 8)) {
@@ -247,6 +317,8 @@ function extractToolFileHints(payload = {}) {
   const commitMatch = slice.match(/git\s+commit\b[^"'\n]*-m\s+["']([^"'\n]{4,140})["']/)
   return {
     files: [...new Set(files)].slice(0, 10),
+    modifiedLocalPaths: [...modifiedLocalPaths].slice(0, 12),
+    inspectedLocalPaths: [...inspectedLocalPaths].slice(0, 12),
     commitHint: commitMatch ? commitMatch[1].trim() : '',
   }
 }
@@ -446,10 +518,12 @@ export async function streamParseSessionDelta({
       }
       if (p.type === 'custom_tool_call' || p.type === 'function_call') {
         const hint = extractToolFileHints(p)
-        if (hint.files.length > 0 || hint.commitHint) {
+        if (hint.files.length > 0 || hint.modifiedLocalPaths.length > 0 || hint.inspectedLocalPaths.length > 0 || hint.commitHint) {
           pushEvent({
             kind: 'code_change_hint',
             files: hint.files,
+            modifiedLocalPaths: hint.modifiedLocalPaths,
+            inspectedLocalPaths: hint.inspectedLocalPaths,
             commitHint: hint.commitHint,
             ts,
             cwd: liveCwd || meta.cwd,
@@ -668,6 +742,8 @@ function makeEmptyEpisode(index, cwd = '', ts = 0) {
     endTs: ts,
     turns: [],
     changedFiles: new Set(),
+    modifiedLocalPaths: new Set(),
+    inspectedLocalPaths: new Set(),
     commitHints: [],
     jiraKeys: new Set(),
     exceptionNames: new Set(),
@@ -688,6 +764,8 @@ function hydratePendingEpisode(raw) {
       ts: Number(t.ts || 0),
     })),
     changedFiles: new Set(Array.isArray(raw.changedFiles) ? raw.changedFiles.slice(0, 15) : []),
+    modifiedLocalPaths: new Set(),
+    inspectedLocalPaths: new Set(),
     commitHints: Array.isArray(raw.commitHints) ? raw.commitHints.slice(0, 5) : [],
     jiraKeys: new Set(Array.isArray(raw.jiraKeys) ? raw.jiraKeys.slice(0, 5) : []),
     exceptionNames: new Set(Array.isArray(raw.exceptionNames) ? raw.exceptionNames.slice(0, 5) : []),
@@ -722,6 +800,8 @@ function finalizeEpisodeShape(ep, idx) {
     endTs: ep.endTs,
     turns: ep.turns,
     changedFiles: [...ep.changedFiles].slice(0, 15),
+    modifiedLocalPaths: [...(ep.modifiedLocalPaths || [])].slice(0, 24),
+    inspectedLocalPaths: [...(ep.inspectedLocalPaths || [])].slice(0, 24),
     commitHints: [...new Set(ep.commitHints)].slice(0, 5),
     jiraKeys: [...ep.jiraKeys].slice(0, 5),
     exceptionNames: [...ep.exceptionNames].slice(0, 5),
@@ -772,6 +852,8 @@ export function aggregateEventsIncremental(events = [], {
         current.changedFiles.add(f)
         current.referencedFiles.add(basename(f))
       }
+      for (const mp of ev.modifiedLocalPaths || []) current.modifiedLocalPaths.add(mp)
+      for (const ip of ev.inspectedLocalPaths || []) current.inspectedLocalPaths.add(ip)
       if (ev.commitHint) current.commitHints.push(ev.commitHint)
       if (ev.ts) current.endTs = ev.ts
       continue
@@ -844,6 +926,8 @@ export function aggregateEventsIncremental(events = [], {
         target.turns.push(...ep.turns)
         target.endTs = Math.max(target.endTs, ep.endTs)
         for (const f of ep.changedFiles) target.changedFiles.add(f)
+        for (const mp of ep.modifiedLocalPaths || []) target.modifiedLocalPaths.add(mp)
+        for (const ip of ep.inspectedLocalPaths || []) target.inspectedLocalPaths.add(ip)
         for (const f of ep.referencedFiles) target.referencedFiles.add(f)
         for (const e of ep.exceptionNames) target.exceptionNames.add(e)
         target.commitHints.push(...ep.commitHints)
@@ -864,21 +948,64 @@ export function aggregateEventsIntoEpisodes(events = [], options = {}) {
   return aggregateEventsIncremental(events, options).episodes
 }
 
-function hasPositiveVerification(text = '') {
-  const clauses = String(text || '').split(/[。！？!\n;；]+/).map(s => s.trim()).filter(Boolean)
-  let positive = false
+function extractMatchWindow(clause = '', match = null, maxLen = 260) {
+  const s = String(clause || '').trim()
+  if (s.length <= maxLen) return s
+  const idx = typeof match?.index === 'number' ? match.index : 0
+  const start = Math.max(0, idx - Math.floor(maxLen * 0.4))
+  const end = Math.min(s.length, start + maxLen)
+  const prefix = start > 0 ? '…' : ''
+  const suffix = end < s.length ? '…' : ''
+  return `${prefix}${s.slice(start, end)}${suffix}`
+}
+
+function assessVerificationLevel(text = '') {
+  const full = String(text || '')
+  const hasUndeployedCaveat = UNDEPLOYED_CAVEAT_RE.test(full)
+  const clauses = full.split(/[。！？!\n;；]+/).map(s => s.trim()).filter(Boolean)
+  let level = 'L0_unverified'
+  let rank = 0
+  let evidence = ''
   for (const clause of clauses) {
     if (NEGATED_VERIFIED_RE.test(clause)) {
-      positive = false
-    } else if (VERIFIED_RE.test(clause)) {
-      positive = true
+      level = 'L0_unverified'
+      rank = 0
+      evidence = ''
+      continue
+    }
+    const m3 = clause.match(VERIFIED_L3_PROD_RE)
+    const m2 = !m3 ? clause.match(VERIFIED_L2_CI_RE) : null
+    const m1 = (!m3 && !m2) ? clause.match(VERIFIED_L1_LOCAL_RE) : null
+    if (m3) {
+      if (hasUndeployedCaveat) {
+        if (rank < 1) { level = 'L1_local_test'; rank = 1; evidence = extractMatchWindow(clause, m3) }
+      } else {
+        level = 'L3_prod_verified'; rank = 3; evidence = extractMatchWindow(clause, m3)
+      }
+    } else if (m2) {
+      if (hasUndeployedCaveat) {
+        if (rank < 1) { level = 'L1_local_test'; rank = 1; evidence = extractMatchWindow(clause, m2) }
+      } else if (rank <= 2) {
+        level = 'L2_ci_or_merge'; rank = 2; evidence = extractMatchWindow(clause, m2)
+      }
+    } else if (m1) {
+      if (rank <= 1) {
+        level = 'L1_local_test'; rank = 1; evidence = extractMatchWindow(clause, m1)
+      }
     }
   }
-  return positive
+  return { level, rank, evidence }
 }
 
 // ── Layer 4: 5-slot structured episode formatter + L0 value scorer ──────────
-export function scoreAndFormatEpisode(ep, { maxChars = 8500, sourceRepo = '', relatedRepos = [] } = {}) {
+export function scoreAndFormatEpisode(ep, {
+  maxChars = 8500,
+  sourceRepo = '',
+  primaryRepo = '',
+  sessionOriginRepo = '',
+  modifiedRepos = [],
+  relatedRepos = [],
+} = {}) {
   const turns = Array.isArray(ep?.turns) ? ep.turns : []
   if (turns.length < 2) return null
 
@@ -892,20 +1019,23 @@ export function scoreAndFormatEpisode(ep, { maxChars = 8500, sourceRepo = '', re
   const rootCauseLines = []
   const resolutionLines = []
   const rejectedLines = []
-  let lastVerifiedTurnIdx = -1
+  let bestVerified = { level: 'L0_unverified', rank: 0, evidence: '' }
+  let hasBizDomain = false
 
   for (let i = 0; i < turns.length; i += 1) {
     const t = turns[i]
     const txt = String(t.text || '').trim()
     if (!txt) continue
+    if (BUSINESS_DOMAIN_RE.test(txt)) hasBizDomain = true
 
     if (t.role === 'user') {
       if (TEMP_COMMAND_ONLY_RE.test(txt)) continue
-      const isCorrection = HUMAN_CORRECTION_RE.test(txt) && txt.length >= 10
-      const isBizRule = BUSINESS_CONSTRAINT_RE.test(txt) && txt.length >= 12
+      const isAutomationTpl = AUTOMATION_TEMPLATE_TURN_RE.test(txt)
+      const isCorrection = !isAutomationTpl && HUMAN_CORRECTION_RE.test(txt) && txt.length >= 10
+      const isBizRule = !isAutomationTpl && BUSINESS_CONSTRAINT_RE.test(txt) && txt.length >= 12
       // If a later user turn refutes or corrects an earlier AI verification claim, revoke verified_outcome!
-      if (lastVerifiedTurnIdx >= 0 && (isCorrection || NEGATED_VERIFIED_RE.test(txt) || USER_REFUTE_VERIFIED_RE.test(txt))) {
-        lastVerifiedTurnIdx = -1
+      if (bestVerified.rank > 0 && (isCorrection || NEGATED_VERIFIED_RE.test(txt) || USER_REFUTE_VERIFIED_RE.test(txt))) {
+        bestVerified = { level: 'L0_unverified', rank: 0, evidence: '' }
       }
       if (isCorrection) {
         const nextAi = turns[i + 1]?.role === 'assistant' ? String(turns[i + 1].text || '').slice(0, 320) : ''
@@ -914,7 +1044,7 @@ export function scoreAndFormatEpisode(ep, { maxChars = 8500, sourceRepo = '', re
       if (isBizRule && !isCorrection) {
         businessConstraints.push(txt.slice(0, 600))
       }
-      if (i <= 2 || (!isCorrection && !isBizRule && problemLines.length < 2)) {
+      if (!isAutomationTpl && (i <= 2 || (!isCorrection && !isBizRule && problemLines.length < 2))) {
         problemLines.push(txt.slice(0, 600))
       }
     } else {
@@ -924,13 +1054,13 @@ export function scoreAndFormatEpisode(ep, { maxChars = 8500, sourceRepo = '', re
       if (ROOT_CAUSE_RE.test(txt)) {
         rootCauseLines.push(txt.slice(0, 700))
       }
-      const posVerified = hasPositiveVerification(txt)
-      if (posVerified) {
-        lastVerifiedTurnIdx = i
+      const ver = assessVerificationLevel(txt)
+      if (ver.rank > 0) {
+        if (ver.rank >= bestVerified.rank) bestVerified = ver
       } else if (NEGATED_VERIFIED_RE.test(txt)) {
-        lastVerifiedTurnIdx = -1
+        bestVerified = { level: 'L0_unverified', rank: 0, evidence: '' }
       }
-      if (posVerified || i >= turns.length - 2) {
+      if (ver.rank > 0 || i >= turns.length - 2) {
         resolutionLines.push(txt.slice(0, 750))
       }
     }
@@ -943,11 +1073,17 @@ export function scoreAndFormatEpisode(ep, { maxChars = 8500, sourceRepo = '', re
   if (businessConstraints.length > 0) { valueScore += 30; scoreReasons.push(`business_constraint:${businessConstraints.length}`) }
   if (rootCauseLines.length > 0 || (ep.exceptionNames?.length || 0) > 0) { valueScore += 25; scoreReasons.push('root_cause_or_exception') }
   if (rejectedLines.length > 0) { valueScore += 15; scoreReasons.push('rejected_approach') }
-  if (lastVerifiedTurnIdx >= 0) { valueScore += 20; scoreReasons.push('verified_outcome') }
+  if (bestVerified.rank > 0) {
+    const verPts = bestVerified.rank >= 3 ? 25 : (bestVerified.rank === 2 ? 20 : 15)
+    valueScore += verPts
+    scoreReasons.push('verified_outcome')
+    scoreReasons.push(`verification:${bestVerified.level}`)
+  }
   if ((ep.changedFiles?.length || 0) > 0 || (ep.commitHints?.length || 0) > 0) { valueScore += 15; scoreReasons.push('code_changed') }
   if ((ep.jiraKeys?.length || 0) > 0) { valueScore += 10; scoreReasons.push('jira_linked') }
+  if (hasBizDomain && valueScore >= 15) { valueScore += 15; scoreReasons.push('business_domain_signal') }
 
-  // Allocate independent character budgets per slot so human corrections are NEVER dropped
+  // Allocate independent character budgets per slot so human corrections and verification evidence are NEVER dropped
   const clampJoin = (items, budget) => {
     const out = []
     let used = 0
@@ -970,11 +1106,15 @@ export function scoreAndFormatEpisode(ep, { maxChars = 8500, sourceRepo = '', re
   const resBudget = Math.floor(maxChars * 0.25)
   const rejBudget = Math.floor(maxChars * 0.12)
 
+  const effectivePrimary = primaryRepo || sourceRepo
   const sections = []
-  if (sourceRepo || relatedRepos.length > 0 || ep.jiraKeys?.length > 0) {
+  if (effectivePrimary || relatedRepos.length > 0 || ep.jiraKeys?.length > 0) {
     const metaParts = [
-      sourceRepo ? `主仓库: ${sourceRepo}` : '',
+      effectivePrimary ? `主仓库: ${effectivePrimary}` : '',
+      modifiedRepos.length > 0 ? `实际改动仓库: ${modifiedRepos.join(', ')}` : '',
+      (sessionOriginRepo && sessionOriginRepo !== effectivePrimary) ? `会话启动仓库: ${sessionOriginRepo}` : '',
       relatedRepos.length > 0 ? `关联仓库: ${relatedRepos.join(', ')}` : '',
+      `验证等级: ${bestVerified.level}`,
       ep.jiraKeys?.length > 0 ? `关联单号: ${ep.jiraKeys.join(', ')}` : '',
       ep.changedFiles?.length > 0 ? `变更文件: ${ep.changedFiles.slice(0, 8).join(', ')}` : '',
       ep.commitHints?.length > 0 ? `提交说明: ${ep.commitHints.join(' | ')}` : '',
@@ -999,8 +1139,20 @@ export function scoreAndFormatEpisode(ep, { maxChars = 8500, sourceRepo = '', re
     sections.push(`[问题背景与根因证据]\n- ${clampJoin(probItems, probBudget)}`)
   }
 
-  if (resolutionLines.length > 0) {
-    sections.push(`[最终方案与验证]\n- ${clampJoin(resolutionLines.slice(-2), resBudget)}`)
+  // Lock the exact verification evidence sentence into [最终方案与验证] first so truncation can NEVER lose it!
+  const resItems = []
+  if (bestVerified.rank > 0 && bestVerified.evidence) {
+    resItems.push(`验证证据(${bestVerified.level}): ${bestVerified.evidence}`)
+  }
+  for (const r of resolutionLines.slice(-2)) {
+    if (!bestVerified.evidence || !r.includes(bestVerified.evidence.slice(0, 60))) {
+      resItems.push(r)
+    } else if (resItems.length === 1) {
+      resItems.push(r)
+    }
+  }
+  if (resItems.length > 0) {
+    sections.push(`[最终方案与验证]\n- ${clampJoin(resItems, resBudget)}`)
   }
 
   if (rejectedLines.length > 0) {
@@ -1015,7 +1167,7 @@ export function scoreAndFormatEpisode(ep, { maxChars = 8500, sourceRepo = '', re
   if (valueScore < 20) return null
 
   const topicSeed = [
-    sourceRepo || basename(ep.cwd || ''),
+    effectivePrimary || basename(ep.cwd || ''),
     ep.jiraKeys?.[0] || '',
     ep.exceptionNames?.[0] || '',
     ep.changedFiles?.[0] || ep.referencedFiles?.[0] || '',
@@ -1027,11 +1179,13 @@ export function scoreAndFormatEpisode(ep, { maxChars = 8500, sourceRepo = '', re
 
   const redactedCorrections = humanCorrections.slice(-6).map(c => redactText(c.user))
   const redactedConstraints = businessConstraints.slice(-6).map(b => redactText(b))
+  const redactedVerEvidence = bestVerified.evidence ? redactText(bestVerified.evidence) : ''
+  const redactionRisk = assessRedactionRisk([excerpt, ...redactedCorrections, ...redactedConstraints].join('\n'))
 
   // Full-content SHA-256 (never head/tail slice!) so ANY mid-excerpt business rule change
   // produces a distinct content hash and is never falsely deduplicated.
   const episodeHash = createHash('sha256')
-    .update(`v${HARVESTER_V2_VERSION}|${sourceRepo}|${episodeKey}|${excerpt}|${redactedCorrections.join('\n')}|${redactedConstraints.join('\n')}`)
+    .update(`v${HARVESTER_V2_VERSION}|${effectivePrimary}|${episodeKey}|${excerpt}|${redactedCorrections.join('\n')}|${redactedConstraints.join('\n')}`)
     .digest('hex')
 
   const occurredAt = ep.endTs > 0 ? new Date(ep.endTs).toISOString() : new Date().toISOString()
@@ -1043,9 +1197,15 @@ export function scoreAndFormatEpisode(ep, { maxChars = 8500, sourceRepo = '', re
     contentHash: episodeHash,
     valueScore,
     scoreReasons,
+    verificationLevel: bestVerified.level,
+    verificationEvidence: redactedVerEvidence,
+    redactionRisk,
     turnCount: turns.length,
     occurredAt,
-    sourceRepository: sourceRepo,
+    sourceRepository: effectivePrimary,
+    primaryRepository: effectivePrimary,
+    sessionOriginRepository: sessionOriginRepo || effectivePrimary,
+    modifiedRepositories: modifiedRepos,
     relatedRepositories: relatedRepos,
     jiraKeys: ep.jiraKeys || [],
     changedFiles: (ep.changedFiles?.length ? ep.changedFiles : ep.referencedFiles) || [],
@@ -1055,72 +1215,174 @@ export function scoreAndFormatEpisode(ep, { maxChars = 8500, sourceRepo = '', re
   }
 }
 
-// ── Strict dual-field repository attribution (source vs related) ────────────
+// ── Strict four-dimensional repository attribution (primary / modified / session-origin / related) ──
 export function resolveEpisodeRepositories({
   explicitRepoUrl = '',
   cwdRepoUrl = '',
   cwdChangedFromSession = false,
+  isMultiRepoParent = false,
   cwdSubrepoUrls = [],
+  cwdSubrepoEntries = [],
+  modifiedRepoUrls = [],
+  touchedRepoUrls = [],
+  changedFiles = [],
   excerptText = '',
   whitelist = {},
   parseGitRemoteLocator,
   isRepoAllowed,
 } = {}) {
-  // If an Episode switched into a different working directory than the session's initial cwd,
-  // NEVER inherit the initial session's explicitRepoUrl — it must prove its own whitelisted cwdRepoUrl!
+  const norm = s => String(s || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\.git$/, '')
+  const filterAllowed = (urls) => {
+    const out = []
+    const seen = new Set()
+    for (const u of urls || []) {
+      const chk = isRepoAllowed(u, whitelist)
+      if (!chk.allowed || !chk.locator?.canonical) continue
+      const canon = chk.locator.canonical
+      if (seen.has(norm(canon))) continue
+      seen.add(norm(canon))
+      out.push(canon)
+    }
+    return out
+  }
+
+  const allowedModified = filterAllowed(modifiedRepoUrls)
+  const allowedTouched = filterAllowed(touchedRepoUrls)
   const explicit = cwdChangedFromSession ? '' : String(explicitRepoUrl || '').trim()
   const cwdUrl = String(cwdRepoUrl || '').trim()
+  const sessionOriginCanon = parseGitRemoteLocator(explicit || cwdUrl)?.canonical || ''
 
-  // Hard identity rule: if BOTH historical session_meta repo AND current disk cwd git origin exist
-  // for the same cwd and they DISAGREE, refuse auto-submission rather than misattributing!
+  const buildResult = (primaryCanon, reason) => {
+    const extraRelated = [...allowedModified, ...allowedTouched].filter(u => norm(u) !== norm(primaryCanon))
+    const textRelated = findRelatedWhitelistedRepos(excerptText, primaryCanon, whitelist, [...cwdSubrepoUrls, ...extraRelated], parseGitRemoteLocator, isRepoAllowed)
+    const mergedRel = []
+    const seenRel = new Set([norm(primaryCanon)])
+    for (const r of [...extraRelated.map(norm), ...textRelated]) {
+      if (!r || seenRel.has(r)) continue
+      seenRel.add(r)
+      mergedRel.push(r)
+    }
+    return {
+      allowed: true,
+      reason,
+      sourceRepository: primaryCanon,
+      primaryRepository: primaryCanon,
+      sessionOriginRepository: sessionOriginCanon || primaryCanon,
+      modifiedRepositories: allowedModified,
+      relatedRepositories: mergedRel.slice(0, 8),
+    }
+  }
+
+  // 1) Disk-verified modified whitelisted Git repositories ALWAYS win primary business attribution!
+  //    (Requires real on-disk .git verified via `git remote get-url origin` — NEVER text laundering!)
+  if (allowedModified.length > 0) {
+    return buildResult(allowedModified[0], 'verified_modified_git_repo')
+  }
+
+  // 2) Multi-repo parent workspace (e.g. ~/Desktop/lzsk1 with >=3 child .git repos, even if root has an
+  //    accidental .git): prioritize real touched subrepos -> file-prefix matched subrepos -> excerpt-matched child .git!
+  if (isMultiRepoParent) {
+    if (allowedTouched.length > 0) {
+      return buildResult(allowedTouched[0], 'parent_workspace_touched_git_repo')
+    }
+    // Match exact subrepo directory prefixes in changedFiles (e.g. `acs-service/src/...`)
+    const subEntries = Array.isArray(cwdSubrepoEntries) && cwdSubrepoEntries.length > 0
+      ? cwdSubrepoEntries
+      : (cwdSubrepoUrls || []).map(u => {
+          const loc = parseGitRemoteLocator(u)
+          return { dirName: loc?.path?.split('/').pop() || '', origin: u }
+        })
+    const prefixCounts = new Map()
+    for (const f of changedFiles || []) {
+      const seg = String(f || '').replace(/^\/+/, '').split('/')[0]?.toLowerCase() || ''
+      if (seg && seg.length >= 2) prefixCounts.set(seg, (prefixCounts.get(seg) || 0) + 1)
+    }
+    let bestFileSub = null
+    let bestFileHits = 0
+    for (const ent of subEntries) {
+      const chk = isRepoAllowed(ent.origin, whitelist)
+      if (!chk.allowed) continue
+      const dn = String(ent.dirName || '').toLowerCase()
+      const slug = chk.locator.path.split('/').pop() || ''
+      const hits = (prefixCounts.get(dn) || 0) + (slug !== dn ? (prefixCounts.get(slug) || 0) : 0)
+      if (hits > bestFileHits) {
+        bestFileHits = hits
+        bestFileSub = chk.locator.canonical
+      }
+    }
+    if (bestFileSub) {
+      return buildResult(bestFileSub, 'parent_workspace_file_prefix_subrepo')
+    }
+
+    const lower = String(excerptText || '').toLowerCase()
+    let bestSub = null
+    let bestHits = 0
+    for (const ent of subEntries) {
+      const chk = isRepoAllowed(ent.origin, whitelist)
+      if (!chk.allowed) continue
+      const slug = chk.locator.path.split('/').pop() || ''
+      if (slug.length < 3) continue
+      const esc = slug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const hits = (lower.match(new RegExp(`(?:^|[^a-z0-9_-])${esc}(?:$|[^a-z0-9_-])`, 'g')) || []).length
+      if (hits > bestHits) {
+        bestHits = hits
+        bestSub = chk.locator.canonical
+      }
+    }
+    if (bestSub) {
+      return buildResult(bestSub, 'parent_workspace_subrepo')
+    }
+  }
+
+  // 3) Disk-verified inspected/queried whitelisted Git repositories (cross-repo investigation from another cwd)
+  if (allowedTouched.length > 0) {
+    return buildResult(allowedTouched[0], 'verified_touched_git_repo')
+  }
+
+  // 4) Hard identity rule: if BOTH historical session_meta repo AND current disk cwd git origin exist
+  //    for the same single-repo cwd and they DISAGREE, refuse auto-submission rather than misattributing!
   if (explicit && cwdUrl) {
     const expCanon = parseGitRemoteLocator(explicit)?.canonical || ''
     const cwdCanon = parseGitRemoteLocator(cwdUrl)?.canonical || ''
     if (expCanon && cwdCanon && expCanon !== cwdCanon) {
-      return { allowed: false, reason: 'repo_identity_conflict', sourceRepository: '', relatedRepositories: [] }
+      return { allowed: false, reason: 'repo_identity_conflict', sourceRepository: '', primaryRepository: '', modifiedRepositories: [], relatedRepositories: [] }
     }
   }
 
-  // If cwd switched away from the initial session directory, authorize strictly by the new directory's git origin
+  // 5) If cwd switched away from the initial session directory, authorize strictly by the new directory's git origin
   if (cwdChangedFromSession) {
     if (cwdUrl) {
       const chk = isRepoAllowed(cwdUrl, whitelist)
       if (!chk.allowed) {
-        return { allowed: false, reason: 'cwd_git_outside_whitelist', sourceRepository: '', relatedRepositories: [] }
+        return { allowed: false, reason: 'cwd_git_outside_whitelist', sourceRepository: '', primaryRepository: '', modifiedRepositories: [], relatedRepositories: [] }
       }
-      const sourceCanon = chk.locator.canonical
-      const related = findRelatedWhitelistedRepos(excerptText, sourceCanon, whitelist, cwdSubrepoUrls, parseGitRemoteLocator, isRepoAllowed)
-      return { allowed: true, reason: 'episode_cwd_git_origin', sourceRepository: sourceCanon, relatedRepositories: related }
+      return buildResult(chk.locator.canonical, 'episode_cwd_git_origin')
     }
     if (!Array.isArray(cwdSubrepoUrls) || cwdSubrepoUrls.length === 0) {
-      return { allowed: false, reason: 'switched_cwd_outside_whitelist', sourceRepository: '', relatedRepositories: [] }
+      return { allowed: false, reason: 'switched_cwd_outside_whitelist', sourceRepository: '', primaryRepository: '', modifiedRepositories: [], relatedRepositories: [] }
     }
   }
 
-  // Hard security rule: if session explicitly declares a non-whitelisted repo (e.g. personal GitHub),
-  // NEVER launder it into another repo via excerpt keywords!
+  // 6) Hard security rule: if session explicitly declares a non-whitelisted repo (e.g. personal GitHub)
+  //    and has NO disk-verified modified/touched whitelisted repos, NEVER launder via excerpt keywords!
   if (explicit) {
     const chk = isRepoAllowed(explicit, whitelist)
     if (!chk.allowed) {
-      return { allowed: false, reason: 'explicit_source_outside_whitelist', sourceRepository: '', relatedRepositories: [] }
+      return { allowed: false, reason: 'explicit_source_outside_whitelist', sourceRepository: '', primaryRepository: '', modifiedRepositories: [], relatedRepositories: [] }
     }
-    const sourceCanon = chk.locator.canonical
-    const related = findRelatedWhitelistedRepos(excerptText, sourceCanon, whitelist, cwdSubrepoUrls, parseGitRemoteLocator, isRepoAllowed)
-    return { allowed: true, reason: 'explicit_session_git', sourceRepository: sourceCanon, relatedRepositories: related }
+    return buildResult(chk.locator.canonical, 'explicit_session_git')
   }
 
   if (cwdUrl) {
     const chk = isRepoAllowed(cwdUrl, whitelist)
     if (!chk.allowed) {
-      return { allowed: false, reason: 'cwd_git_outside_whitelist', sourceRepository: '', relatedRepositories: [] }
+      return { allowed: false, reason: 'cwd_git_outside_whitelist', sourceRepository: '', primaryRepository: '', modifiedRepositories: [], relatedRepositories: [] }
     }
-    const sourceCanon = chk.locator.canonical
-    const related = findRelatedWhitelistedRepos(excerptText, sourceCanon, whitelist, cwdSubrepoUrls, parseGitRemoteLocator, isRepoAllowed)
-    return { allowed: true, reason: 'cwd_git_origin', sourceRepository: sourceCanon, relatedRepositories: related }
+    return buildResult(chk.locator.canonical, 'cwd_git_origin')
   }
 
-  // Multi-repo parent workspace: require actual verified whitelisted Git subrepos on disk.
-  // Zero-git directories are NEVER authorized purely by excerpt text matching!
+  // 7) Multi-repo parent workspace without root .git: require actual verified whitelisted Git subrepos on disk.
+  //    Zero-git directories are NEVER authorized purely by excerpt text matching!
   const lower = String(excerptText || '').toLowerCase()
   let bestSub = null
   let bestHits = 0
@@ -1136,11 +1398,10 @@ export function resolveEpisodeRepositories({
     }
   }
   if (bestSub) {
-    const related = findRelatedWhitelistedRepos(excerptText, bestSub, whitelist, cwdSubrepoUrls, parseGitRemoteLocator, isRepoAllowed)
-    return { allowed: true, reason: 'parent_workspace_subrepo', sourceRepository: bestSub, relatedRepositories: related }
+    return buildResult(bestSub, 'parent_workspace_subrepo')
   }
 
-  return { allowed: false, reason: 'no_whitelisted_repo', sourceRepository: '', relatedRepositories: [] }
+  return { allowed: false, reason: 'no_whitelisted_repo', sourceRepository: '', primaryRepository: '', modifiedRepositories: [], relatedRepositories: [] }
 }
 
 function findRelatedWhitelistedRepos(excerptText, sourceCanon, whitelist, subrepoUrls, parseGitRemoteLocator, isRepoAllowed) {
