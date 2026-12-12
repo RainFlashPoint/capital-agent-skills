@@ -879,9 +879,13 @@ export async function runHarvesterOnce({
 
       // Hydrate cross-batch & cross-pass pendingEpisode so a 1-turn human correction in Pass 1 + AI reply in Pass 2
       // seamlessly merge into one complete Episode instead of being silently dropped!
+      // When paused mid-file (batchPaused && !eofReached), hold trailing unfinished episode ONLY in
+      // pendingEpisode (with modifiedLocalPaths/inspectedLocalPaths preserved) instead of emitting twice!
+      const isIntermediateBatch = Boolean(!delta.eofReached && delta.stats?.batchPaused)
       const agg = aggregateEventsIncremental(delta.events, {
         initialCwd: delta.meta.currentCwd || delta.meta.cwd,
         initialPendingEpisode: curPendingEpisode,
+        isIntermediateBatch,
       })
       const rawEpisodes = agg.episodes
       const cwdGit = !isBareProtectedMacDir(delta.meta.cwd, homeDir)

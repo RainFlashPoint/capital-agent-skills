@@ -20,12 +20,15 @@ function compressZst(buf) {
 const HAS_ZSTD = compressZst(Buffer.from('ok')) !== null
 
 import {
+  aggregateEventsIncremental,
   aggregateEventsIntoEpisodes,
+  assessRedactionRisk,
   compactOutboxWithReceipts,
   computeFileIdentity,
   redactText,
   resolveEpisodeRepositories,
   sanitizeEpisodePayload,
+  sanitizeRepoDisplayUrl,
   scoreAndFormatEpisode,
   streamParseSessionDelta,
 } from './harvester-stream-v2.mjs'
@@ -1179,4 +1182,174 @@ test('v2.2 #3 cross-repo read-only tmpdir path extraction, #188 non-whitelisted 
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('v2.3 #1 cross-batch pendingEpisode consistency: single-batch, multi-batch, and crash-resume yield identical count, repo, and hash', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hv23-batch-parity-'))
+  try {
+    const file = join(dir, 'cross-batch.jsonl')
+    const baseTs = Date.parse('2026-12-12T01:00:00Z')
+    const tradePath = join(dir, 'vcc-trade-batch', 'src', 'PlanSyncService.java')
+    const acsPath = join(dir, 'acs-service', 'src', 'AcsAccountService.java')
+    const lines = [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'bp1', cwd: dir } }),
+      // Turn 1-2: user + tool edit in vcc-trade-batch
+      JSON.stringify({ type: 'response_item', timestamp: new Date(baseTs).toISOString(), payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '不对，vcc-trade-batch 同步还款计划不能覆盖已结清历史账期，排查 PlanSyncService.java 报错！' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: new Date(baseTs + 10_000).toISOString(), payload: { type: 'custom_tool_call', name: 'apply_patch', input: `*** Update File: ${tradePath}\n` } }),
+      JSON.stringify({ type: 'response_item', timestamp: new Date(baseTs + 20_000).toISOString(), payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已定位 PlanSyncService.java 覆盖历史账期的根因。' }] } }),
+      // Batch boundary cuts RIGHT HERE (after 3 events, mid-episode!)
+      JSON.stringify({ type: 'response_item', timestamp: new Date(baseTs + 30_000).toISOString(), payload: { type: 'function_call', name: 'exec_command', arguments: JSON.stringify({ cmd: `cat ${acsPath}` }) } }),
+      JSON.stringify({ type: 'response_item', timestamp: new Date(baseTs + 40_000).toISOString(), payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '顺便看一眼 AcsAccountService.java，确认不要改历史账户。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: new Date(baseTs + 50_000).toISOString(), payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已确认只在 PlanSyncService.java 修复并单测验证通过 passed。' }] } }),
+    ]
+    writeFileSync(file, lines.join('\n') + '\n', 'utf8')
+
+    // Mode A: Single-batch full read
+    const singleDelta = await streamParseSessionDelta({ filePath: file, kind: 'codex', startOffset: 0, maxEventsPerBatch: 1000 })
+    const singleAgg = aggregateEventsIncremental(singleDelta.events, { initialCwd: dir, isIntermediateBatch: false })
+
+    // Mode B: Multi-batch inside one file (maxEventsPerBatch: 3)
+    const multiEpisodes = []
+    let offset = 0
+    let meta = null
+    let pending = null
+    let guard = 0
+    while (guard < 20) {
+      guard += 1
+      const d = await streamParseSessionDelta({ filePath: file, kind: 'codex', startOffset: offset, existingMeta: meta, maxEventsPerBatch: 3 })
+      const isInter = Boolean(!d.eofReached && d.stats?.batchPaused)
+      const a = aggregateEventsIncremental(d.events, { initialCwd: dir, initialPendingEpisode: pending, isIntermediateBatch: isInter })
+      multiEpisodes.push(...a.episodes)
+      meta = d.meta
+      pending = a.pendingEpisode
+      offset = d.nextReadOffset
+      if (d.eofReached || !d.stats?.batchPaused) break
+    }
+
+    // Mode C: Crash/restart resume (JSON round-trip of pendingEpisode & meta between batches!)
+    const resumeEpisodes = []
+    offset = 0
+    meta = null
+    pending = null
+    guard = 0
+    while (guard < 20) {
+      guard += 1
+      const d = await streamParseSessionDelta({ filePath: file, kind: 'codex', startOffset: offset, existingMeta: meta, maxEventsPerBatch: 3 })
+      const isInter = Boolean(!d.eofReached && d.stats?.batchPaused)
+      const a = aggregateEventsIncremental(d.events, { initialCwd: dir, initialPendingEpisode: pending, isIntermediateBatch: isInter })
+      resumeEpisodes.push(...a.episodes)
+      // Simulate disk persistence across restart
+      meta = JSON.parse(JSON.stringify(d.meta))
+      pending = a.pendingEpisode ? JSON.parse(JSON.stringify(a.pendingEpisode)) : null
+      offset = d.nextReadOffset
+      if (d.eofReached || !d.stats?.batchPaused) break
+    }
+
+    assert.equal(singleAgg.episodes.length, 1)
+    assert.equal(multiEpisodes.length, 1, 'intermediate batch MUST NOT emit duplicate episode (#60/#61 bug)')
+    assert.equal(resumeEpisodes.length, 1, 'crash-resume MUST NOT emit duplicate episode')
+
+    assert.deepEqual(multiEpisodes[0].modifiedLocalPaths, singleAgg.episodes[0].modifiedLocalPaths, 'multi-batch MUST preserve modifiedLocalPaths')
+    assert.deepEqual(multiEpisodes[0].inspectedLocalPaths, singleAgg.episodes[0].inspectedLocalPaths, 'multi-batch MUST preserve inspectedLocalPaths')
+    assert.deepEqual(resumeEpisodes[0].modifiedLocalPaths, singleAgg.episodes[0].modifiedLocalPaths, 'crash-resume MUST preserve modifiedLocalPaths')
+    assert.deepEqual(resumeEpisodes[0].inspectedLocalPaths, singleAgg.episodes[0].inspectedLocalPaths, 'crash-resume MUST preserve inspectedLocalPaths')
+
+    const fmtSingle = scoreAndFormatEpisode(singleAgg.episodes[0], { maxChars: 4000, sourceRepo: 'https://git.corp.example/fin/vcc-trade-batch', primaryRepo: 'https://git.corp.example/fin/vcc-trade-batch' })
+    const fmtMulti = scoreAndFormatEpisode(multiEpisodes[0], { maxChars: 4000, sourceRepo: 'https://git.corp.example/fin/vcc-trade-batch', primaryRepo: 'https://git.corp.example/fin/vcc-trade-batch' })
+    const fmtResume = scoreAndFormatEpisode(resumeEpisodes[0], { maxChars: 4000, sourceRepo: 'https://git.corp.example/fin/vcc-trade-batch', primaryRepo: 'https://git.corp.example/fin/vcc-trade-batch' })
+    assert.equal(fmtMulti.episodeHash, fmtSingle.episodeHash, 'multi-batch hash MUST equal single-batch hash')
+    assert.equal(fmtResume.episodeHash, fmtSingle.episodeHash, 'crash-resume hash MUST equal single-batch hash')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('v2.3 #2 L2 verification eliminates #90/#95/#96/#98/#184/#469 and CI lint false positives while keeping real L2', () => {
+  const mkFmt = (primaryRepo, relatedRepos, aiText) => scoreAndFormatEpisode({
+    cwd: '/work/svc',
+    startTs: 1000,
+    endTs: 2000,
+    changedFiles: ['PayService.java'],
+    referencedFiles: ['PayService.java'],
+    exceptionNames: ['IllegalStateException'],
+    turns: [
+      { role: 'user', text: '排查 PayService.java IllegalStateException 报错，不要改业务边界', ts: 1000 },
+      { role: 'assistant', text: aiText, ts: 2000 },
+    ],
+  }, { maxChars: 4000, sourceRepo: primaryRepo, primaryRepo, relatedRepos })
+
+  // #90: "未确认流水线通过" -> L0
+  const f90 = mkFmt('https://git.corp.example/fin/gu-bei', [], '根因已定位，流水线刚触发，目前未确认流水线通过。')
+  assert.equal(f90.verificationLevel, 'L0_unverified', '#90 未确认流水线通过 must be L0')
+
+  // #95: conditional + "通过" preposition ("如果...CI 机器人账号，通过组权限统一授权") -> L0
+  const f95 = mkFmt('https://git.corp.example/fin/gu-bei', [], '根因在于权限隔离：如果改用一个专门的 CI 机器人账号，通过组权限统一授权即可避免泄露。')
+  assert.equal(f95.verificationLevel, 'L0_unverified', '#95 conditional CI + preposition 通过 must be L0')
+
+  // #96: CI failed mid-build ("GuBei 的 CI 1501 也已从运行变为失败：测试通过，rootless 构建在 bud 阶段退出，没有发布镜像") -> NEVER L2!
+  const f96 = mkFmt('https://git.corp.example/fin/gu-bei', [], '根因已定位；GuBei 的 CI 1501 也已从运行变为失败：测试通过，rootless 构建在 bud 阶段退出，没有发布镜像。')
+  assert.notEqual(f96.verificationLevel, 'L2_ci_or_merge', '#96 failed CI build must NOT be L2')
+  assert.equal(f96.verificationLevel, 'L0_unverified', '#96 failed CI build clause must be L0')
+
+  // #98: 3-char other service `msg` CI passed attributed to `vcc-talos` -> L0!
+  const f98 = mkFmt('https://git.corp.example/fin/vcc-talos', ['git.corp.example/fin/msg'], '根因已排查；msg 驱动修复已合并并部署，163 项检查、原生 CI 五个任务均通过。')
+  assert.equal(f98.verificationLevel, 'L0_unverified', '#98 3-char other service `msg` must NOT grant L2 to vcc-talos')
+
+  // #184: build job failed ("测试和依赖预检通过，隔离构建 job 226 在 npm 启动探针处失败") -> NEVER L2!
+  const f184 = mkFmt('https://git.corp.example/fin/gu-bei', [], '根因已定位；测试和依赖预检通过，隔离构建 job 226 在 npm 启动探针处失败。')
+  assert.notEqual(f184.verificationLevel, 'L2_ci_or_merge', '#184 failed build job must NOT be L2')
+
+  // #469: image job exception & not yet run ("代码测试已通过，但镜像任务遇到异常，尚未执行") -> NEVER L2!
+  const f469 = mkFmt('https://git.corp.example/fin/gu-bei', [], '根因已修复，代码测试已通过，但镜像任务遇到拉取异常，尚未执行。')
+  assert.notEqual(f469.verificationLevel, 'L2_ci_or_merge', '#469 unexecuted image job must NOT be L2')
+
+  // CI lint / syntax check / precheck -> NEVER L2 (at most L1)!
+  const fLint = mkFmt('https://git.corp.example/fin/gu-bei', [], '根因在配置缩进，GitLab CI lint 语法检查通过。')
+  assert.notEqual(fLint.verificationLevel, 'L2_ci_or_merge', 'CI lint syntax check must NOT earn L2_ci_or_merge')
+
+  // Genuine L2 on primary repo -> STILL L2!
+  const fRealL2 = mkFmt('https://git.corp.example/fin/gu-bei', [], '根因已修复并推送，gu-bei GitLab CI 流水线全绿通过。')
+  assert.equal(fRealL2.verificationLevel, 'L2_ci_or_merge', 'genuine primary-repo CI green must remain L2_ci_or_merge')
+})
+
+test('v2.3 #3 redaction closes space-separated AccessKey/token, Chinese password, SignSN, and private IPv4 repo display URL', () => {
+  const fakeSecret = ['AbCdEf', '1234567890', 'XyZwVu9876'].join('')
+  const fakeToken = ['tok', '9876543210', 'AbCdEfGhIj'].join('')
+  const fakePwd = ['cfca', '2026', 'Prod!'].join('')
+  const fakeSn = ['1002003004005006'].join('')
+  const fakeIp = ['172', '24', '223', '194'].join('.')
+
+  const sample = [
+    `AccessKey Secret ${fakeSecret}`,
+    `- token ${fakeToken}`,
+    `请核对签名证书密码是否为 \`${fakePwd}\` 以及历史密码是否仍为 \`${fakePwd}\``,
+    `报文头 SignSN=${fakeSn}，证书序列号是 \`${fakeSn}\``,
+  ].join('\n')
+
+  assert.equal(assessRedactionRisk(sample).highRisk, true, 'raw sample MUST trigger highRisk')
+  const redacted = redactText(sample)
+  assert.ok(!redacted.includes(fakeSecret), 'space-separated AccessKey Secret must be redacted')
+  assert.ok(!redacted.includes(fakeToken), 'space-separated - token must be redacted')
+  assert.ok(!redacted.includes(fakePwd), 'Chinese password literal must be redacted')
+  assert.ok(!redacted.includes(fakeSn), 'SignSN and Chinese cert serial number must be redacted')
+  assert.equal(assessRedactionRisk(redacted).highRisk, false, `redacted output must be clean, got: ${JSON.stringify(assessRedactionRisk(redacted))}`)
+
+  const repoWithIp = `https://${fakeIp}/fin/svc-pay`
+  assert.equal(sanitizeRepoDisplayUrl(repoWithIp), 'https://internal-git/fin/svc-pay')
+  const fmt = scoreAndFormatEpisode({
+    cwd: '/work/svc-pay',
+    startTs: 1000,
+    endTs: 2000,
+    changedFiles: ['PayService.java'],
+    referencedFiles: ['PayService.java'],
+    exceptionNames: ['IllegalStateException'],
+    turns: [
+      { role: 'user', text: '不对，svc-pay 不能覆盖老通道签名配置，排查 PayService.java 报错', ts: 1000 },
+      { role: 'assistant', text: '已修复 PayService.java 根因，测试通过 passed。', ts: 2000 },
+    ],
+  }, { maxChars: 4000, sourceRepo: repoWithIp, primaryRepo: repoWithIp })
+  assert.ok(fmt)
+  assert.ok(!fmt.excerpt.includes(fakeIp), 'raw private IPv4 must NOT appear in formatted excerpt')
+  assert.ok(fmt.excerpt.includes('internal-git/fin/svc-pay'), 'formatted metadata must use internal-git display host')
+  assert.equal(fmt.redactionRisk.highRisk, false)
 })
