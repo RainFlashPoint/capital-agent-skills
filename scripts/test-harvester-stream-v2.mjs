@@ -870,3 +870,134 @@ test('Quality #3 corrupted .jsonl.zst file increments parseErrors/errors and set
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('v2.1 #1 multi-repo parent workspace & cross-repo disk-verified paths attribute to true business repo (not root ftbm_viewer)', () => {
+  const wl = {
+    allowed_hosts: ['git.corp.example'],
+    allowed_repo_paths: [
+      'git.corp.example/fin/ftbm_viewer',
+      'git.corp.example/fin/vcc-talos',
+      'git.corp.example/fin/acs-service',
+      'git.corp.example/fin/gu-bei',
+    ],
+  }
+
+  // Case A: Parent workspace has accidental root .git -> ftbm_viewer, but >=3 child repos (isMultiRepoParent: true)
+  // and Episode changed files in acs-service -> MUST resolve to acs-service, NOT ftbm_viewer!
+  const rParent = resolveEpisodeRepositories({
+    explicitRepoUrl: 'https://git.corp.example/fin/ftbm_viewer.git',
+    cwdRepoUrl: 'https://git.corp.example/fin/ftbm_viewer.git',
+    isMultiRepoParent: true,
+    cwdSubrepoEntries: [
+      { dirName: 'acs-service', origin: 'https://git.corp.example/fin/acs-service.git' },
+      { dirName: 'vcc-talos', origin: 'https://git.corp.example/fin/vcc-talos.git' },
+      { dirName: 'gu-bei', origin: 'https://git.corp.example/fin/gu-bei.git' },
+    ],
+    changedFiles: ['acs-service/src/main/java/AccountSyncService.java'],
+    excerptText: 'Fixed ACS account sync UPDATE-only constraint in AccountSyncService.java',
+    whitelist: wl,
+    parseGitRemoteLocator,
+    isRepoAllowed,
+  })
+  assert.equal(rParent.allowed, true)
+  assert.equal(rParent.primaryRepository, 'https://git.corp.example/fin/acs-service')
+  assert.equal(rParent.sourceRepository, 'https://git.corp.example/fin/acs-service')
+
+  // Case B: Cross-repo work started in non-whitelisted tool repo (e.g. skills worktree),
+  // but disk-verified modifiedRepoUrls proves real edits to whitelisted vcc-talos -> attributes to vcc-talos!
+  const rCross = resolveEpisodeRepositories({
+    explicitRepoUrl: 'https://github.com/org/non-whitelisted-tool.git',
+    modifiedRepoUrls: ['https://git.corp.example/fin/vcc-talos.git'],
+    touchedRepoUrls: ['https://git.corp.example/fin/gu-bei.git'],
+    excerptText: 'Fixed card binding sync in vcc-talos calling gu-bei payment channel',
+    whitelist: wl,
+    parseGitRemoteLocator,
+    isRepoAllowed,
+  })
+  assert.equal(rCross.allowed, true)
+  assert.equal(rCross.reason, 'verified_modified_git_repo')
+  assert.equal(rCross.primaryRepository, 'https://git.corp.example/fin/vcc-talos')
+  assert.deepEqual(rCross.modifiedRepositories, ['https://git.corp.example/fin/vcc-talos'])
+  assert.ok(rCross.relatedRepositories.includes('git.corp.example/fin/gu-bei'))
+})
+
+test('v2.1 #2 heartbeat, automation, and Skill injection templates never pollute humanCorrections or businessConstraints', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hv21-tpl-'))
+  try {
+    const file = join(dir, 'tpl.jsonl')
+    writeFileSync(file, [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'tpl1', cwd: '/work/svc-a', git: { repository_url: 'https://git.corp.example/fin/svc-a.git' } } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-12T01:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<heartbeat><automation_id>automation-2</automation_id>必须检查运行状态，禁止修改生产配置，不要直接执行写操作</heartbeat>' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-12T01:00:10Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<skill><name>capital-agent-skills:cap</name>必须严格遵守禁止越权规则</skill>' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-12T01:01:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '[$capital-agent-skills:cap](/tmp/skills/cap/SKILL.md) 排查 RefundService.java 退款回调超时异常' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-12T01:02:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '根因定位：RefundService.java 超时未查单，修复后单测验证通过 passed。' }] } }),
+    ].join('\n') + '\n', 'utf8')
+
+    const delta = await streamParseSessionDelta({ filePath: file, kind: 'codex', startOffset: 0 })
+    assert.equal(delta.events.length, 2, 'pure <heartbeat> and <skill> turns must be stripped at parse layer')
+    assert.ok(!delta.events[0].text.includes('SKILL.md'), 'leading [$skill](...) wrapper must be stripped')
+    const eps = aggregateEventsIntoEpisodes(delta.events, { initialCwd: '/work/svc-a' })
+    const formatted = scoreAndFormatEpisode(eps[0], { maxChars: 4000, sourceRepo: 'https://git.corp.example/fin/svc-a' })
+    assert.ok(formatted)
+    assert.equal(formatted.humanCorrections.length, 0)
+    assert.equal(formatted.businessConstraints.length, 0)
+    assert.ok(formatted.scoreReasons.includes('business_domain_signal'))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('v2.1 #3 hardened redaction masks URL query creds, private IPs, user/merchant/card IDs, JWTs, and long numeric IDs', () => {
+  const privIpA = ['10', '2', '13', '237'].join('.')
+  const privIpB = ['172', '24', '223', '194'].join('.')
+  const privIpC = ['192', '168', '4', '36'].join('.')
+  const fakeJwt = ['eyJhbGciOiJIUzI1NiJ9', 'eyJzdWIiOiJ1c2VyMTIzIn0', 'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c'].join('.')
+  const sample = [
+    `url=https://api.example.invalid/pay?auth=FakeAuthParam998877&sign=FakeSign123456&ok=1`,
+    `hosts: ${privIpA}, ${privIpB}, ${privIpC}`,
+    `{"userId": "U9988776655", "merchantId": "MCH20261212001", "cardNo": "6222021234567890123"}`,
+    `account: zh_zm@1441023920053562 email: dev.ops@corp.internal`,
+    `jwt=${fakeJwt}`,
+  ].join('\n')
+  const out = redactText(sample)
+  for (const leaked of [
+    'FakeAuthParam998877', 'FakeSign123456', privIpA, privIpB, privIpC,
+    'U9988776655', 'MCH20261212001', '6222021234567890123',
+    '1441023920053562', 'dev.ops@corp.internal', 'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c',
+  ]) {
+    assert.ok(!out.includes(leaked), `sensitive value leaked (${leaked}): ${out}`)
+  }
+  assert.ok(out.includes('&ok=1'), 'non-sensitive query param should remain readable')
+})
+
+test('v2.1 #4 tiered verification rejects unverified/field_verified/bare PR #N, caps undeployed claims, and locks evidence into excerpt', () => {
+  const make = (aiText) => scoreAndFormatEpisode({
+    cwd: '/work/gu-bei',
+    startTs: 1000,
+    endTs: 2000,
+    changedFiles: ['RefundService.java'],
+    referencedFiles: ['RefundService.java'],
+    exceptionNames: ['TimeoutException'],
+    turns: [
+      { role: 'user', text: '排查 RefundService.java 退款回调 TimeoutException 问题', ts: 1000 },
+      { role: 'assistant', text: aiText, ts: 2000 },
+    ],
+  }, { maxChars: 2500, sourceRepo: 'https://git.corp.example/fin/gu-bei' })
+
+  // False positives MUST be L0_unverified
+  const fUnv = make('根因定位在 RefundService.java，字段 field_verified 当前为 unverified，已建 PR #123。')
+  assert.ok(fUnv)
+  assert.equal(fUnv.verificationLevel, 'L0_unverified')
+  assert.ok(!fUnv.scoreReasons.includes('verified_outcome'))
+
+  // Undeployed caveat caps L3/L2 claim down to L1_local_test
+  const fUndeployed = make('根因定位在 RefundService.java，CI 全绿但尚未部署上线，仅本地单测通过 passed。')
+  assert.ok(fUndeployed)
+  assert.equal(fUndeployed.verificationLevel, 'L1_local_test')
+
+  // Production verified reaches L3_prod_verified and locks exact evidence into excerpt!
+  const fProd = make('根因定位在 RefundService.java。' + '详细背景说明 '.repeat(120) + '线上验证通过，支付退款回调无回归。')
+  assert.ok(fProd)
+  assert.equal(fProd.verificationLevel, 'L3_prod_verified')
+  assert.ok(fProd.excerpt.includes('线上验证通过'), 'locked verification evidence MUST survive excerpt budget truncation')
+})

@@ -190,21 +190,22 @@ export function matchWhitelistRepoFromExcerpt(excerpt = '', whitelist = {}) {
   return bestScore >= 4 ? best : null
 }
 
-function listWorkspaceWhitelistedRepos(workspaceDir, whitelist, gitCache, workspaceCache) {
+export function inspectWorkspaceSubrepos(workspaceDir, whitelist, gitCache, workspaceCache) {
   const key = String(workspaceDir || '').trim()
-  if (!key) return []
-  if (workspaceCache.has(key)) return workspaceCache.get(key)
+  if (!key) return { subrepos: [], childGitCount: 0, isMultiRepoParent: false }
+  const cacheKey = `ws::${key}`
+  if (workspaceCache.has(cacheKey)) return workspaceCache.get(cacheKey)
   const found = []
+  let childGitCount = 0
   try {
     const entries = readdirSync(key, { withFileTypes: true })
-    let checked = 0
     for (const ent of entries) {
-      if (checked >= 40) break
+      if (childGitCount >= 500) break
       if (!ent.isDirectory() || ent.isSymbolicLink()) continue
       if (ent.name.startsWith('.') || ent.name === 'node_modules') continue
       const childDir = join(key, ent.name)
       if (!existsSync(join(childDir, '.git'))) continue
-      checked += 1
+      childGitCount += 1
       const info = inspectGitRepo(childDir, gitCache)
       if (!info?.origin) continue
       const check = isRepoAllowed(info.origin, whitelist)
@@ -217,8 +218,63 @@ function listWorkspaceWhitelistedRepos(workspaceDir, whitelist, gitCache, worksp
       })
     }
   } catch {}
-  workspaceCache.set(key, found)
-  return found
+  const res = { subrepos: found, childGitCount, isMultiRepoParent: childGitCount >= 3 }
+  workspaceCache.set(cacheKey, res)
+  return res
+}
+
+function listWorkspaceWhitelistedRepos(workspaceDir, whitelist, gitCache, workspaceCache) {
+  return inspectWorkspaceSubrepos(workspaceDir, whitelist, gitCache, workspaceCache).subrepos
+}
+
+function isMultiRepoParentDir(dirPath, workspaceCache) {
+  const key = String(dirPath || '').trim()
+  if (!key) return false
+  const cacheKey = `mrp::${key}`
+  if (workspaceCache.has(cacheKey)) return workspaceCache.get(cacheKey)
+  let childGitCount = 0
+  try {
+    const entries = readdirSync(key, { withFileTypes: true })
+    for (const ent of entries) {
+      if (!ent.isDirectory() || ent.isSymbolicLink()) continue
+      if (ent.name.startsWith('.') || ent.name === 'node_modules') continue
+      if (existsSync(join(key, ent.name, '.git'))) {
+        childGitCount += 1
+        if (childGitCount >= 3) break
+      }
+    }
+  } catch {}
+  const res = childGitCount >= 3
+  workspaceCache.set(cacheKey, res)
+  return res
+}
+
+export function resolveLocalPathsToGitOrigins(paths = [], gitCache, workspaceCache, homeDir = homedir()) {
+  const origins = []
+  const seen = new Set()
+  for (const rawPath of paths || []) {
+    let probe = String(rawPath || '').trim()
+    if (!probe) continue
+    try {
+      if (!existsSync(probe)) {
+        probe = dirname(probe)
+        if (!existsSync(probe)) continue
+      } else if (!statSync(probe).isDirectory()) {
+        probe = dirname(probe)
+      }
+    } catch {
+      continue
+    }
+    if (isBareProtectedMacDir(probe, homeDir)) continue
+    const info = inspectGitRepo(probe, gitCache)
+    if (!info?.origin || !info?.top) continue
+    // Never attribute a multi-repo parent workspace's accidental root .git as a touched/modified repo!
+    if (isMultiRepoParentDir(info.top, workspaceCache)) continue
+    if (seen.has(info.origin)) continue
+    seen.add(info.origin)
+    origins.push(info.origin)
+  }
+  return origins
 }
 
 function walkJsonlFiles(rootDir, { maxFiles = 250, maxDepth = 5, minMtimeMs = 0 } = {}) {
@@ -830,22 +886,33 @@ export async function runHarvesterOnce({
       const cwdGit = !isBareProtectedMacDir(delta.meta.cwd, homeDir)
         ? inspectGitRepo(delta.meta.cwd, gitCache)
         : null
-      const subRepos = !isBareProtectedMacDir(delta.meta.cwd, homeDir)
-        ? listWorkspaceWhitelistedRepos(delta.meta.cwd, whitelist, gitCache, workspaceCache)
-        : []
-      const subUrls = subRepos.map(s => s?.gitInfo?.origin).filter(Boolean)
+      const wsInfo = !isBareProtectedMacDir(delta.meta.cwd, homeDir)
+        ? inspectWorkspaceSubrepos(delta.meta.cwd, whitelist, gitCache, workspaceCache)
+        : { subrepos: [], childGitCount: 0, isMultiRepoParent: false }
+      const subUrls = wsInfo.subrepos.map(s => s?.gitInfo?.origin).filter(Boolean)
+      const subEntries = wsInfo.subrepos.map(s => ({ dirName: s.dirName, origin: s?.gitInfo?.origin || '' })).filter(x => x.origin)
 
       for (const ep of rawEpisodes) {
         const epCwdChanged = Boolean(ep.cwd && delta.meta.cwd && ep.cwd !== delta.meta.cwd)
         const epCwdGit = ep.cwd && ep.cwd !== delta.meta.cwd && !isBareProtectedMacDir(ep.cwd, homeDir)
           ? inspectGitRepo(ep.cwd, gitCache)
           : (epCwdChanged ? null : cwdGit)
+        const epWsInfo = epCwdChanged && ep.cwd && !isBareProtectedMacDir(ep.cwd, homeDir)
+          ? inspectWorkspaceSubrepos(ep.cwd, whitelist, gitCache, workspaceCache)
+          : (epCwdChanged ? { subrepos: [], childGitCount: 0, isMultiRepoParent: false } : wsInfo)
+        const modifiedRepoUrls = resolveLocalPathsToGitOrigins(ep.modifiedLocalPaths, gitCache, workspaceCache, homeDir)
+        const touchedRepoUrls = resolveLocalPathsToGitOrigins(ep.inspectedLocalPaths, gitCache, workspaceCache, homeDir)
         const rawTextForRepo = ep.turns.map(t => t.text).join('\n').slice(0, 6000)
         const repoRes = resolveEpisodeRepositories({
           explicitRepoUrl: delta.meta.repoUrl,
           cwdRepoUrl: epCwdGit?.origin || '',
           cwdChangedFromSession: epCwdChanged,
-          cwdSubrepoUrls: epCwdChanged ? [] : subUrls,
+          isMultiRepoParent: epWsInfo.isMultiRepoParent,
+          cwdSubrepoUrls: epCwdChanged ? epWsInfo.subrepos.map(s => s?.gitInfo?.origin).filter(Boolean) : subUrls,
+          cwdSubrepoEntries: epCwdChanged ? epWsInfo.subrepos.map(s => ({ dirName: s.dirName, origin: s?.gitInfo?.origin || '' })).filter(x => x.origin) : subEntries,
+          modifiedRepoUrls,
+          touchedRepoUrls,
+          changedFiles: [...(ep.changedFiles || []), ...(ep.referencedFiles || [])],
           excerptText: rawTextForRepo,
           whitelist,
           parseGitRemoteLocator,
@@ -858,18 +925,21 @@ export async function runHarvesterOnce({
         const formatted = scoreAndFormatEpisode(ep, {
           maxChars: maxExcerptChars,
           sourceRepo: repoRes.sourceRepository,
+          primaryRepo: repoRes.primaryRepository,
+          sessionOriginRepo: repoRes.sessionOriginRepository,
+          modifiedRepos: repoRes.modifiedRepositories,
           relatedRepos: repoRes.relatedRepositories,
         })
         if (!formatted) continue
 
         const projectSlug = formatted.sourceRepository.split('/').pop() || ''
         const commitSha = (
-          (!epCwdChanged && delta.meta.repoUrl && parseGitRemoteLocator(delta.meta.repoUrl)?.canonical === formatted.sourceRepository && delta.meta.commitSha)
+          (!epCwdChanged && !epWsInfo.isMultiRepoParent && delta.meta.repoUrl && parseGitRemoteLocator(delta.meta.repoUrl)?.canonical === formatted.sourceRepository && delta.meta.commitSha)
           || (epCwdGit?.origin && parseGitRemoteLocator(epCwdGit.origin)?.canonical === formatted.sourceRepository && epCwdGit.head)
           || ''
         )
         const branch = (
-          (!epCwdChanged && delta.meta.repoUrl && parseGitRemoteLocator(delta.meta.repoUrl)?.canonical === formatted.sourceRepository && delta.meta.branch)
+          (!epCwdChanged && !epWsInfo.isMultiRepoParent && delta.meta.repoUrl && parseGitRemoteLocator(delta.meta.repoUrl)?.canonical === formatted.sourceRepository && delta.meta.branch)
           || (epCwdGit?.origin && parseGitRemoteLocator(epCwdGit.origin)?.canonical === formatted.sourceRepository && epCwdGit.branch)
           || ''
         )
@@ -1010,10 +1080,16 @@ export async function runHarvesterOnce({
           client_type: item.clientType || 'codex',
           repo_url: item.sourceRepository,
           source_repository: item.sourceRepository,
+          primary_repository: item.primaryRepository || item.sourceRepository,
+          session_origin_repository: item.sessionOriginRepository || item.sourceRepository,
+          modified_repositories: item.modifiedRepositories || [],
           related_repositories: item.relatedRepositories || [],
           episode_id: item.episodeId,
           episode_key: item.episodeKey,
           value_score: item.valueScore,
+          verification_level: item.verificationLevel || 'L0_unverified',
+          verification_evidence: item.verificationEvidence || '',
+          redaction_risk: item.redactionRisk || { highRisk: false, reasons: [] },
           human_corrections: item.humanCorrections || [],
           business_constraints: item.businessConstraints || [],
           project_key: item.projectKey,
@@ -1389,7 +1465,7 @@ function rotateLogIfLarge() {
   } catch {}
 }
 
-const HARVESTER_VERSION_BASE = 'harvester/2.0'
+const HARVESTER_VERSION_BASE = 'harvester/2.1'
 let cachedClientVersion = ''
 
 function computeHarvesterScriptsHash() {
