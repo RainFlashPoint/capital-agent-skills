@@ -316,7 +316,9 @@ const BUSINESS_GUIDANCE_RE = /(?:不对|不是这样|不能这么|不能直接|�
 const ACTIVE_SESSION_DEBOUNCE_MS = 3 * 60_000
 const SESSION_RESUBMIT_MIN_GROWTH_BYTES = 20_000
 const SESSION_RESUBMIT_COOLDOWN_MS = 30 * 60_000
-const EXTRACTOR_VERSION = 5
+const QUEUED_ASYNC_RECHECK_MS = 10 * 60_000
+const TERMINAL_PROCESSED_STATUSES = ['recorded', 'skipped_low_value', 'duplicate', 'already_processed']
+const EXTRACTOR_VERSION = 6
 
 export function splitSessionIntoSegments(turns = []) {
   if (!Array.isArray(turns) || turns.length < 2) return []
@@ -405,9 +407,33 @@ export function buildEngineeringExcerpt(turns = [], maxChars = 9000) {
   if (redacted.length < 160) return null
   if (!ENGINEERING_SIGNAL_RE.test(redacted)) return null
   const fileMatches = [...new Set((redacted.match(/[A-Za-z0-9_./-]+\.(?:java|kt|ts|tsx|js|mjs|py|go|sql|xml)/g) || []).slice(0, 15))]
-  const trimmed = redacted.length > maxChars
-    ? `${redacted.slice(0, Math.floor(maxChars * 0.55))}\n...\n${redacted.slice(redacted.length - Math.floor(maxChars * 0.44))}`
-    : redacted
+  let trimmed = redacted
+  if (redacted.length > maxChars) {
+    // Reserve dedicated budget for highest-priority human corrections / business-boundary rules
+    // so middle guidance turns are NEVER sliced off by naive head/tail truncation.
+    const humanGuidanceTurns = turns
+      .filter(t => t?.role === 'user' && String(t.text || '').trim().length >= 12)
+      .map((t, idx) => ({ t, idx, score: scoreEngineeringTurn(t) }))
+      .filter(x => x.score >= 10)
+      .sort((a, b) => b.score - a.score || b.idx - a.idx)
+      .slice(0, 4)
+      .sort((a, b) => a.idx - b.idx)
+
+    const guidanceBlock = humanGuidanceTurns.length > 0
+      ? redactLocalText(
+          `[核心人工纠偏与业务边界]\n${humanGuidanceTurns.map(x => `- ${String(x.t.text || '').trim()}`).join('\n')}`
+        ).slice(0, Math.floor(maxChars * 0.34))
+      : ''
+
+    if (guidanceBlock) {
+      const remaining = Math.max(400, maxChars - guidanceBlock.length - 20)
+      const headBudget = Math.floor(remaining * 0.42)
+      const tailBudget = Math.max(200, remaining - headBudget)
+      trimmed = `${redacted.slice(0, headBudget)}\n...\n${guidanceBlock}\n...\n${redacted.slice(redacted.length - tailBudget)}`
+    } else {
+      trimmed = `${redacted.slice(0, Math.floor(maxChars * 0.55))}\n...\n${redacted.slice(redacted.length - Math.floor(maxChars * 0.44))}`
+    }
+  }
   return { excerpt: trimmed, changedFilesHint: fileMatches }
 }
 
@@ -550,12 +576,17 @@ export async function runHarvesterOnce({
         || (['not_git_repo', 'outside_whitelist'].includes(prev.status) && prevVer < EXTRACTOR_VERSION)
       ),
     )
-    if (!forceRescan && !needsExtractorUpgrade && prev && prev.mtimeMs === src.mtimeMs && prev.size === src.size) {
+    const prevQueuedNeedsRecheck = Boolean(
+      prev && prev.status === 'queued_async'
+      && (Date.now() - Number(prev.submittedAt || 0)) >= QUEUED_ASYNC_RECHECK_MS
+    )
+    const prevIncomplete = Boolean(prev && (prev.incomplete === true || ['partial_pending', 'partial_error'].includes(prev.status)))
+    if (!forceRescan && !needsExtractorUpgrade && !prevQueuedNeedsRecheck && !prevIncomplete && prev && prev.mtimeMs === src.mtimeMs && prev.size === src.size) {
       summary.skippedUnchanged += 1
       continue
     }
-    // Avoid re-distilling single-segment sessions on tiny follow-ups; mega-sessions still enter per-segment check
-    if (!forceRescan && !needsExtractorUpgrade && prev && !prev.segmented && ['recorded', 'skipped_low_value', 'duplicate', 'queued_async', 'already_processed'].includes(prev.status)) {
+    // Avoid re-distilling single-segment sessions on tiny follow-ups; NEVER treat queued_async as terminal forever
+    if (!forceRescan && !needsExtractorUpgrade && !prevQueuedNeedsRecheck && !prevIncomplete && prev && !prev.segmented && TERMINAL_PROCESSED_STATUSES.includes(prev.status)) {
       const growth = Math.max(0, src.size - Number(prev.size || 0))
       const sinceLast = Date.now() - Number(prev.submittedAt || 0)
       if (growth < SESSION_RESUBMIT_MIN_GROWTH_BYTES || sinceLast < SESSION_RESUBMIT_COOLDOWN_MS) {
@@ -590,6 +621,9 @@ export async function runHarvesterOnce({
     let fileAnySubmitted = false
     let fileAnyAllowed = false
     let fileAnySignal = false
+    let fileInterrupted = false
+    let fileHadError = false
+    let fileAnyQueuedAsync = false
     let fileLastStatus = ''
     let fileLastDocId = ''
     let baseGitInfo = null
@@ -597,10 +631,20 @@ export async function runHarvesterOnce({
     let baseChecked = false
 
     for (const seg of segments) {
-      if (summary.submitted >= maxPerPass) break
+      if (summary.submitted >= maxPerPass) {
+        fileInterrupted = true
+        break
+      }
       const segKey = isMegaSession ? `${src.path}#seg:${seg.index}` : src.path
       const segPrev = isMegaSession ? state.files[segKey] : prev
-      if (isMegaSession && !forceRescan && segPrev && ['recorded', 'skipped_low_value', 'duplicate', 'queued_async', 'already_processed'].includes(segPrev.status) && segPrev.turnCount === seg.turns.length) {
+      const segQueuedRecent = Boolean(
+        segPrev && segPrev.status === 'queued_async'
+        && (Date.now() - Number(segPrev.submittedAt || 0)) < QUEUED_ASYNC_RECHECK_MS
+      )
+      if (isMegaSession && !forceRescan && segPrev && segPrev.turnCount === seg.turns.length && (TERMINAL_PROCESSED_STATUSES.includes(segPrev.status) || segQueuedRecent)) {
+        fileAnySignal = true
+        fileAnyAllowed = true
+        if (segQueuedRecent) fileAnyQueuedAsync = true
         continue
       }
       const built = buildEngineeringExcerpt(seg.turns, maxExcerptChars)
@@ -697,8 +741,10 @@ export async function runHarvesterOnce({
         const st = String(postJson?.data?.status || '')
         if (postRes.ok && postJson?.code === 0 && postJson?.data?.ok !== false && st !== 'record_failed') {
           if (st === 'recorded') summary.recorded += 1
-          else if (st === 'queued_async') summary.queuedAsync += 1
-          else summary.skippedLowValue += 1
+          else if (st === 'queued_async') {
+            summary.queuedAsync += 1
+            fileAnyQueuedAsync = true
+          } else summary.skippedLowValue += 1
           fileLastStatus = st || 'done'
           fileLastDocId = postJson?.data?.docId || fileLastDocId
           state.files[segKey] = {
@@ -711,27 +757,37 @@ export async function runHarvesterOnce({
             extractorVersion: EXTRACTOR_VERSION,
           }
         } else {
+          fileHadError = true
           summary.errors += 1
           summary.lastError = String(postJson?.data?.reason || postJson?.msg || `http_${postRes.status}`).slice(0, 140)
         }
       } catch (err) {
+        fileHadError = true
         summary.errors += 1
         summary.lastError = String(err?.message || err || 'fetch_error').slice(0, 140)
       }
     }
 
     if (!fileAnySignal) {
-      summary.skippedNonDev += 1
-      state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: 'no_engineering_signal', extractorVersion: EXTRACTOR_VERSION }
+      if (!fileInterrupted) {
+        summary.skippedNonDev += 1
+        state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: 'no_engineering_signal', extractorVersion: EXTRACTOR_VERSION }
+      }
     } else if (!fileAnyAllowed) {
-      summary.skippedOutsideWhitelist += 1
-      state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: baseOriginUrl ? 'outside_whitelist' : 'not_git_repo', extractorVersion: EXTRACTOR_VERSION }
+      if (!fileInterrupted) {
+        summary.skippedOutsideWhitelist += 1
+        state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: baseOriginUrl ? 'outside_whitelist' : 'not_git_repo', extractorVersion: EXTRACTOR_VERSION }
+      }
     } else if (isMegaSession) {
+      const incomplete = Boolean(fileInterrupted || fileHadError || fileAnyQueuedAsync)
       state.files[src.path] = {
         mtimeMs: src.mtimeMs,
         size: src.size,
         segmented: true,
-        status: fileLastStatus || (fileAnySubmitted ? 'done' : (prev?.status || 'done')),
+        incomplete,
+        status: fileHadError
+          ? 'partial_error'
+          : (fileInterrupted ? 'partial_pending' : (fileAnyQueuedAsync ? 'queued_async' : (fileLastStatus || (fileAnySubmitted ? 'done' : (prev?.status || 'done'))))),
         docId: fileLastDocId || prev?.docId || '',
         submittedAt: Date.now(),
         extractorVersion: EXTRACTOR_VERSION,
