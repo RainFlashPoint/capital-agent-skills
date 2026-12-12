@@ -1,21 +1,22 @@
 {
   "schema": "cap-team-handoff/v1",
   "repository": "remote:github.com/RainFlashPoint/capital-agent-skills",
-  "branch": "feat/harvester-v2-streaming-episodes",
-  "baseCommit": "251050f739c653f6212deabbce7338a59f43bb66",
-  "sourceCommit": "a482a86aee7f7d19c0e4312617f7bf3c77312072",
-  "sourceTree": "f927a31ddb17aa487eb1f1161243bbed01dc9eb7",
+  "branch": "fix/harvester-v2-ci-and-integrity",
+  "baseCommit": "729de6f632e3c47c1103b29d5b86d3623164d35a",
+  "sourceCommit": "05a371961f1843e42c5e655b4f77f786de09313b",
+  "sourceTree": "6a05072ff102deafa47a77e55d218c0f2de190b5",
   "changedFiles": [
     "scripts/cap-session-harvester.mjs",
     "scripts/harvester-stream-v2.mjs",
-    "scripts/test-harvester-stream-v2.mjs"
+    "scripts/test-harvester-stream-v2.mjs",
+    "skills/cap/SKILL.md"
   ],
-  "intent": "Upgrade local session harvester to v2.0: remove 32MiB cap with native byte-offset streaming + .jsonl.zst Zstd streaming decompression, line-1 early abort for all subagent/exec sessions, cross-pass pendingEpisode preservation, repo-isolated Episode aggregation with 5-slot human-correction-first formatting, full-content SHA-256 deduplication, structured JSON/JDBC/PEM redaction, and server+user scoped durable JSONL outbox with pre-send live whitelist verification and exponential backoff.",
-  "decisions": "Keep zero third-party native dependencies (Node built-in zlib.createZstdDecompress with zstd CLI fallback, atomic JSON state + JSONL outbox) for seamless macOS and Windows Git Bash installs.",
-  "nextActions": "Merge PR #43 to main; align Server compat PR and let online daemons self-update.",
-  "verification": "node --test scripts/test-harvester-stream-v2.mjs scripts/test-cap-session-harvester.mjs (21/21 passed) + full 4,747-file real dry-run (0 parse errors, 842 Episodes, 190 human corrections).",
-  "invalidatesOn": "Edits to scripts/harvester-stream-v2.mjs or scripts/cap-session-harvester.mjs.",
+  "intent": "Restore full GitHub CI green across Node 20 and all OS portability gates, and fix all harvester v2.0 data-integrity and quality bugs: dynamic node:zlib zstd capability detection, open-source audit clean test fixture, SKILL.md under 9000B, zero silent outbox drop with Stage A backpressure, exact byte-boundary batching for >12k events, transient 5xx retry_backoff recovery without failed_permanent deletion, repo_identity_conflict and zero-git laundering rejection, full-line/JSON Cookie & Auth header redaction, negated/refuted verification revocation, corrupted .zst parse error accounting, 3650d CLI lookback support, and disk-vs-boot script hash auto-restart.",
+  "decisions": "Use dynamic namespace import of node:zlib and clean Stage A backpressure (>=2000 unconfirmed outbox pauses reading unread files without advancing readOffset) plus exact byte-boundary batching, keeping zero third-party npm dependencies.",
+  "nextActions": "Wait for all 7 GitHub Actions CI checks (including Node 20.20.2, Fast PR gate, macOS/Ubuntu/Windows Portability) to pass green, then squash-merge to main without triggering production historical uploads.",
+  "verification": "bash scripts/validate-skills PASS (open-source audit PASS, SKILL.md 8959B), node scripts/node-test-runner.mjs 56/56 PASS, harvester tests 27/27 PASS, python unittest 137/137 PASS.",
+  "invalidatesOn": "Edits to scripts/harvester-stream-v2.mjs, scripts/cap-session-harvester.mjs, or skills/cap/SKILL.md.",
   "verificationStatus": "pending-verification",
   "nonTransferable": "Task / Session / authorization / Gate / Delivery / Outbox / PASS",
-  "summarySha256": "73a1c5dbe708d903de3d0c3056aaccdfafa93d90a390c61b62d3fcbf9765154e"
+  "summarySha256": "682afb26cf3df99a6763ba0cee9a88a90697b2b659a74623aab2a95044c797a7"
 }

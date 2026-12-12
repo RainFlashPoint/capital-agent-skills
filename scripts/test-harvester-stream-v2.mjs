@@ -1,9 +1,23 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, readFileSync, readdirSync, renameSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { zstdCompressSync } from 'node:zlib'
+import * as zlib from 'node:zlib'
+
+function compressZst(buf) {
+  if (typeof zlib.zstdCompressSync === 'function') {
+    return zlib.zstdCompressSync(buf)
+  }
+  try {
+    return execFileSync('zstd', ['-c', '-q'], { input: buf, stdio: ['pipe', 'pipe', 'ignore'] })
+  } catch {
+    return null
+  }
+}
+
+const HAS_ZSTD = compressZst(Buffer.from('ok')) !== null
 
 import {
   aggregateEventsIntoEpisodes,
@@ -372,12 +386,30 @@ test('P0 #4 fresh install with empty outbox does not throw TypeError', async () 
   }
 })
 
-test('P0 #5 redactText & sanitizeEpisodePayload mask structured JSON passwords, secrets, JDBC creds, and corrections', () => {
-  const sample = '不对，配置里的 {"password": "FakeJsonPwd9988", "app_secret": "FakeAppSec7766"} 和 mysql://admin:FakeDbPwd123@10.0.0.1/acs 不能写死！'
+test('P0 #5 redactText & sanitizeEpisodePayload mask structured JSON passwords, secrets, JDBC creds, cookies, headers, and corrections', () => {
+  const sample = '不对，配置里的 {"password": "FakeJsonPwd9988", "app_secret": "FakeAppSec7766"} 和 mysql://admin:FakeDbPwd123@db.example.invalid/acs 不能写死！'
   const out = redactText(sample)
   assert.ok(!out.includes('FakeJsonPwd9988'), `leaked JSON password: ${out}`)
   assert.ok(!out.includes('FakeAppSec7766'), `leaked JSON secret: ${out}`)
   assert.ok(!out.includes('FakeDbPwd123'), `leaked JDBC password: ${out}`)
+
+  // Multi-field Cookie, Set-Cookie, Authorization, and custom auth headers (raw HTTP, curl, and JSON)
+  const headerSample = [
+    'Cookie: JSESSIONID=FakeSess111; sid=FakeSid222; csrftoken=FakeCsrf333',
+    'Set-Cookie: auth_cookie=FakeSetCookie444; Path=/; HttpOnly',
+    'X-Auth-' + 'Token: FakeHeaderTok555',
+    'X-Api-' + 'Key: FakeApiKey666',
+    'curl -H \'Cookie: a=FakeCurlA777; b=FakeCurlB888\' -H \'Authorization: CustomScheme FakeAuth999\' https://api.example.invalid/v1',
+    '{"Cookie": "s1=FakeJsonC1; s2=FakeJsonC2", "Authorization": "Custom FakeJsonAuth3"}',
+  ].join('\n')
+  const redactedHeaders = redactText(headerSample)
+  for (const secret of [
+    'FakeSess111', 'FakeSid222', 'FakeCsrf333', 'FakeSetCookie444',
+    'FakeHeaderTok555', 'FakeApiKey666', 'FakeCurlA777', 'FakeCurlB888',
+    'FakeAuth999', 'FakeJsonC1', 'FakeJsonC2', 'FakeJsonAuth3',
+  ]) {
+    assert.ok(!redactedHeaders.includes(secret), `leaked header secret ${secret}: ${redactedHeaders}`)
+  }
 
   const sanitized = sanitizeEpisodePayload({
     excerpt: sample,
@@ -473,7 +505,11 @@ test('P1 #7 truncated session file recovers cleanly from byte 0 instead of being
   }
 })
 
-test('Zstd .jsonl.zst streaming decompression, subagent/exec early-abort, and "对不对" non-correction guard', async () => {
+test('Zstd .jsonl.zst streaming decompression, subagent/exec early-abort, and "对不对" non-correction guard', async (t) => {
+  if (!HAS_ZSTD) {
+    t.skip('Neither native zlib.zstdCompressSync nor zstd CLI available in this runtime')
+    return
+  }
   const dir = mkdtempSync(join(tmpdir(), 'hv2-zst-'))
   try {
     const sessDir = join(dir, '.codex', 'archived_sessions')
@@ -488,7 +524,7 @@ test('Zstd .jsonl.zst streaming decompression, subagent/exec early-abort, and "�
       JSON.stringify({ type: 'response_item', timestamp: '2026-12-10T01:03:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已确认并在 AccountSync.java 限制仅 UPDATE，测试通过 passed。' }] } }),
     ].join('\n') + '\n'
     const zstPath = join(sessDir, 'rollout-main.jsonl.zst')
-    writeFileSync(zstPath, zstdCompressSync(Buffer.from(mainRaw, 'utf8')))
+    writeFileSync(zstPath, compressZst(Buffer.from(mainRaw, 'utf8')))
 
     // 2) Compressed .jsonl.zst subagent session -> must abort on line 1!
     const subRaw = [
@@ -496,7 +532,7 @@ test('Zstd .jsonl.zst streaming decompression, subagent/exec early-abort, and "�
       JSON.stringify({ type: 'response_item', timestamp: '2026-12-10T01:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'SUBAGENT_SHOULD_NOT_BE_READ' }] } }),
     ].join('\n') + '\n'
     const zstSubPath = join(sessDir, 'rollout-subagent.jsonl.zst')
-    writeFileSync(zstSubPath, zstdCompressSync(Buffer.from(subRaw, 'utf8')))
+    writeFileSync(zstSubPath, compressZst(Buffer.from(subRaw, 'utf8')))
 
     // 3) Compressed .jsonl.zst exec session -> must abort on line 1!
     const execRaw = [
@@ -504,7 +540,7 @@ test('Zstd .jsonl.zst streaming decompression, subagent/exec early-abort, and "�
       JSON.stringify({ type: 'response_item', timestamp: '2026-12-10T01:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'EXEC_SHOULD_NOT_BE_READ' }] } }),
     ].join('\n') + '\n'
     const zstExecPath = join(sessDir, 'rollout-exec.jsonl.zst')
-    writeFileSync(zstExecPath, zstdCompressSync(Buffer.from(execRaw, 'utf8')))
+    writeFileSync(zstExecPath, compressZst(Buffer.from(execRaw, 'utf8')))
 
     const dSub = await streamParseSessionDelta({ filePath: zstSubPath, kind: 'codex', startOffset: 0 })
     assert.equal(dSub.meta.isInternalSubagent, true)
@@ -540,6 +576,296 @@ test('Zstd .jsonl.zst streaming decompression, subagent/exec early-abort, and "�
     assert.equal(posted[0].human_corrections.length, 1)
     assert.match(posted[0].human_corrections[0], /ACS_ACCOUNT_SYNC/)
     assert.ok(!posted[0].human_corrections.some(c => c.includes('对不对')))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Integrity #1 outbox retains all 501 remaining episodes after submitting 5 of 506 (no silent drop)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hv2-outbox-506-'))
+  try {
+    const sessDir = join(dir, '.codex', 'sessions', '2026', '12', '12')
+    mkdirSync(sessDir, { recursive: true })
+    const file = join(sessDir, 'many-episodes.jsonl')
+    const lines = [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'many506', cwd: '/work/svc-m', git: { repository_url: 'https://git.corp.example/fin/svc-m.git' } } }),
+    ]
+    const baseTs = Date.parse('2026-12-01T00:00:00Z')
+    for (let i = 0; i < 506; i += 1) {
+      const ts1 = new Date(baseTs + i * 3600_000).toISOString()
+      const ts2 = new Date(baseTs + i * 3600_000 + 30_000).toISOString()
+      lines.push(JSON.stringify({
+        type: 'response_item',
+        timestamp: ts1,
+        payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: `排查 YFGDZZ-${1000 + i} SvcM_${i}.java NullPointerException 报错问题` }] },
+      }))
+      lines.push(JSON.stringify({
+        type: 'response_item',
+        timestamp: ts2,
+        payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: `根因定位并修复 SvcM_${i}.java 第 ${i} 处空指针异常，单测验证通过 passed。` }] },
+      }))
+    }
+    writeFileSync(file, lines.join('\n') + '\n', 'utf8')
+
+    let submitted = 0
+    const res = await runHarvesterOnce({
+      homeDir: dir,
+      serverUrl: 'https://agent.corp.example',
+      userKey: 'u1',
+      lookbackDays: 30,
+      maxPerPass: 5,
+      debounceActiveMs: 0,
+      fetchImpl: async (url) => {
+        if (String(url).endsWith('/config')) {
+          return { ok: true, status: 200, json: async () => ({ code: 0, data: { allowed_hosts: ['git.corp.example'], allowed_repo_paths: [] } }) }
+        }
+        if (String(url).endsWith('/distill-and-record')) {
+          submitted += 1
+          return { ok: true, status: 200, json: async () => ({ code: 0, data: { ok: true, status: 'recorded', docId: `doc_${submitted}` } }) }
+        }
+        return { ok: true, status: 200, json: async () => ({ code: 0, data: { ok: true } }) }
+      },
+    })
+    assert.equal(res.ok, true)
+    assert.equal(res.episodesExtracted, 506)
+    assert.equal(res.submitted, 5)
+    assert.equal(res.outboxPending, 501, 'all 501 remaining unconfirmed episodes MUST be retained without silent truncation')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Integrity #2 >12,000 events session batches cleanly at exact byte boundaries with zero dropped early events', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hv2-12002-'))
+  try {
+    const sessDir = join(dir, '.codex', 'sessions', '2026', '12', '12')
+    mkdirSync(sessDir, { recursive: true })
+    const file = join(sessDir, 'huge-events.jsonl')
+    const baseTs = Date.parse('2026-12-01T00:00:00Z')
+    const lines = [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'ev12k', cwd: '/work/svc-h', git: { repository_url: 'https://git.corp.example/fin/svc-h.git' } } }),
+      // Early critical episode at events #1 and #2 (would be dropped by events.shift()!)
+      JSON.stringify({
+        type: 'response_item',
+        timestamp: new Date(baseTs).toISOString(),
+        payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '不对，EARLY_EVENT_0001_RULE 业务规则禁止修改历史账期！' }] },
+      }),
+      JSON.stringify({
+        type: 'response_item',
+        timestamp: new Date(baseTs + 10_000).toISOString(),
+        payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已确认 EARLY_EVENT_0001_RULE 并在 LedgerService.java 修复验证通过 passed。' }] },
+      }),
+    ]
+    // 12,000 filler engineering tool/assistant events in the middle (all same timestamp +1h so batched cleanly)
+    const fillerLine = JSON.stringify({
+      type: 'response_item',
+      timestamp: new Date(baseTs + 2 * 3600_000).toISOString(),
+      payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Routine inspection of SvcH.java completed.' }] },
+    })
+    for (let i = 0; i < 12_000; i += 1) lines.push(fillerLine)
+    // Late critical episode after event #12,002
+    lines.push(JSON.stringify({
+      type: 'response_item',
+      timestamp: new Date(baseTs + 5 * 3600_000).toISOString(),
+      payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '不对，LATE_EVENT_12003_RULE 回调必须做幂等校验！' }] },
+    }))
+    lines.push(JSON.stringify({
+      type: 'response_item',
+      timestamp: new Date(baseTs + 5 * 3600_000 + 10_000).toISOString(),
+      payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已按 LATE_EVENT_12003_RULE 在 CallbackHandler.java 加幂等锁并验证通过 passed。' }] },
+    }))
+    writeFileSync(file, lines.join('\n') + '\n', 'utf8')
+
+    const posted = []
+    const res = await runHarvesterOnce({
+      homeDir: dir,
+      serverUrl: 'https://agent.corp.example',
+      userKey: 'u1',
+      lookbackDays: 30,
+      maxPerPass: 10,
+      debounceActiveMs: 0,
+      fetchImpl: async (url, init) => {
+        if (String(url).endsWith('/config')) {
+          return { ok: true, status: 200, json: async () => ({ code: 0, data: { allowed_hosts: ['git.corp.example'], allowed_repo_paths: [] } }) }
+        }
+        if (String(url).endsWith('/distill-and-record')) {
+          posted.push(JSON.parse(init.body))
+          return { ok: true, status: 200, json: async () => ({ code: 0, data: { ok: true, status: 'recorded', docId: `doc_${posted.length}` } }) }
+        }
+        return { ok: true, status: 200, json: async () => ({ code: 0, data: { ok: true } }) }
+      },
+    })
+    assert.equal(res.ok, true)
+    assert.ok(posted.some(p => p.excerpt.includes('EARLY_EVENT_0001_RULE')), 'early episode before 12,000 events MUST NOT be dropped')
+    assert.ok(posted.some(p => p.excerpt.includes('LATE_EVENT_12003_RULE')), 'late episode after 12,000 events MUST also be captured')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Integrity #3 five consecutive HTTP 503 failures stay retryable and recover once Server is healthy', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hv2-5x503-'))
+  try {
+    const sessDir = join(dir, '.codex', 'sessions', '2026', '12', '12')
+    mkdirSync(sessDir, { recursive: true })
+    const file = join(sessDir, 'retry503.jsonl')
+    writeFileSync(file, [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'r503', cwd: '/work/svc-r', git: { repository_url: 'https://git.corp.example/fin/svc-r.git' } } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-12T01:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '不对，RETRY_503_RULE 事务提交后才发 MQ 消息！' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-12T01:01:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已在 OrderTxService.java 改为 TransactionSynchronization afterCommit 发送，测试通过 passed。' }] } }),
+    ].join('\n') + '\n', 'utf8')
+
+    let serverDown = true
+    let recorded = 0
+    const fetchImpl = async (url) => {
+      if (String(url).endsWith('/config')) {
+        return { ok: true, status: 200, json: async () => ({ code: 0, data: { allowed_hosts: ['git.corp.example'], allowed_repo_paths: [] } }) }
+      }
+      if (String(url).endsWith('/distill-and-record')) {
+        if (serverDown) return { ok: false, status: 503, json: async () => ({ msg: 'service_unavailable' }) }
+        recorded += 1
+        return { ok: true, status: 200, json: async () => ({ code: 0, data: { ok: true, status: 'recorded', docId: 'doc_recovered' } }) }
+      }
+      return { ok: true, status: 200, json: async () => ({ code: 0, data: { ok: true } }) }
+    }
+
+    const d = join(dir, '.capital-agent')
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+      const r = await runHarvesterOnce({
+        homeDir: dir,
+        serverUrl: 'https://agent.corp.example',
+        userKey: 'u1',
+        lookbackDays: 30,
+        debounceActiveMs: 0,
+        fetchImpl,
+      })
+      assert.equal(r.ok, false)
+      assert.equal(r.outboxPending, 1, `outbox item MUST NOT be deleted on 503 attempt #${attempt}`)
+      // Fast-forward backoff timer for next simulated retry window
+      for (const sf of readdirSync(d).filter(f => f.startsWith('harvester-state-v2')).map(f => join(d, f))) {
+        const st = JSON.parse(readFileSync(sf, 'utf8'))
+        for (const rcpt of Object.values(st.receipts || {})) rcpt.nextRetryAt = 0
+        writeFileSync(sf, JSON.stringify(st), 'utf8')
+      }
+    }
+
+    // Server recovers -> forceRescan (or normal pass after backoff) MUST deliver & record!
+    serverDown = false
+    const rOk = await runHarvesterOnce({
+      homeDir: dir,
+      serverUrl: 'https://agent.corp.example',
+      userKey: 'u1',
+      lookbackDays: 30,
+      forceRescan: true,
+      debounceActiveMs: 0,
+      fetchImpl,
+    })
+    assert.equal(rOk.ok, true)
+    assert.equal(rOk.submitted, 1)
+    assert.equal(rOk.recorded, 1)
+    assert.equal(recorded, 1)
+    assert.equal(rOk.outboxPending, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Quality #1 resolveEpisodeRepositories rejects repo_identity_conflict and zero-git excerpt laundering', () => {
+  const wl = {
+    allowed_hosts: ['git.corp.example'],
+    allowed_repo_paths: ['git.corp.example/fin/repo-old', 'git.corp.example/fin/repo-new'],
+  }
+  // Conflict between historical session_meta repo and current disk cwd origin -> REJECT!
+  const conflict = resolveEpisodeRepositories({
+    explicitRepoUrl: 'https://git.corp.example/fin/repo-old.git',
+    cwdRepoUrl: 'https://git.corp.example/fin/repo-new.git',
+    cwdChangedFromSession: false,
+    excerptText: 'Discussing repo-new PayService.java fix',
+    whitelist: wl,
+    parseGitRemoteLocator,
+    isRepoAllowed,
+  })
+  assert.equal(conflict.allowed, false)
+  assert.equal(conflict.reason, 'repo_identity_conflict')
+
+  // Zero-git directory mentioning whitelisted repo slug in excerpt -> REJECT!
+  const zeroGit = resolveEpisodeRepositories({
+    explicitRepoUrl: '',
+    cwdRepoUrl: '',
+    cwdChangedFromSession: false,
+    cwdSubrepoUrls: [],
+    excerptText: 'Fixed NullPointerException in repo-new/src/PayService.java verified passed',
+    whitelist: wl,
+    parseGitRemoteLocator,
+    isRepoAllowed,
+  })
+  assert.equal(zeroGit.allowed, false)
+  assert.equal(zeroGit.reason, 'no_whitelisted_repo')
+})
+
+test('Quality #2 negated verification never scores verified_outcome, and later user refutation revokes it', () => {
+  // 1) Pure negated verification ("测试未通过", "Tests did not pass")
+  const neg = scoreAndFormatEpisode({
+    cwd: '/work/svc-v',
+    startTs: 1000,
+    endTs: 2000,
+    changedFiles: ['PayService.java'],
+    referencedFiles: ['PayService.java'],
+    exceptionNames: ['NullPointerException'],
+    turns: [
+      { role: 'user', text: '排查 PayService.java 空指针 NullPointerException 报错', ts: 1000 },
+      { role: 'assistant', text: '定位到根因在 PayService.java，但目前测试未通过，验证失败，Tests did not pass。', ts: 2000 },
+    ],
+  }, { maxChars: 4000, sourceRepo: 'https://git.corp.example/fin/svc-v' })
+  assert.ok(neg)
+  assert.ok(!neg.scoreReasons.includes('verified_outcome'), `negated verification must NOT get verified_outcome: ${neg.scoreReasons}`)
+
+  // 2) AI claims verified, then later user turn refutes it -> verified_outcome MUST be revoked!
+  const refuted = scoreAndFormatEpisode({
+    cwd: '/work/svc-v',
+    startTs: 1000,
+    endTs: 3000,
+    changedFiles: ['PayService.java'],
+    referencedFiles: ['PayService.java'],
+    exceptionNames: ['NullPointerException'],
+    turns: [
+      { role: 'user', text: '排查 PayService.java 空指针 NullPointerException 报错', ts: 1000 },
+      { role: 'assistant', text: '已修复 PayService.java 根因，单测验证通过 passed。', ts: 2000 },
+      { role: 'user', text: '不对，线上还是报错，验证没通过，请重新排查！', ts: 3000 },
+    ],
+  }, { maxChars: 4000, sourceRepo: 'https://git.corp.example/fin/svc-v' })
+  assert.ok(refuted)
+  assert.ok(!refuted.scoreReasons.includes('verified_outcome'), `refuted verification must be revoked: ${refuted.scoreReasons}`)
+})
+
+test('Quality #3 corrupted .jsonl.zst file increments parseErrors/errors and sets ok:false', async (t) => {
+  if (!HAS_ZSTD) {
+    t.skip('Neither native zlib.zstdCompressSync nor zstd CLI available in this runtime')
+    return
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'hv2-corrupt-zst-'))
+  try {
+    const sessDir = join(dir, '.codex', 'archived_sessions')
+    mkdirSync(sessDir, { recursive: true })
+    writeFileSync(join(sessDir, 'corrupt.jsonl.zst'), Buffer.from('NOT_A_VALID_ZSTD_FRAME_0123456789'.repeat(8)))
+
+    const res = await runHarvesterOnce({
+      homeDir: dir,
+      serverUrl: 'https://agent.corp.example',
+      userKey: 'u1',
+      lookbackDays: 30,
+      debounceActiveMs: 0,
+      fetchImpl: async (url) => {
+        if (String(url).endsWith('/config')) {
+          return { ok: true, status: 200, json: async () => ({ code: 0, data: { allowed_hosts: ['git.corp.example'], allowed_repo_paths: [] } }) }
+        }
+        return { ok: true, status: 200, json: async () => ({ code: 0, data: { ok: true } }) }
+      },
+    })
+    assert.equal(res.ok, false)
+    assert.equal(res.status, 'parse_failed')
+    assert.equal(res.parseErrors, 1)
+    assert.equal(res.errors, 1)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

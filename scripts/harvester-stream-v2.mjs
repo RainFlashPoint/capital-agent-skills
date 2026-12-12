@@ -15,9 +15,11 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { basename, dirname } from 'node:path'
-import { createZstdDecompress } from 'node:zlib'
+import * as zlib from 'node:zlib'
 
-export const HARVESTER_V2_VERSION = 8
+const nativeZstdDecompress = typeof zlib.createZstdDecompress === 'function' ? zlib.createZstdDecompress : null
+
+export const HARVESTER_V2_VERSION = 9
 
 // ── Signal & classification regexes ─────────────────────────────────────────
 const JIRA_KEY_RE = /\b([A-Z][A-Z0-9]{1,12}-\d{1,7})\b/g
@@ -29,6 +31,8 @@ const HUMAN_CORRECTION_RE = /(?:(?<!对)不对|不是这样|不能这么|不能�
 const BUSINESS_CONSTRAINT_RE = /(?:业务上|业务规则|业务边界|口径|红线|禁止|绝对不能|必须|只能|老数据|历史数据|财务|对账|幂等|状态机|资金方|渠道|清结算|兜底|兼容|灰度|风控|开户|还款|额度|注销|首次交易|不能覆盖|不能按|要按|约定|原则)/i
 const ROOT_CAUSE_RE = /(?:根因|根本原因|原因在于|定位到|排查发现|实际是因为|问题出在|fixed|root cause|bug|exception|stacktrace|timeout|503|502|500|NullPointer|IllegalState|OutOfBounds|SQLSyntax|Deadlock|Connection refused)/i
 const VERIFIED_RE = /(?:验证通过|测试通过|已修复|已上线|回归通过|已合入|passed|0 failed|all green|verified|exit code 0|ok:\s*true|PR\s*#\d+)/i
+const NEGATED_VERIFIED_RE = /(?:(?:未|未能|没有|没|不|并非|尚未|还没|仍未|失败|无法)\s*(?:验证通过|测试通过|回归通过|完全修复|修复|上线|通过|生效|验证)|(?:not|never|didn'?t|did\s+not|failed\s+to|hasn'?t|have\s+not)\s+(?:pass|passed|verify|verified|fix|fixed)|(?:验证|测试|单测|回归|构建|部署)\s*(?:失败|未通过|不通过|没通过)|(?:tests?|verification|build|deploy)\s+failed|\b0\s+passed\b)/i
+const USER_REFUTE_VERIFIED_RE = /(?:还是报错|仍然报错|依然报错|没修好|未修好|没生效|不通过|未通过|没通过|验证失败|测试失败|回归失败|不对|搞错了|不是这样|推翻|回滚了|still\s+fail|not\s+fixed|still\s+broken|did\s+not\s+pass|didn'?t\s+pass)/i
 const REJECTED_RE = /(?:否决|放弃|回退|回滚|不可行|行不通|失败了|还是报错|没生效|不采纳|revert|rolled back|failed)/i
 const ENGINEERING_SIGNAL_RE = /(?:error|exception|stack|bug|fix|patch|commit|sql|select|update|docker|nginx|systemd|k8s|redis|mysql|postgres|rabbitmq|git|api|http|50[0-4]|40[0-9]|timeout|nullpointer|排查|报错|异常|修复|上线|发版|回滚|根因|日志|接口|配置|权限|数据库|代码|单测|回归|脚本|构建|部署|对账|额度|还款|绑卡|开户|注销|业务规则|口径)/i
 const TEMP_COMMAND_ONLY_RE = /^(?:今天先别部署|先停一下|稍等|继续|好的|可以|ok|行|嗯|谢谢|收到|明白|没问题|再看看|等等|先这样)[。！!.？?\s]*$/i
@@ -42,11 +46,15 @@ const REDACT_RULES = [
   [/gh[pousr]_[A-Za-z0-9]{20,}/g, '[REDACTED_GITHUB_TOKEN]'],
   [/github_pat_[A-Za-z0-9_]{20,}/g, '[REDACTED_GITHUB_PAT]'],
   [/sk-[A-Za-z0-9_-]{16,}/g, '[REDACTED_API_KEY]'],
+  // Full-line & quoted-JSON redaction for HTTP auth & multi-field Cookie / Set-Cookie / custom token headers
+  [/((?:["'](?:(?:set-)?cookie|authorization|proxy-authorization|x-auth-token|x-user-key|x-api-key|x-internal-token|private-token)["'])\s*:\s*["'])[^"'\r\n]+(["'])/gi, '$1[REDACTED_HEADER]$2'],
+  [/^(\s*(?:(?:Set-)?Cookie|Authorization|Proxy-Authorization|X-Auth-Token|X-User-Key|X-Api-Key|X-Internal-Token|Private-Token)\s*:\s*)[^\r\n]+/gim, '$1[REDACTED_HEADER]'],
+  [/(\b(?:(?:Set-)?Cookie|Authorization|Proxy-Authorization|X-Auth-Token|X-User-Key|X-Api-Key|X-Internal-Token|Private-Token)\s*:\s*)[^\r\n"'}]+/gi, '$1[REDACTED_HEADER]'],
   [/Bearer\s+[A-Za-z0-9._-]{12,}/gi, 'Bearer [REDACTED_TOKEN]'],
   [/Basic\s+[A-Za-z0-9+/=]{12,}/gi, 'Basic [REDACTED_BASIC_AUTH]'],
   [/([a-z][a-z0-9+.-]*:\/\/[^:\s/@"']+:)\S+?(@[^\s"']+)/gi, '$1[REDACTED]$2'],
   // Matches both key=val AND JSON "password": "val" / 'secret': 'val'
-  [/((?:["']?(?:password|passwd|pwd|secret|app_?secret|client_?secret|private_?key|token|access_?token|refresh_?token|auth_?token|api[_-]?key|access[_-]?key|secret[_-]?key|cookie|authorization|db_?pass|mysql_?pwd|redis_?pwd|jdbc_?password)["']?)\s*[:=]\s*["']?)[^\s"',;}{\\]{4,}/gi, '$1[REDACTED]'],
+  [/((?:["']?(?:password|passwd|pwd|secret|app_?secret|client_?secret|private_?key|token|access_?token|refresh_?token|auth_?token|api[_-]?key|access[_-]?key|secret[_-]?key|cookie|set-cookie|authorization|x-auth-token|x-user-key|x-api-key|db_?pass|mysql_?pwd|redis_?pwd|jdbc_?password)["']?)\s*[:=]\s*["']?)[^\r\n"';}{\\]+/gi, '$1[REDACTED]'],
   [/(?<![0-9])1[3-9]\d{9}(?![0-9])/g, '[REDACTED_PHONE]'],
   [/(?<![0-9])[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?![0-9])/g, '[REDACTED_IDNO]'],
 ]
@@ -250,6 +258,7 @@ export async function streamParseSessionDelta({
   startOffset = 0,
   existingMeta = null,
   maxBytesPerPass = 0, // 0 = read to EOF in streaming chunks
+  maxEventsPerBatch = 12_000, // pause cleanly at byte boundary instead of dropping events!
 } = {}) {
   const isZst = String(filePath || '').toLowerCase().endsWith('.jsonl.zst')
   const st = statSync(filePath)
@@ -275,13 +284,15 @@ export async function streamParseSessionDelta({
   let liveCwd = meta.currentCwd || meta.cwd || ''
 
   const events = []
-  const MAX_EVENTS_IN_MEMORY = 12_000
+  const batchEventCap = isZst ? 0 : Math.max(0, Number(maxEventsPerBatch || 0))
+  let batchPaused = false
   const stats = {
     bytesRead: 0,
     totalLines: 0,
     parsedLines: 0,
     skippedFastLines: 0,
     droppedOverflowEvents: 0,
+    batchPaused: false,
     trailingPartialBytes: 0,
     truncatedReset,
     compressedZst: isZst,
@@ -289,12 +300,13 @@ export async function streamParseSessionDelta({
   }
 
   const pushEvent = (ev) => {
-    if (events.length >= MAX_EVENTS_IN_MEMORY) {
-      // Keep recent high-value events bounded in memory
-      events.shift()
-      stats.droppedOverflowEvents += 1
-    }
     events.push(ev)
+    // Never silently drop events with events.shift()! On plain JSONL, pause cleanly at exact
+    // byte offset once batchEventCap is reached so caller flushes Episodes and resumes seamlessly.
+    if (batchEventCap > 0 && events.length >= batchEventCap) {
+      batchPaused = true
+      stats.batchPaused = true
+    }
   }
 
   if (!isZst && safeStart >= st.size) {
@@ -452,18 +464,40 @@ export async function streamParseSessionDelta({
     let zstdProc = null
     let dataStream = null
 
+    let zstdStdoutEnded = false
+    let zstdProcDone = false
+    let zstdExitCode = 0
+    let zstdStderr = ''
+    let settled = false
+    const finishOk = () => { if (!settled) { settled = true; resolvePromise() } }
+    const finishErr = (err) => { if (!settled) { settled = true; rejectPromise(err) } }
+    const maybeFinishZstd = () => {
+      if (!zstdStdoutEnded || !zstdProcDone) return
+      if (!abortEarly && !batchPaused && zstdExitCode && zstdExitCode !== 0) {
+        finishErr(new Error(`zstd_decompress_failed:${zstdExitCode}:${zstdStderr.trim()}`))
+      } else {
+        finishOk()
+      }
+    }
+
     if (isZst) {
-      if (typeof createZstdDecompress === 'function') {
+      if (nativeZstdDecompress) {
         rawStream = createReadStream(filePath, { highWaterMark: 128 * 1024 })
-        const decomp = createZstdDecompress()
-        rawStream.on('error', (err) => { if (!abortEarly) rejectPromise(err) })
+        const decomp = nativeZstdDecompress()
+        rawStream.on('error', (err) => { if (!abortEarly && !batchPaused) finishErr(err) })
         dataStream = rawStream.pipe(decomp)
       } else {
         // Fallback for older Node (<22.15) if system `zstd` CLI is installed
-        zstdProc = spawn('zstd', ['-dc', filePath], { stdio: ['ignore', 'pipe', 'ignore'] })
+        zstdProc = spawn('zstd', ['-dc', filePath], { stdio: ['ignore', 'pipe', 'pipe'] })
+        zstdProc.stderr?.on('data', d => { zstdStderr += d.toString('utf8').slice(0, 200) })
         zstdProc.on('error', () => {
           stats.abortedEarlyReason = 'zstd_unsupported'
-          resolvePromise()
+          finishOk()
+        })
+        zstdProc.on('close', (code) => {
+          zstdExitCode = Number(code || 0)
+          zstdProcDone = true
+          maybeFinishZstd()
         })
         dataStream = zstdProc.stdout
       }
@@ -485,10 +519,10 @@ export async function streamParseSessionDelta({
     }
 
     dataStream.on('data', (chunk) => {
-      if (abortEarly) return
+      if (abortEarly || batchPaused) return
       stats.bytesRead += chunk.length
       let lineStart = 0
-      while (lineStart < chunk.length && !abortEarly) {
+      while (lineStart < chunk.length && !abortEarly && !batchPaused) {
         const nlIdx = chunk.indexOf(0x0a, lineStart) // '\n'
         if (nlIdx === -1) break
         const seg = chunk.subarray(lineStart, nlIdx)
@@ -505,7 +539,11 @@ export async function streamParseSessionDelta({
         }
         lineStart = nlIdx + 1
       }
-      if (!abortEarly && lineStart < chunk.length) {
+      if (abortEarly || batchPaused) {
+        activeStream?.destroy()
+        return
+      }
+      if (lineStart < chunk.length) {
         const tail = Buffer.from(chunk.subarray(lineStart))
         leftoverLen += tail.length
         if (leftoverLen > MAX_SINGLE_LINE_BYTES * 2) {
@@ -518,13 +556,20 @@ export async function streamParseSessionDelta({
       }
     })
     dataStream.on('error', (err) => {
-      if (abortEarly) resolvePromise()
-      else rejectPromise(err)
+      if (abortEarly || batchPaused) finishOk()
+      else finishErr(err)
     })
     dataStream.on('close', () => {
-      if (abortEarly) resolvePromise()
+      if (abortEarly || batchPaused) finishOk()
     })
-    dataStream.on('end', resolvePromise)
+    dataStream.on('end', () => {
+      if (zstdProc) {
+        zstdStdoutEnded = true
+        maybeFinishZstd()
+      } else {
+        finishOk()
+      }
+    })
   })
 
   if (abortEarly) {
@@ -534,6 +579,17 @@ export async function streamParseSessionDelta({
       stats,
       nextReadOffset: st.size,
       eofReached: true,
+    }
+  }
+
+  if (batchPaused) {
+    // Stopped cleanly at an exact line boundary; caller will aggregate this batch and continue from currentOffset!
+    return {
+      meta,
+      events,
+      stats,
+      nextReadOffset: currentOffset,
+      eofReached: currentOffset >= st.size,
     }
   }
 
@@ -808,6 +864,19 @@ export function aggregateEventsIntoEpisodes(events = [], options = {}) {
   return aggregateEventsIncremental(events, options).episodes
 }
 
+function hasPositiveVerification(text = '') {
+  const clauses = String(text || '').split(/[。！？!\n;；]+/).map(s => s.trim()).filter(Boolean)
+  let positive = false
+  for (const clause of clauses) {
+    if (NEGATED_VERIFIED_RE.test(clause)) {
+      positive = false
+    } else if (VERIFIED_RE.test(clause)) {
+      positive = true
+    }
+  }
+  return positive
+}
+
 // ── Layer 4: 5-slot structured episode formatter + L0 value scorer ──────────
 export function scoreAndFormatEpisode(ep, { maxChars = 8500, sourceRepo = '', relatedRepos = [] } = {}) {
   const turns = Array.isArray(ep?.turns) ? ep.turns : []
@@ -823,6 +892,7 @@ export function scoreAndFormatEpisode(ep, { maxChars = 8500, sourceRepo = '', re
   const rootCauseLines = []
   const resolutionLines = []
   const rejectedLines = []
+  let lastVerifiedTurnIdx = -1
 
   for (let i = 0; i < turns.length; i += 1) {
     const t = turns[i]
@@ -833,6 +903,10 @@ export function scoreAndFormatEpisode(ep, { maxChars = 8500, sourceRepo = '', re
       if (TEMP_COMMAND_ONLY_RE.test(txt)) continue
       const isCorrection = HUMAN_CORRECTION_RE.test(txt) && txt.length >= 10
       const isBizRule = BUSINESS_CONSTRAINT_RE.test(txt) && txt.length >= 12
+      // If a later user turn refutes or corrects an earlier AI verification claim, revoke verified_outcome!
+      if (lastVerifiedTurnIdx >= 0 && (isCorrection || NEGATED_VERIFIED_RE.test(txt) || USER_REFUTE_VERIFIED_RE.test(txt))) {
+        lastVerifiedTurnIdx = -1
+      }
       if (isCorrection) {
         const nextAi = turns[i + 1]?.role === 'assistant' ? String(turns[i + 1].text || '').slice(0, 320) : ''
         humanCorrections.push({ user: txt.slice(0, 700), aiFollowup: nextAi })
@@ -850,7 +924,13 @@ export function scoreAndFormatEpisode(ep, { maxChars = 8500, sourceRepo = '', re
       if (ROOT_CAUSE_RE.test(txt)) {
         rootCauseLines.push(txt.slice(0, 700))
       }
-      if (VERIFIED_RE.test(txt) || i >= turns.length - 2) {
+      const posVerified = hasPositiveVerification(txt)
+      if (posVerified) {
+        lastVerifiedTurnIdx = i
+      } else if (NEGATED_VERIFIED_RE.test(txt)) {
+        lastVerifiedTurnIdx = -1
+      }
+      if (posVerified || i >= turns.length - 2) {
         resolutionLines.push(txt.slice(0, 750))
       }
     }
@@ -863,7 +943,7 @@ export function scoreAndFormatEpisode(ep, { maxChars = 8500, sourceRepo = '', re
   if (businessConstraints.length > 0) { valueScore += 30; scoreReasons.push(`business_constraint:${businessConstraints.length}`) }
   if (rootCauseLines.length > 0 || (ep.exceptionNames?.length || 0) > 0) { valueScore += 25; scoreReasons.push('root_cause_or_exception') }
   if (rejectedLines.length > 0) { valueScore += 15; scoreReasons.push('rejected_approach') }
-  if (resolutionLines.some(r => VERIFIED_RE.test(r))) { valueScore += 20; scoreReasons.push('verified_outcome') }
+  if (lastVerifiedTurnIdx >= 0) { valueScore += 20; scoreReasons.push('verified_outcome') }
   if ((ep.changedFiles?.length || 0) > 0 || (ep.commitHints?.length || 0) > 0) { valueScore += 15; scoreReasons.push('code_changed') }
   if ((ep.jiraKeys?.length || 0) > 0) { valueScore += 10; scoreReasons.push('jira_linked') }
 
@@ -985,27 +1065,36 @@ export function resolveEpisodeRepositories({
   whitelist = {},
   parseGitRemoteLocator,
   isRepoAllowed,
-  matchWhitelistRepoFromExcerpt,
 } = {}) {
   // If an Episode switched into a different working directory than the session's initial cwd,
   // NEVER inherit the initial session's explicitRepoUrl — it must prove its own whitelisted cwdRepoUrl!
   const explicit = cwdChangedFromSession ? '' : String(explicitRepoUrl || '').trim()
   const cwdUrl = String(cwdRepoUrl || '').trim()
 
-  if (cwdUrl && (!explicit || parseGitRemoteLocator(cwdUrl)?.canonical !== parseGitRemoteLocator(explicit)?.canonical)) {
-    const chk = isRepoAllowed(cwdUrl, whitelist)
-    if (!chk.allowed) {
-      return { allowed: false, reason: 'cwd_git_outside_whitelist', sourceRepository: '', relatedRepositories: [] }
+  // Hard identity rule: if BOTH historical session_meta repo AND current disk cwd git origin exist
+  // for the same cwd and they DISAGREE, refuse auto-submission rather than misattributing!
+  if (explicit && cwdUrl) {
+    const expCanon = parseGitRemoteLocator(explicit)?.canonical || ''
+    const cwdCanon = parseGitRemoteLocator(cwdUrl)?.canonical || ''
+    if (expCanon && cwdCanon && expCanon !== cwdCanon) {
+      return { allowed: false, reason: 'repo_identity_conflict', sourceRepository: '', relatedRepositories: [] }
     }
-    const sourceCanon = chk.locator.canonical
-    const related = findRelatedWhitelistedRepos(excerptText, sourceCanon, whitelist, cwdSubrepoUrls, parseGitRemoteLocator, isRepoAllowed)
-    return { allowed: true, reason: 'episode_cwd_git_origin', sourceRepository: sourceCanon, relatedRepositories: related }
   }
 
-  // If cwd switched away from the initial session directory and the new directory has NO git repo
-  // (and no whitelisted subrepos), refuse to fall back to initial repo or excerpt laundering!
-  if (cwdChangedFromSession && !cwdUrl && (!Array.isArray(cwdSubrepoUrls) || cwdSubrepoUrls.length === 0)) {
-    return { allowed: false, reason: 'switched_cwd_outside_whitelist', sourceRepository: '', relatedRepositories: [] }
+  // If cwd switched away from the initial session directory, authorize strictly by the new directory's git origin
+  if (cwdChangedFromSession) {
+    if (cwdUrl) {
+      const chk = isRepoAllowed(cwdUrl, whitelist)
+      if (!chk.allowed) {
+        return { allowed: false, reason: 'cwd_git_outside_whitelist', sourceRepository: '', relatedRepositories: [] }
+      }
+      const sourceCanon = chk.locator.canonical
+      const related = findRelatedWhitelistedRepos(excerptText, sourceCanon, whitelist, cwdSubrepoUrls, parseGitRemoteLocator, isRepoAllowed)
+      return { allowed: true, reason: 'episode_cwd_git_origin', sourceRepository: sourceCanon, relatedRepositories: related }
+    }
+    if (!Array.isArray(cwdSubrepoUrls) || cwdSubrepoUrls.length === 0) {
+      return { allowed: false, reason: 'switched_cwd_outside_whitelist', sourceRepository: '', relatedRepositories: [] }
+    }
   }
 
   // Hard security rule: if session explicitly declares a non-whitelisted repo (e.g. personal GitHub),
@@ -1030,7 +1119,8 @@ export function resolveEpisodeRepositories({
     return { allowed: true, reason: 'cwd_git_origin', sourceRepository: sourceCanon, relatedRepositories: related }
   }
 
-  // Only if no explicit/cwd git origin exists (e.g. multi-repo parent directory), infer from whitelisted subrepos/excerpt
+  // Multi-repo parent workspace: require actual verified whitelisted Git subrepos on disk.
+  // Zero-git directories are NEVER authorized purely by excerpt text matching!
   const lower = String(excerptText || '').toLowerCase()
   let bestSub = null
   let bestHits = 0
@@ -1048,14 +1138,6 @@ export function resolveEpisodeRepositories({
   if (bestSub) {
     const related = findRelatedWhitelistedRepos(excerptText, bestSub, whitelist, cwdSubrepoUrls, parseGitRemoteLocator, isRepoAllowed)
     return { allowed: true, reason: 'parent_workspace_subrepo', sourceRepository: bestSub, relatedRepositories: related }
-  }
-
-  const matched = typeof matchWhitelistRepoFromExcerpt === 'function'
-    ? matchWhitelistRepoFromExcerpt(excerptText, whitelist)
-    : null
-  if (matched?.canonical) {
-    const related = findRelatedWhitelistedRepos(excerptText, matched.canonical, whitelist, cwdSubrepoUrls, parseGitRemoteLocator, isRepoAllowed)
-    return { allowed: true, reason: 'excerpt_whitelisted_repo', sourceRepository: matched.canonical, relatedRepositories: related }
   }
 
   return { allowed: false, reason: 'no_whitelisted_repo', sourceRepository: '', relatedRepositories: [] }
@@ -1121,20 +1203,42 @@ export function computeOutboxScopeKey(serverUrl = '', userKey = '') {
   return createHash('sha256').update(`${normServer}|${normUser}`).digest('hex').slice(0, 16)
 }
 
-const MAX_OUTBOX_ITEMS = 500
+export const MAX_OUTBOX_BACKPRESSURE = 2000
 const TERMINAL_RECEIPT_STATUSES = new Set([
   'recorded',
   'skipped_low_value',
   'duplicate',
   'already_processed',
-  'failed_permanent',
   'quarantined_whitelist_revoked',
 ])
+
+export function countUnconfirmedOutbox(outboxPath, receipts = {}, {
+  serverUrl = '',
+  scopeKey = '',
+} = {}) {
+  if (!existsSync(outboxPath)) return 0
+  const byHash = new Set()
+  const lines = readFileSync(outboxPath, 'utf8').split(/\r?\n/)
+  for (const line of lines) {
+    if (!line.trim()) continue
+    try {
+      const obj = JSON.parse(line)
+      if (!obj?.episodeHash) continue
+      if (scopeKey && obj.scopeKey && obj.scopeKey !== scopeKey) continue
+      if (serverUrl && obj.serverUrl && obj.serverUrl !== serverUrl) continue
+      const rcpt = receipts[obj.episodeHash]
+      if (rcpt && TERMINAL_RECEIPT_STATUSES.has(rcpt.status)) continue
+      byHash.add(obj.episodeHash)
+    } catch {}
+  }
+  return byHash.size
+}
 
 export function loadPendingOutboxEpisodes(outboxPath, receipts = {}, {
   queuedRecheckMs = 10 * 60_000,
   serverUrl = '',
   scopeKey = '',
+  ignoreBackoff = false,
   nowMs = Date.now(),
 } = {}) {
   if (!existsSync(outboxPath)) return []
@@ -1156,7 +1260,7 @@ export function loadPendingOutboxEpisodes(outboxPath, receipts = {}, {
     const rcpt = receipts[hash]
     if (rcpt && TERMINAL_RECEIPT_STATUSES.has(rcpt.status)) continue
     if (rcpt && rcpt.status === 'queued_async' && (nowMs - Number(rcpt.updatedAt || 0)) < queuedRecheckMs) continue
-    if (rcpt && Number(rcpt.nextRetryAt || 0) > nowMs) continue
+    if (!ignoreBackoff && rcpt && Number(rcpt.nextRetryAt || 0) > nowMs) continue
     pending.push(item)
   }
   // Fair scheduling: prioritize zero-failure items over repeatedly failing ones, then valueScore, then recency
@@ -1188,11 +1292,7 @@ export function compactOutboxWithReceipts(outboxPath, receipts = {}) {
     if (rcpt && TERMINAL_RECEIPT_STATUSES.has(rcpt.status)) continue
     keep.push(item)
   }
-  // Bound outbox size to MAX_OUTBOX_ITEMS (keep highest-value / newest items)
-  if (keep.length > MAX_OUTBOX_ITEMS) {
-    keep.sort((a, b) => (Number(b.valueScore || 0) - Number(a.valueScore || 0)) || (Date.parse(b.occurredAt || '') - Date.parse(a.occurredAt || '')))
-    keep.length = MAX_OUTBOX_ITEMS
-  }
+  // NEVER silently drop unconfirmed outbox items! Backpressure is applied in Stage A before reading more files.
   compactOutbox(outboxPath, keep)
   return keep
 }
