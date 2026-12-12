@@ -30,6 +30,7 @@ import {
   aggregateEventsIncremental,
   aggregateEventsIntoEpisodes,
   appendOutboxEpisode,
+  assessRedactionRisk,
   compactOutboxWithReceipts,
   computeFileIdentity,
   computeOutboxScopeKey,
@@ -1030,6 +1031,7 @@ export async function runHarvesterOnce({
   })
   summary.outboxPending = pendingOutbox.length
   summary.quarantinedWhitelistRevoked = 0
+  summary.quarantinedSensitiveRisk = 0
 
   for (const rawItem of pendingOutbox) {
     if (summary.submitted >= maxPerPass) {
@@ -1051,8 +1053,28 @@ export async function runHarvesterOnce({
       continue
     }
 
-    // Pre-send security gate #2: final unified redaction pass over all outbound fields
+    // Pre-send security gate #2: final unified redaction pass over ALL outbound fields
     const item = sanitizeEpisodePayload(rawItem)
+
+    // Pre-send security gate #3: hard-block any Episode still carrying highRisk sensitive signals!
+    const liveRisk = assessRedactionRisk([
+      item.excerpt || '',
+      ...(Array.isArray(item.humanCorrections) ? item.humanCorrections : []),
+      ...(Array.isArray(item.businessConstraints) ? item.businessConstraints : []),
+      item.verificationEvidence || '',
+      ...(Array.isArray(item.changedFiles) ? item.changedFiles : []),
+    ].join('\n'))
+    if (liveRisk.highRisk || item.redactionRisk?.highRisk) {
+      summary.quarantinedSensitiveRisk += 1
+      v2State.receipts[item.episodeHash] = {
+        status: 'quarantined_sensitive_risk',
+        sourcePath: item.sourcePath || '',
+        episodeId: item.episodeId,
+        reasons: liveRisk.reasons.length ? liveRisk.reasons : (item.redactionRisk?.reasons || ['high_risk']),
+        updatedAt: Date.now(),
+      }
+      continue
+    }
 
     summary.submitted += 1
     lastProgressPushAt = Date.now()
@@ -1105,7 +1127,16 @@ export async function runHarvesterOnce({
       })
       const postJson = await postRes.json().catch(() => ({}))
       const st = String(postJson?.data?.status || '')
-      if (postRes.ok && postJson?.code === 0 && postJson?.data?.ok !== false && st !== 'record_failed') {
+      if (st === 'quarantined_sensitive_risk') {
+        summary.quarantinedSensitiveRisk += 1
+        v2State.receipts[item.episodeHash] = {
+          status: 'quarantined_sensitive_risk',
+          sourcePath: item.sourcePath || '',
+          episodeId: item.episodeId,
+          reasons: postJson?.data?.reasons || ['server_sensitive_risk'],
+          updatedAt: Date.now(),
+        }
+      } else if (postRes.ok && postJson?.code === 0 && postJson?.data?.ok !== false && st !== 'record_failed' && st !== 'partial_record_failed') {
         if (st === 'recorded') summary.recorded += 1
         else if (st === 'queued_async') summary.queuedAsync += 1
         else summary.skippedLowValue += 1
@@ -1465,7 +1496,7 @@ function rotateLogIfLarge() {
   } catch {}
 }
 
-const HARVESTER_VERSION_BASE = 'harvester/2.1'
+const HARVESTER_VERSION_BASE = 'harvester/2.2'
 let cachedClientVersion = ''
 
 function computeHarvesterScriptsHash() {

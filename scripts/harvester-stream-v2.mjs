@@ -19,7 +19,7 @@ import * as zlib from 'node:zlib'
 
 const nativeZstdDecompress = typeof zlib.createZstdDecompress === 'function' ? zlib.createZstdDecompress : null
 
-export const HARVESTER_V2_VERSION = 10
+export const HARVESTER_V2_VERSION = 11
 
 // ── Signal & classification regexes ─────────────────────────────────────────
 const JIRA_KEY_RE = /\b([A-Z][A-Z0-9]{1,12}-\d{1,7})\b/g
@@ -27,28 +27,32 @@ const FILE_REF_RE = /[A-Za-z0-9_./-]+\.(?:java|kt|ts|tsx|js|mjs|cjs|py|go|sql|xm
 const EXCEPTION_SIG_RE = /\b([A-Za-z0-9_]+(?:Exception|Error))\b(?:\s*:\s*([^\n]{4,120}))?/
 const COMMIT_SHA_RE = /\b([0-9a-f]{40})\b/
 
-const HUMAN_CORRECTION_RE = /(?:(?<!对)不对|不是这样|不能这么|不能直接|搞错了|理解错|方向不对|别这么|别改|别动|不要直接|不要改|先别|重新看|换个思路|不是这个|不应该|你漏了|其实不是|实际上是|错在|误判|不要用|别用|不能用|不行[，,。!！]|有问题[，,。!！])/i
+const HUMAN_CORRECTION_RE = /(?:(?<!对)不对|不是这样|(?<!能)不能这么|(?<!能)不能直接|搞错了|理解错|方向不对|别这么|别改|别动|不要直接|不要改|先别|重新看|换个思路|不是这个|不应该|你漏了|其实不是|实际上是|错在|误判|不要用|别用|(?<!能)不能用|不行[，,。!！]|有问题[，,。!！]|不需要考虑|你是不是理解错)/i
+const CLI_PROMPT_PASTE_RE = /^(?:[A-Za-z0-9._-]+:[^\n]{0,40}[#$]\s+|error:\s+the\s+argument|Usage:\s+)/m
 const BUSINESS_CONSTRAINT_RE = /(?:业务上|业务规则|业务边界|口径|红线|禁止|绝对不能|必须|只能|老数据|历史数据|财务|对账|幂等|状态机|资金方|渠道|清结算|兜底|兼容|灰度|风控|开户|还款|额度|注销|首次交易|不能覆盖|不能按|要按|约定|原则)/i
 const BUSINESS_DOMAIN_RE = /(?:支付|退款|退货|绑卡|解绑|代付|放款|还款|分账|清结算|对账|账单|账期|授信|风控|决策引擎|特征|额度|注销|开户|资方|资金方|渠道|回调|通知应答|幂等|防重|DTS|双向同步|数据迁移|状态机|查单|短信|送达回执)/i
 const ROOT_CAUSE_RE = /(?:根因|根本原因|原因在于|定位到|排查发现|实际是因为|问题出在|fixed|root cause|bug|exception|stacktrace|timeout|503|502|500|NullPointer|IllegalState|OutOfBounds|SQLSyntax|Deadlock|Connection refused)/i
 const VERIFIED_L3_PROD_RE = /(?:线上验证通过|生产验证通过|生产已验证|线上已恢复|生产无回归|线上无回归|(?<![a-zA-Z0-9_])prod(?:uction)?\s+verified\b|verified\s+in\s+prod)/i
-const VERIFIED_L2_CI_RE = /(?:CI\s*(?:全绿|通过|green|passed)|GitHub\s+Actions[^\n。]{0,30}(?:通过|passed|green)|已合入\s*(?:main|master)|merged\s+(?:to|into)\s+(?:main|master)|all\s+checks?\s+(?:passed|green|successful)|已上线并验证|发布验证通过)/i
+const VERIFIED_L2_CI_RE = /(?:(?:GitHub\s+Actions|GitLab\s+CI|CI|pipeline|流水线)[^\n。]{0,30}(?:全绿|通过|green|passed)|已合入\s*(?:main|master)|merged\s+(?:to|into)\s+(?:main|master)|已上线并验证|发布验证通过)/i
 const VERIFIED_L1_LOCAL_RE = /(?:验证通过|测试通过|单测通过|回归通过|(?<![a-zA-Z0-9_])passed\b|\b0\s+failed\b|all\s+green|exit\s+code\s+0|(?<![a-zA-Z0-9_])verified\b(?![a-zA-Z0-9_]))/i
-const UNDEPLOYED_CAVEAT_RE = /(?:尚未部署|还未部署|未部署|未上线|还未上线|未发布|仅本地|待上线|待发布|not\s+yet\s+deployed|not\s+deployed)/i
-const NEGATED_VERIFIED_RE = /(?:(?:未|未能|没有|没|不|并非|尚未|还没|仍未|失败|无法)\s*(?:验证通过|测试通过|回归通过|完全修复|修复|上线|通过|生效|验证)|(?:not|never|didn'?t|did\s+not|failed\s+to|hasn'?t|have\s+not)\s+(?:pass|passed|verify|verified|fix|fixed)|(?:验证|测试|单测|回归|构建|部署)\s*(?:失败|未通过|不通过|没通过)|(?:tests?|verification|build|deploy)\s+failed|\b0\s+passed\b)/i
+const UNDEPLOYED_CAVEAT_RE = /(?:尚未部署|还未部署|未部署|未上线|还未上线|未发布|仅本地|待上线|待发布|正在构建|还没有[^\n。]{0,16}(?:验收|启动|上线|验证)|尚未验收|待验收|未验收|not\s+yet\s+deployed|not\s+deployed)/i
+const CONDITIONAL_VERIFIED_RE = /(?:只有[^\n。]{0,48}(?:验证通过|测试通过|通过后)|(?:验证|测试|回归)通过后(?:才|再|方)|(?:如果|若|待|需|需要|要求|必须|应当)[^\n。]{0,30}(?:验证通过|测试通过|通过后)|通过后方可|only\s+after[^\n.]{0,30}(?:pass|verified))/i
+const NEGATED_VERIFIED_RE = /(?:(?:未|未能|没有|没|不|并非|尚未|还没|仍未|失败|无法)\s*(?:验证通过|测试通过|回归通过|完全修复|修复|上线|通过|生效|验证)|(?:不能说|仍不能|尚不能|不可说|不能宣称|不能算|不算|不代表|不能证明|无法证明)[^\n。]{0,24}(?:通过|全绿|验证|修复|passed|verified)|(?:not|never|didn'?t|did\s+not|failed\s+to|hasn'?t|have\s+not|cannot\s+claim)\s+(?:pass|passed|verify|verified|fix|fixed)|(?:验证|测试|单测|回归|构建|部署)\s*(?:失败|未通过|不通过|没通过)|(?:tests?|verification|build|deploy)\s+failed|\b0\s+passed\b)/i
 const USER_REFUTE_VERIFIED_RE = /(?:还是报错|仍然报错|依然报错|没修好|未修好|没生效|不通过|未通过|没通过|验证失败|测试失败|回归失败|不对|搞错了|不是这样|推翻|回滚了|still\s+fail|not\s+fixed|still\s+broken|did\s+not\s+pass|didn'?t\s+pass)/i
 const REJECTED_RE = /(?:否决|放弃|回退|回滚|不可行|行不通|失败了|还是报错|没生效|不采纳|revert|rolled back|failed)/i
 const ENGINEERING_SIGNAL_RE = /(?:error|exception|stack|bug|fix|patch|commit|sql|select|update|docker|nginx|systemd|k8s|redis|mysql|postgres|rabbitmq|git|api|http|50[0-4]|40[0-9]|timeout|nullpointer|排查|报错|异常|修复|上线|发版|回滚|根因|日志|接口|配置|权限|数据库|代码|单测|回归|脚本|构建|部署|对账|额度|还款|绑卡|开户|注销|业务规则|口径|分账|代付|退款|账期|DTS|授信)/i
 const TEMP_COMMAND_ONLY_RE = /^(?:今天先别部署|先停一下|稍等|继续|好的|可以|ok|行|嗯|谢谢|收到|明白|没问题|再看看|等等|先这样)[。！!.？?\s]*$/i
 
-const BOILERPLATE_PREFIX_RE = /^(?:#\s*AGENTS\.md|<(?:environment_context|permissions instructions|collaboration_mode|user_instructions|INSTRUCTIONS|TURN_ABORTED|turn_aborted|system_instruction|CONTEXT_SUMMARY|SYSTEM_MESSAGE|subagent_notification|heartbeat|automation_id|skill|cap_handoff)\b|The following is a <SYSTEM_MESSAGE>|This session is being continued from a previous conversation that ran out of context)/i
-const AUTOMATION_TEMPLATE_TURN_RE = /(?:<heartbeat>|<automation_id>|<skill>\s*<name>|cap-team-handoff\/v\d|本次为定时自动巡检|请按以下固定模板|你是.*自动化巡检|不要直接执行写操作[\s\S]{0,80}仅只读巡检)/i
+const BOILERPLATE_PREFIX_RE = /^(?:#\s*AGENTS\.md|<(?:environment_context|permissions instructions|collaboration_mode|user_instructions|INSTRUCTIONS|TURN_ABORTED|turn_aborted|system_instruction|CONTEXT_SUMMARY|SYSTEM_MESSAGE|subagent_notification|heartbeat|automation_id|skill|cap_handoff)\b|\[external_agent_tool_result\]|=== TASK HANDOFF ===|The following is a <SYSTEM_MESSAGE>|This session is being continued from a previous conversation that ran out of context)/i
+const AUTOMATION_TEMPLATE_TURN_RE = /(?:<heartbeat>|<automation_id>|<skill>\s*<name>|\[external_agent_tool_result\]|cap-team-handoff\/v\d|=== TASK HANDOFF ===|本次为定时自动巡检|请按以下固定模板|你是.*自动化巡检|不要直接执行写操作[\s\S]{0,80}仅只读巡检)/i
 const SKILL_INVOCATION_PREFIX_RE = /^\s*\[\$[^\]]+\]\([^)]+SKILL\.md\)\s*/i
 const BASE64_BLOB_RE = /(?:data:image\/[a-z0-9+.-]+;base64,[A-Za-z0-9+/=]{120,}|[A-Za-z0-9+/=]{300,})/g
 
 const REDACT_RULES = [
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]'],
   [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, '[REDACTED_JWT]'],
+  // Cloud Access Keys (Alibaba Cloud LTAI*, AWS AKIA*, GitLab, GitHub, OpenAI/Anthropic)
+  [/\b(?:LTAI[A-Za-z0-9]{12,30}|AKIA[0-9A-Z]{16})\b/g, '[REDACTED_CLOUD_AK]'],
   [/glpat-[A-Za-z0-9_-]{12,}/g, '[REDACTED_GITLAB_TOKEN]'],
   [/gh[pousr]_[A-Za-z0-9]{20,}/g, '[REDACTED_GITHUB_TOKEN]'],
   [/github_pat_[A-Za-z0-9_]{20,}/g, '[REDACTED_GITHUB_PAT]'],
@@ -62,10 +66,12 @@ const REDACT_RULES = [
   [/Bearer\s+[A-Za-z0-9._-]{12,}/gi, 'Bearer [REDACTED_TOKEN]'],
   [/Basic\s+[A-Za-z0-9+/=]{12,}/gi, 'Basic [REDACTED_BASIC_AUTH]'],
   [/([a-z][a-z0-9+.-]*:\/\/[^:\s/@"']+:)\S+?(@[^\s"']+)/gi, '$1[REDACTED]$2'],
-  // Structured secrets, crypto keys, channel signing/cert creds, and JSON/kv credentials
-  [/((?:["']?(?:password|passwd|pwd|secret|app_?secret|client_?secret|private_?key|public_?key|aes_?key|des_?key|rsa_?key|mch_?key|app_?key|sign_?key|signature|sign|cipher|salt|cert_?pwd|pfx_?pwd|keystore_?pwd|token|access_?token|refresh_?token|auth_?token|api[_-]?key|access[_-]?key|secret[_-]?key|cookie|set-cookie|authorization|x-auth-token|x-user-key|x-api-key|db_?pass|mysql_?pwd|redis_?pwd|jdbc_?password|jsessionid|session_?id|csrftoken)["']?)\s*[:=]\s*["']?)[^\r\n"';}{\\&\s]+/gi, '$1[REDACTED]'],
-  // Structured user / customer / merchant / bank-card / account identifiers (anonymize identity while keeping business facts)
-  [/((?:["']?(?:user_?id|userid|uid|open_?id|openid|cust_?id|customer_?id|account_?id|acct_?id|card_?no|bank_?card(?:_?no)?|cert_?no|id_?no|id_?card|merchant_?id|mch_?id|mchid|mobile|phone_?no)["']?)\s*[:=]\s*["']?)[A-Za-z0-9_+/@.-]{5,80}/gi, '$1[REDACTED_ID]'],
+  // Structured secrets, crypto keys, channel signing/cert creds, and Chinese/JSON/kv credentials
+  [/((?:["'`]?(?:password|passwd|pwd|secret|app_?secret|client_?secret|private_?key|public_?key|aes_?key|des_?key|rsa_?key|mch_?key|app_?key|sign_?key|signature|sign|cipher|salt|cert_?pwd|pfx_?pwd|keystore_?pwd|token|access_?token|refresh_?token|auth_?token|api[_-]?key|access[_-]?key|secret[_-]?key|cookie|set-cookie|authorization|x-auth-token|x-user-key|x-api-key|db_?pass|mysql_?pwd|redis_?pwd|jdbc_?password|jsessionid|session_?id|csrftoken|密钥|私钥|密码|口令)["'`]?)\s*[:=：]\s*["'`]?)[^\r\n"';}{\\&\s`]+/gi, '$1[REDACTED]'],
+  // SQL `user_id IN (...)` numeric ID lists
+  [/(\b(?:user_?id|uid|cust_?id|account_?id)\s+in\s*\()[0-9,\s'"]{5,}(\))/gi, '$1[REDACTED_ID_LIST]$2'],
+  // Structured & Chinese natural-language user / customer / merchant / bank-card / account identifiers
+  [/((?:["'`]?(?:用户(?:ID|id|编号|号)?|user_?id|userid|uid|open_?id|openid|cust_?id|customer_?id|account_?id|acct_?id|card_?no|bank_?card(?:_?no)?|cert_?no|id_?no|id_?card|merchant_?id|mch_?id|mchid|mobile|phone_?no)["'`]?)\s*(?:[:=：]|(?:\s+(?:为|是|is|=)\s+)|\s+)\s*["'`（(]?)(?:\d{6,14}|[A-Za-z0-9_+/@.-]{6,80})(?![A-Za-z0-9_./-]*\.(?:java|py|js|mjs|ts|json|sql|xml|yml))/gi, '$1[REDACTED_ID]'],
   // RFC1918 private IPv4 addresses (internal network topology)
   [/(?<![.\d])(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})(?![.\d])/g, '[REDACTED_IP]'],
   // Non-example email addresses / account handles (e.g. account@digits or corp@domain)
@@ -81,9 +87,11 @@ export function assessRedactionRisk(input = '') {
   const txt = String(input || '')
   const reasons = []
   if (/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(txt)) reasons.push('private_key_pem')
+  if (/\b(?:LTAI[A-Za-z0-9]{12,}|AKIA[0-9A-Z]{16})\b/.test(txt)) reasons.push('cloud_access_key')
   if (/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\./.test(txt)) reasons.push('jwt_token')
   if (/[?&](?:auth|token|secret|sign|key|password)=[^&\s\[]/i.test(txt)) reasons.push('url_query_secret')
   if (/(?<![.\d])(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})(?![.\d])/.test(txt)) reasons.push('private_ip')
+  if (/(?:用户(?:ID|id|编号|号)|user_?id|userId|uid)\s*(?:[:=：]|为|是)\s*[`"']?\d{6,14}\b/i.test(txt)) reasons.push('unredacted_user_id')
   if (/(?<![0-9a-f])(?:[0-9a-f]{32}|[0-9a-f]{64})(?![0-9a-f])/i.test(txt) && !/(?:commit|sha|hash|head|md5|trace)/i.test(txt)) reasons.push('uncontextualized_hex_token')
   return { highRisk: reasons.length > 0, reasons }
 }
@@ -172,15 +180,21 @@ function shouldParseCodexLine(line) {
   ) {
     return true
   }
-  // Only parse tool calls that actually modify files or commit to git (skips read-only ls/sed/cat/wait calls!)
+  // Parse file-modifying tool calls AND cross-repo read/shell tool calls that reference explicit local paths
+  // (tool outputs remain fast-skipped at Buffer level above, keeping memory/CPU fast!)
   if (line.includes('"custom_tool_call"') || line.includes('"function_call"')) {
     return (
       line.includes('apply_patch')
       || line.includes('edit_file')
       || line.includes('write_file')
+      || line.includes('read_file')
       || line.includes('git commit')
+      || line.includes('git -C')
+      || line.includes('workdir')
       || line.includes('Update File:')
       || line.includes('Add File:')
+      || line.includes('"/')
+      || line.includes(' /')
     )
   }
   return false
@@ -298,12 +312,12 @@ function extractToolFileHints(payload = {}) {
     addLocalPath(m[1], isWriteTool)
   }
 
-  // 3) Shell `git -C <dir>` and `cd <dir>` plus absolute workspace paths in commands
+  // 3) Shell `git -C <dir>` and `cd <dir>` plus ANY absolute local paths (Users/home/tmp/var/opt/data/workspace)
   const hasGitWrite = /\bgit\s+(?:add|commit|push|checkout|merge|rebase|apply)\b/.test(slice)
   for (const m of slice.matchAll(/\b(?:git\s+-C|cd)\s+["']?(\/[^\s"'`|;&)]{3,220})["']?/g)) {
     addLocalPath(m[1], isWriteTool || hasGitWrite)
   }
-  for (const m of slice.matchAll(/(\/(?:Users|home)\/[^/\s"'`]+\/[^\s"'`|;&)]{3,220})/g)) {
+  for (const m of slice.matchAll(/(\/(?:Users|home|private\/tmp|private\/var|tmp|var|opt|workspace|data|srv)\/[^\s"'`|;&)]{3,240})/g)) {
     addLocalPath(m[1], isWriteTool)
   }
 
@@ -959,7 +973,23 @@ function extractMatchWindow(clause = '', match = null, maxLen = 260) {
   return `${prefix}${s.slice(start, end)}${suffix}`
 }
 
-function assessVerificationLevel(text = '') {
+function clauseTargetsOtherService(clause = '', primarySlug = '', otherRepoSlugs = []) {
+  const low = String(clause || '').toLowerCase()
+  const pSlug = String(primarySlug || '').toLowerCase()
+  if (!pSlug || !Array.isArray(otherRepoSlugs) || otherRepoSlugs.length === 0) return false
+  // If the clause explicitly names the primary repo slug (or its stem), keep it!
+  const pEsc = pSlug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  if (new RegExp(`(?:^|[^a-z0-9_-])${pEsc}(?:$|[^a-z0-9_-])`).test(low)) return false
+  for (const other of otherRepoSlugs) {
+    const oSlug = String(other || '').toLowerCase()
+    if (!oSlug || oSlug.length < 4 || oSlug === pSlug) continue
+    const oEsc = oSlug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    if (new RegExp(`(?:^|[^a-z0-9_-])${oEsc}(?:$|[^a-z0-9_-])`).test(low)) return true
+  }
+  return false
+}
+
+function assessVerificationLevel(text = '', { primarySlug = '', otherRepoSlugs = [] } = {}) {
   const full = String(text || '')
   const hasUndeployedCaveat = UNDEPLOYED_CAVEAT_RE.test(full)
   const clauses = full.split(/[。！？!\n;；]+/).map(s => s.trim()).filter(Boolean)
@@ -973,6 +1003,11 @@ function assessVerificationLevel(text = '') {
       evidence = ''
       continue
     }
+    // Never treat conditional/prescriptive sentences ("只有验证通过后才能启用") as completed verification!
+    if (CONDITIONAL_VERIFIED_RE.test(clause)) continue
+    // Never credit a verification clause explicitly naming a DIFFERENT service/repo to primarySlug!
+    if (clauseTargetsOtherService(clause, primarySlug, otherRepoSlugs)) continue
+
     const m3 = clause.match(VERIFIED_L3_PROD_RE)
     const m2 = !m3 ? clause.match(VERIFIED_L2_CI_RE) : null
     const m1 = (!m3 && !m2) ? clause.match(VERIFIED_L1_LOCAL_RE) : null
@@ -1013,6 +1048,15 @@ export function scoreAndFormatEpisode(ep, {
   const assistantTurns = turns.filter(t => t.role === 'assistant')
   if (userTurns.length === 0 || assistantTurns.length === 0) return null
 
+  const effectivePrimarySlug = String(primaryRepo || sourceRepo || '').replace(/\.git$/i, '').split('/').pop() || ''
+  const otherRepoSlugs = [
+    ...(Array.isArray(relatedRepos) ? relatedRepos : []),
+    ...(Array.isArray(modifiedRepos) ? modifiedRepos : []),
+    sessionOriginRepo || '',
+    'quota-service', 'hades', 'ftbm', 'ftbm_viewer',
+  ].map(r => String(r || '').replace(/\.git$/i, '').split('/').pop()?.toLowerCase() || '')
+    .filter(s => s && s.length >= 4 && s !== effectivePrimarySlug.toLowerCase())
+
   const humanCorrections = []
   const businessConstraints = []
   const problemLines = []
@@ -1030,7 +1074,7 @@ export function scoreAndFormatEpisode(ep, {
 
     if (t.role === 'user') {
       if (TEMP_COMMAND_ONLY_RE.test(txt)) continue
-      const isAutomationTpl = AUTOMATION_TEMPLATE_TURN_RE.test(txt)
+      const isAutomationTpl = AUTOMATION_TEMPLATE_TURN_RE.test(txt) || CLI_PROMPT_PASTE_RE.test(txt)
       const isCorrection = !isAutomationTpl && HUMAN_CORRECTION_RE.test(txt) && txt.length >= 10
       const isBizRule = !isAutomationTpl && BUSINESS_CONSTRAINT_RE.test(txt) && txt.length >= 12
       // If a later user turn refutes or corrects an earlier AI verification claim, revoke verified_outcome!
@@ -1054,7 +1098,7 @@ export function scoreAndFormatEpisode(ep, {
       if (ROOT_CAUSE_RE.test(txt)) {
         rootCauseLines.push(txt.slice(0, 700))
       }
-      const ver = assessVerificationLevel(txt)
+      const ver = assessVerificationLevel(txt, { primarySlug: effectivePrimarySlug, otherRepoSlugs })
       if (ver.rank > 0) {
         if (ver.rank >= bestVerified.rank) bestVerified = ver
       } else if (NEGATED_VERIFIED_RE.test(txt)) {
@@ -1180,7 +1224,14 @@ export function scoreAndFormatEpisode(ep, {
   const redactedCorrections = humanCorrections.slice(-6).map(c => redactText(c.user))
   const redactedConstraints = businessConstraints.slice(-6).map(b => redactText(b))
   const redactedVerEvidence = bestVerified.evidence ? redactText(bestVerified.evidence) : ''
-  const redactionRisk = assessRedactionRisk([excerpt, ...redactedCorrections, ...redactedConstraints].join('\n'))
+  const finalChangedFiles = (ep.changedFiles?.length ? ep.changedFiles : ep.referencedFiles) || []
+  const redactionRisk = assessRedactionRisk([
+    excerpt,
+    ...redactedCorrections,
+    ...redactedConstraints,
+    redactedVerEvidence,
+    ...finalChangedFiles,
+  ].join('\n'))
 
   // Full-content SHA-256 (never head/tail slice!) so ANY mid-excerpt business rule change
   // produces a distinct content hash and is never falsely deduplicated.
@@ -1286,18 +1337,45 @@ export function resolveEpisodeRepositories({
       return buildResult(allowedTouched[0], 'parent_workspace_touched_git_repo')
     }
     // Match exact subrepo directory prefixes in changedFiles (e.g. `acs-service/src/...`)
-    const subEntries = Array.isArray(cwdSubrepoEntries) && cwdSubrepoEntries.length > 0
-      ? cwdSubrepoEntries
+    const subEntries = (Array.isArray(cwdSubrepoEntries) && cwdSubrepoEntries.length > 0
+      ? [...cwdSubrepoEntries]
       : (cwdSubrepoUrls || []).map(u => {
           const loc = parseGitRemoteLocator(u)
           return { dirName: loc?.path?.split('/').pop() || '', origin: u }
         })
-    const prefixCounts = new Map()
-    for (const f of changedFiles || []) {
-      const seg = String(f || '').replace(/^\/+/, '').split('/')[0]?.toLowerCase() || ''
-      if (seg && seg.length >= 2) prefixCounts.set(seg, (prefixCounts.get(seg) || 0) + 1)
+    ).sort((a, b) => String(a.origin || '').localeCompare(String(b.origin || '')))
+
+    const allowedDirNames = new Set()
+    for (const ent of subEntries) {
+      const chk = isRepoAllowed(ent.origin, whitelist)
+      if (!chk.allowed) continue
+      if (ent.dirName) allowedDirNames.add(String(ent.dirName).toLowerCase())
+      const slug = chk.locator.path.split('/').pop() || ''
+      if (slug) allowedDirNames.add(slug)
     }
-    let bestFileSub = null
+
+    const prefixCounts = new Map()
+    let nonWhitelistedPrefixHits = 0
+    let whitelistedPrefixHits = 0
+    for (const f of changedFiles || []) {
+      const cleanPath = String(f || '').replace(/^\/+/, '')
+      if (!cleanPath.includes('/')) continue
+      const seg = cleanPath.split('/')[0]?.toLowerCase() || ''
+      if (!seg || seg.length < 2) continue
+      prefixCounts.set(seg, (prefixCounts.get(seg) || 0) + 1)
+      if (allowedDirNames.has(seg)) whitelistedPrefixHits += 1
+      else if (!['src', 'test', 'tests', 'scripts', 'docs', 'config', 'backend', 'frontend', 'web', 'app'].includes(seg)) {
+        nonWhitelistedPrefixHits += 1
+      }
+    }
+
+    // Prevent misattribution (#188): if changedFiles overwhelmingly live under a non-whitelisted top-level dir
+    // (e.g. `capital-agent-migration-2026/...`), do NOT launder via a whitelisted slug deeper in the path!
+    if (nonWhitelistedPrefixHits >= 2 && whitelistedPrefixHits === 0) {
+      return { allowed: false, reason: 'parent_workspace_non_whitelisted_subdir', sourceRepository: '', primaryRepository: '', modifiedRepositories: [], relatedRepositories: [] }
+    }
+
+    let bestFileSubs = []
     let bestFileHits = 0
     for (const ent of subEntries) {
       const chk = isRepoAllowed(ent.origin, whitelist)
@@ -1307,11 +1385,17 @@ export function resolveEpisodeRepositories({
       const hits = (prefixCounts.get(dn) || 0) + (slug !== dn ? (prefixCounts.get(slug) || 0) : 0)
       if (hits > bestFileHits) {
         bestFileHits = hits
-        bestFileSub = chk.locator.canonical
+        bestFileSubs = [chk.locator.canonical]
+      } else if (hits > 0 && hits === bestFileHits && !bestFileSubs.includes(chk.locator.canonical)) {
+        bestFileSubs.push(chk.locator.canonical)
       }
     }
-    if (bestFileSub) {
-      return buildResult(bestFileSub, 'parent_workspace_file_prefix_subrepo')
+    if (bestFileSubs.length === 1) {
+      return buildResult(bestFileSubs[0], 'parent_workspace_file_prefix_subrepo')
+    }
+    if (bestFileSubs.length > 1) {
+      // Deterministic ambiguity guard: two different hosts share the exact same slug with no local path disambiguating them
+      return { allowed: false, reason: 'ambiguous_same_slug_subrepos', candidates: bestFileSubs, sourceRepository: '', primaryRepository: '', modifiedRepositories: [], relatedRepositories: [] }
     }
 
     const lower = String(excerptText || '').toLowerCase()
@@ -1408,7 +1492,9 @@ function findRelatedWhitelistedRepos(excerptText, sourceCanon, whitelist, subrep
   const lower = String(excerptText || '').toLowerCase()
   const norm = s => String(s || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\.git$/, '')
   const sourceNorm = norm(sourceCanon)
-  const related = new Set()
+  const sourceSlug = sourceNorm.split('/').pop() || ''
+  const related = []
+  const seenSlugs = new Set(sourceSlug ? [sourceSlug] : [])
   const candidates = new Set()
   for (const p of Array.isArray(whitelist?.allowed_repo_paths) ? whitelist.allowed_repo_paths : []) {
     const clean = norm(p)
@@ -1418,16 +1504,18 @@ function findRelatedWhitelistedRepos(excerptText, sourceCanon, whitelist, subrep
     const loc = parseGitRemoteLocator(u)
     if (loc && isRepoAllowed(u, whitelist).allowed) candidates.add(norm(loc.canonical))
   }
-  for (const canon of candidates) {
+  // Sort candidates deterministically and deduplicate by repo slug so mirror hosts never pollute relatedRepositories!
+  for (const canon of [...candidates].sort()) {
     if (canon === sourceNorm) continue
     const slug = canon.split('/').pop() || ''
-    if (slug.length < 4) continue
+    if (slug.length < 4 || seenSlugs.has(slug)) continue
     const escaped = slug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
     if (new RegExp(`(?:^|[^a-z0-9_-])${escaped}(?:$|[^a-z0-9_-])`).test(lower)) {
-      related.add(canon)
+      seenSlugs.add(slug)
+      related.push(canon)
     }
   }
-  return [...related].slice(0, 6)
+  return related.slice(0, 6)
 }
 
 // ── Zero-dependency durable JSONL Outbox + Atomic State ─────────────────────
@@ -1471,6 +1559,7 @@ const TERMINAL_RECEIPT_STATUSES = new Set([
   'duplicate',
   'already_processed',
   'quarantined_whitelist_revoked',
+  'quarantined_sensitive_risk',
 ])
 
 export function countUnconfirmedOutbox(outboxPath, receipts = {}, {
