@@ -19,7 +19,7 @@ import * as zlib from 'node:zlib'
 
 const nativeZstdDecompress = typeof zlib.createZstdDecompress === 'function' ? zlib.createZstdDecompress : null
 
-export const HARVESTER_V2_VERSION = 11
+export const HARVESTER_V2_VERSION = 12
 
 // ── Signal & classification regexes ─────────────────────────────────────────
 const JIRA_KEY_RE = /\b([A-Z][A-Z0-9]{1,12}-\d{1,7})\b/g
@@ -33,11 +33,13 @@ const BUSINESS_CONSTRAINT_RE = /(?:业务上|业务规则|业务边界|口径|�
 const BUSINESS_DOMAIN_RE = /(?:支付|退款|退货|绑卡|解绑|代付|放款|还款|分账|清结算|对账|账单|账期|授信|风控|决策引擎|特征|额度|注销|开户|资方|资金方|渠道|回调|通知应答|幂等|防重|DTS|双向同步|数据迁移|状态机|查单|短信|送达回执)/i
 const ROOT_CAUSE_RE = /(?:根因|根本原因|原因在于|定位到|排查发现|实际是因为|问题出在|fixed|root cause|bug|exception|stacktrace|timeout|503|502|500|NullPointer|IllegalState|OutOfBounds|SQLSyntax|Deadlock|Connection refused)/i
 const VERIFIED_L3_PROD_RE = /(?:线上验证通过|生产验证通过|生产已验证|线上已恢复|生产无回归|线上无回归|(?<![a-zA-Z0-9_])prod(?:uction)?\s+verified\b|verified\s+in\s+prod)/i
-const VERIFIED_L2_CI_RE = /(?:(?:GitHub\s+Actions|GitLab\s+CI|\bCI\b|(?<![a-zA-Z0-9_])pipeline\b|流水线)[^\n。]{0,30}(?:全绿|通过|(?<![a-zA-Z0-9_])green\b|(?<![a-zA-Z0-9_])passed\b)|已合入\s*(?:main|master)|merged\s+(?:to|into)\s+(?:main|master)|已上线并验证|发布验证通过)/i
+const VERIFIED_L2_CI_RE = /(?:(?:GitHub\s+Actions|GitLab\s+CI|\bCI\b|(?<![a-zA-Z0-9_])pipeline\b|流水线)[^\n。；;，,失败报错异常退出但不过未尚]{0,30}(?:全绿|均通过|已通过|运行通过|执行通过|构建通过|通过(?=$|[，,。；;！!）)\s、]|了|检查|验证)|(?<![a-zA-Z0-9_])green\b|(?<![a-zA-Z0-9_])passed\b)|已合入\s*(?:main|master)|merged\s+(?:to|into)\s+(?:main|master)|已上线并验证|发布验证通过)/i
 const VERIFIED_L1_LOCAL_RE = /(?:验证通过|测试通过|单测通过|回归通过|(?<![a-zA-Z0-9_])passed\b|\b0\s+failed\b|all\s+green|exit\s+code\s+0|(?<![a-zA-Z0-9_])verified\b(?![a-zA-Z0-9_]))/i
-const UNDEPLOYED_CAVEAT_RE = /(?:尚未部署|还未部署|未部署|未上线|还未上线|未发布|仅本地|待上线|待发布|正在构建|还没有[^\n。]{0,16}(?:验收|启动|上线|验证)|尚未验收|待验收|未验收|not\s+yet\s+deployed|not\s+deployed)/i
-const CONDITIONAL_VERIFIED_RE = /(?:只有[^\n。]{0,48}(?:验证通过|测试通过|通过后)|(?:验证|测试|回归)通过后(?:才|再|方)|(?:如果|若|待|需|需要|要求|必须|应当)[^\n。]{0,30}(?:验证通过|测试通过|通过后)|通过后方可|only\s+after[^\n.]{0,30}(?:pass|verified))/i
-const NEGATED_VERIFIED_RE = /(?:(?:未|未能|没有|没|不|并非|尚未|还没|仍未|失败|无法)\s*(?:验证通过|测试通过|回归通过|完全修复|修复|上线|通过|生效|验证)|(?:不能说|仍不能|尚不能|不可说|不能宣称|不能算|不算|不代表|不能证明|无法证明)[^\n。]{0,24}(?:通过|全绿|验证|修复|passed|verified)|最后报[^\n。]{0,30}(?:失败|错误|无镜像|binding|error)|(?:not|never|didn'?t|did\s+not|failed\s+to|hasn'?t|have\s+not|cannot\s+claim)\s+(?:pass|passed|verify|verified|fix|fixed)|(?:验证|测试|单测|回归|构建|部署)\s*(?:失败|未通过|不通过|没通过)|(?:tests?|verification|build|deploy)\s+failed|\b0\s+passed\b)/i
+const CI_LINT_ONLY_RE = /(?:gitlab[-_ ]?ci\s*lint|\bci\s*lint\b|\.gitlab-ci\.ya?ml[^\n。]{0,24}(?:lint|语法|校验|检查)|语法检查|配置校验|依赖预检|yaml\s*lint)/i
+const CI_OR_BUILD_FAILURE_RE = /(?:变为失败|运行失败|流水线失败|构建(?:在[^\n。]{0,28})?(?:失败|退出|报错|异常|卡住)|(?:job|pipeline|任务|镜像|探针|stage|阶段)[^\n。]{0,28}(?:失败|退出|异常|未完成|尚未执行|未执行)|没有发布镜像|未发布镜像|未推送镜像|处失败)/i
+const UNDEPLOYED_CAVEAT_RE = /(?:尚未部署|还未部署|未部署|未上线|还未上线|未发布|仅本地|待上线|待发布|正在构建|还没有[^\n。]{0,16}(?:验收|启动|上线|验证)|尚未验收|待验收|未验收|尚未执行|not\s+yet\s+deployed|not\s+deployed)/i
+const CONDITIONAL_VERIFIED_RE = /(?:只有[^\n。]{0,48}(?:验证通过|测试通过|通过后)|(?:验证|测试|回归)通过后(?:才|再|方)|(?:^|[，,、\s])(?:如果|假如|假设|若是|倘若)[^\n。]{0,48}(?:通过|全绿|passed|green)|(?:如果|若|待|需|需要|要求|必须|应当|建议|计划|打算|考虑)[^\n。]{0,30}(?:验证通过|测试通过|通过后)|通过后方可|only\s+after[^\n.]{0,30}(?:pass|verified))/i
+const NEGATED_VERIFIED_RE = /(?:(?:未|未能|没有|没|不|并非|尚未|还没|仍未|失败|无法)\s*(?:验证通过|测试通过|回归通过|完全修复|修复|上线|通过|生效|验证)|(?:未确认|尚未确认|还未确认|没确认|没有确认|待确认|无法确认)[^\n。]{0,20}(?:通过|全绿|成功|修复|验证|passed|verified)|(?:不能说|仍不能|尚不能|不可说|不能宣称|不能算|不算|不代表|不能证明|无法证明)[^\n。]{0,24}(?:通过|全绿|验证|修复|passed|verified)|最后报[^\n。]{0,30}(?:失败|错误|无镜像|binding|error)|(?:not|never|didn'?t|did\s+not|failed\s+to|hasn'?t|have\s+not|cannot\s+claim)\s+(?:pass|passed|verify|verified|fix|fixed)|(?:验证|测试|单测|回归|构建|部署|流水线)\s*(?:失败|未通过|不通过|没通过)|(?:tests?|verification|build|deploy|pipeline)\s+failed|\b0\s+passed\b)/i
 const USER_REFUTE_VERIFIED_RE = /(?:还是报错|仍然报错|依然报错|没修好|未修好|没生效|不通过|未通过|没通过|验证失败|测试失败|回归失败|不对|搞错了|不是这样|推翻|回滚了|still\s+fail|not\s+fixed|still\s+broken|did\s+not\s+pass|didn'?t\s+pass)/i
 const REJECTED_RE = /(?:否决|放弃|回退|回滚|不可行|行不通|失败了|还是报错|没生效|不采纳|revert|rolled back|failed)/i
 const ENGINEERING_SIGNAL_RE = /(?:error|exception|stack|bug|fix|patch|commit|sql|select|update|docker|nginx|systemd|k8s|redis|mysql|postgres|rabbitmq|git|api|http|50[0-4]|40[0-9]|timeout|nullpointer|排查|报错|异常|修复|上线|发版|回滚|根因|日志|接口|配置|权限|数据库|代码|单测|回归|脚本|构建|部署|对账|额度|还款|绑卡|开户|注销|业务规则|口径|分账|代付|退款|账期|DTS|授信)/i
@@ -53,6 +55,10 @@ const REDACT_RULES = [
   [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, '[REDACTED_JWT]'],
   // Cloud Access Keys (Alibaba Cloud LTAI*, AWS AKIA*, GitLab, GitHub, OpenAI/Anthropic)
   [/\b(?:LTAI[A-Za-z0-9]{12,30}|AKIA[0-9A-Z]{16})\b/g, '[REDACTED_CLOUD_AK]'],
+  [/(\bAccessKey\s+(?:Secret|ID)\s+[`"'']?)[A-Za-z0-9+/=_-]{12,64}([`"'']?)/gi, '$1[REDACTED_CLOUD_AK]$2'],
+  [/((?:^|[\s\-*(])(?:token|secret|api_?key|access_?token|private_?token)\s+[`"'']?)(?=[A-Za-z0-9._+/=-]{16,80})(?=[A-Za-z0-9._+/=-]*\d)[A-Za-z0-9._+/=-]{16,80}([`"'']?)/gim, '$1[REDACTED_TOKEN]$2'],
+  [/((?:密码|口令|密钥|私钥|证书密码|keystore密码|pfx密码)(?:是否(?:仍)?为|仍为|目前为|当前为|为|是)\s*[`"'“‘]?)[A-Za-z0-9!@#$%^&*._+-]{4,64}([`"'”’]?)/gi, '$1[REDACTED]$2'],
+  [/((?:\b(?:SignSN|sign_?sn|cert_?sn|serial_?no)\s*[:=]\s*|(?:证书序列号|签名证书序列号)(?:\s*(?:是|为|[:=：]))?\s*)[`"'“‘]?)[0-9A-Fa-f]{8,48}([`"'”’]?)/gi, '$1[REDACTED_CERT_SN]$2'],
   [/glpat-[A-Za-z0-9_-]{12,}/g, '[REDACTED_GITLAB_TOKEN]'],
   [/gh[pousr]_[A-Za-z0-9]{20,}/g, '[REDACTED_GITHUB_TOKEN]'],
   [/github_pat_[A-Za-z0-9_]{20,}/g, '[REDACTED_GITHUB_PAT]'],
@@ -83,15 +89,25 @@ const REDACT_RULES = [
   [/(?<![0-9])\d{15,24}(?![0-9])/g, '[REDACTED_NUM_ID]'],
 ]
 
+export function sanitizeRepoDisplayUrl(url = '') {
+  const s = String(url || '').trim()
+  if (!s) return ''
+  return s.replace(/(?<![.\d])(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})(?::\d+)?(?![.\d])/g, 'internal-git')
+}
+
 export function assessRedactionRisk(input = '') {
   const txt = String(input || '')
   const reasons = []
   if (/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(txt)) reasons.push('private_key_pem')
   if (/\b(?:LTAI[A-Za-z0-9]{12,}|AKIA[0-9A-Z]{16})\b/.test(txt)) reasons.push('cloud_access_key')
+  if (/\bAccessKey\s+(?:Secret|ID)\s+[`"'']?(?!\[REDACTED)[A-Za-z0-9+/=_-]{12,64}/i.test(txt)) reasons.push('cloud_access_secret')
+  if (/(?:^|[\s\-*(])(?:token|secret|api_?key|access_?token|private_token)\s+[`"'']?(?!\[REDACTED)(?=[A-Za-z0-9._+/=-]{16,80})(?=[A-Za-z0-9._+/=-]*\d)[A-Za-z0-9._+/=-]{16,80}/im.test(txt)) reasons.push('unredacted_inline_token')
+  if (/(?:密码|口令|密钥|私钥|证书密码|keystore密码|pfx密码)(?:是否(?:仍)?为|仍为|目前为|当前为|为|是)\s*[`"'“‘]?(?!\[REDACTED)[A-Za-z0-9!@#$%^&*._+-]{4,64}/i.test(txt)) reasons.push('unredacted_password_literal')
+  if (/(?:\b(?:SignSN|sign_?sn|cert_?sn)\s*[:=]\s*|(?:证书序列号|签名证书序列号)(?:\s*(?:是|为|[:=：]))?\s*)[`"'“‘]?(?!\[REDACTED)[0-9A-Fa-f]{8,48}/i.test(txt)) reasons.push('unredacted_cert_sn')
   if (/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\./.test(txt)) reasons.push('jwt_token')
   if (/[?&](?:auth|token|secret|sign|key|password)=[^&\s\[]/i.test(txt)) reasons.push('url_query_secret')
   if (/(?<![.\d])(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})(?![.\d])/.test(txt)) reasons.push('private_ip')
-  if (/(?:用户(?:ID|id|编号|号)|user_?id|userId|uid)\s*(?:[:=：]|为|是)\s*[`"']?\d{6,14}\b/i.test(txt)) reasons.push('unredacted_user_id')
+  if (/(?:用户(?:ID|id|编号|号)|user_?id|userId|uid)(?:\s*(?:[:=：]|为|是)\s*|\s+)[`"']?(?!\[REDACTED)\d{6,14}\b/i.test(txt)) reasons.push('unredacted_user_id')
   if (/(?<![0-9a-f])(?:[0-9a-f]{32}|[0-9a-f]{64})(?![0-9a-f])/i.test(txt) && !/(?:commit|sha|hash|head|md5|trace)/i.test(txt)) reasons.push('uncontextualized_hex_token')
   return { highRisk: reasons.length > 0, reasons }
 }
@@ -765,21 +781,21 @@ function makeEmptyEpisode(index, cwd = '', ts = 0) {
   }
 }
 
-function hydratePendingEpisode(raw) {
+function hydratePendingEpisode(raw, { maxTurns = 128 } = {}) {
   if (!raw || typeof raw !== 'object' || !Array.isArray(raw.turns) || raw.turns.length === 0) return null
   return {
     index: 0,
     cwd: String(raw.cwd || ''),
     startTs: Number(raw.startTs || 0),
     endTs: Number(raw.endTs || 0),
-    turns: raw.turns.slice(-24).map(t => ({
+    turns: raw.turns.slice(-maxTurns).map(t => ({
       role: t.role === 'assistant' ? 'assistant' : 'user',
-      text: String(t.text || '').slice(0, 2400),
+      text: String(t.text || '').slice(0, 2800),
       ts: Number(t.ts || 0),
     })),
     changedFiles: new Set(Array.isArray(raw.changedFiles) ? raw.changedFiles.slice(0, 15) : []),
-    modifiedLocalPaths: new Set(),
-    inspectedLocalPaths: new Set(),
+    modifiedLocalPaths: new Set(Array.isArray(raw.modifiedLocalPaths) ? raw.modifiedLocalPaths.slice(0, 24) : []),
+    inspectedLocalPaths: new Set(Array.isArray(raw.inspectedLocalPaths) ? raw.inspectedLocalPaths.slice(0, 24) : []),
     commitHints: Array.isArray(raw.commitHints) ? raw.commitHints.slice(0, 5) : [],
     jiraKeys: new Set(Array.isArray(raw.jiraKeys) ? raw.jiraKeys.slice(0, 5) : []),
     exceptionNames: new Set(Array.isArray(raw.exceptionNames) ? raw.exceptionNames.slice(0, 5) : []),
@@ -787,18 +803,20 @@ function hydratePendingEpisode(raw) {
   }
 }
 
-function serializePendingEpisode(ep) {
+function serializePendingEpisode(ep, { redactTurns = true, maxTurns = 32 } = {}) {
   if (!ep || !Array.isArray(ep.turns) || ep.turns.length === 0) return null
   return {
     cwd: String(ep.cwd || ''),
     startTs: Number(ep.startTs || 0),
     endTs: Number(ep.endTs || 0),
-    turns: ep.turns.slice(-24).map(t => ({
+    turns: ep.turns.slice(-maxTurns).map(t => ({
       role: t.role,
-      text: redactText(String(t.text || '').slice(0, 2400)),
+      text: redactTurns ? redactText(String(t.text || '').slice(0, 2800)) : String(t.text || '').slice(0, 2800),
       ts: Number(t.ts || 0),
     })),
     changedFiles: [...(ep.changedFiles || [])].slice(0, 15),
+    modifiedLocalPaths: [...(ep.modifiedLocalPaths || [])].slice(0, 24),
+    inspectedLocalPaths: [...(ep.inspectedLocalPaths || [])].slice(0, 24),
     commitHints: [...new Set(ep.commitHints || [])].slice(0, 5),
     jiraKeys: [...(ep.jiraKeys || [])].slice(0, 5),
     exceptionNames: [...(ep.exceptionNames || [])].slice(0, 5),
@@ -833,6 +851,7 @@ export function aggregateEventsIncremental(events = [], {
   initialPendingEpisode = null,
   idleSplitMs = 45 * 60_000,
   maxTurnsPerEpisode = 32,
+  isIntermediateBatch = false,
 } = {}) {
   const closedEpisodes = []
   let current = hydratePendingEpisode(initialPendingEpisode)
@@ -896,6 +915,11 @@ export function aggregateEventsIncremental(events = [], {
       if (hasNewDistinctJira || idleBoundary || sizeBoundary) {
         closeCurrent()
       }
+    } else if (ev.kind === 'assistant_turn' && current && current.turns.length >= 2) {
+      const gapMs = (turnTs > 0 && current.endTs > 0) ? (turnTs - current.endTs) : 0
+      if (gapMs >= idleSplitMs) {
+        closeCurrent()
+      }
     }
 
     if (!current) current = makeEmptyEpisode(closedEpisodes.length, turnCwd, turnTs)
@@ -908,21 +932,26 @@ export function aggregateEventsIncremental(events = [], {
     if (turnExc) current.exceptionNames.add(turnExc)
   }
 
-  // Keep `current` as pendingEpisode for cross-pass continuity; ALSO emit it as a candidate
-  // episode if it already has both user + assistant turns (>= 2 turns), so completed exchanges
-  // are harvested promptly while later follow-up corrections still extend it into a new contentHash!
+  // Intermediate batch inside a single file (e.g. 650 MiB file split across 12k-event batches):
+  // NEVER emit the trailing unfinished `current` episode prematurely — hold it ONLY in
+  // `pendingEpisode` (with full modifiedLocalPaths/inspectedLocalPaths) so the next batch finishes
+  // it identically to single-batch aggregation!
   let nextPendingEpisode = null
   const emitCandidates = [...closedEpisodes]
   if (current) {
-    const hasUser = current.turns.some(t => t.role === 'user')
-    const hasAssistant = current.turns.some(t => t.role === 'assistant')
-    if (current.turns.length >= 2 && hasUser && hasAssistant) {
-      emitCandidates.push(current)
-      // Preserve tail of active episode in case user follows up with a correction on next pass
-      nextPendingEpisode = serializePendingEpisode(current)
+    if (isIntermediateBatch) {
+      nextPendingEpisode = serializePendingEpisode(current, { redactTurns: false, maxTurns: 128 })
     } else {
-      // Incomplete 1-turn or single-role buffer (e.g. user correction waiting for AI reply!)
-      nextPendingEpisode = serializePendingEpisode(current)
+      const hasUser = current.turns.some(t => t.role === 'user')
+      const hasAssistant = current.turns.some(t => t.role === 'assistant')
+      if (current.turns.length >= 2 && hasUser && hasAssistant) {
+        emitCandidates.push(current)
+        // Preserve tail of active episode in case user follows up with a correction on next pass
+        nextPendingEpisode = serializePendingEpisode(current, { redactTurns: true })
+      } else {
+        // Incomplete 1-turn or single-role buffer (e.g. user correction waiting for AI reply!)
+        nextPendingEpisode = serializePendingEpisode(current, { redactTurns: true })
+      }
     }
   }
 
@@ -977,12 +1006,14 @@ function clauseTargetsOtherService(clause = '', primarySlug = '', otherRepoSlugs
   const low = String(clause || '').toLowerCase()
   const pSlug = String(primarySlug || '').toLowerCase()
   if (!pSlug || !Array.isArray(otherRepoSlugs) || otherRepoSlugs.length === 0) return false
-  // If the clause explicitly names the primary repo slug (or its stem), keep it!
+  // If the clause explicitly names the primary repo slug (or compact stem without hyphens), keep it!
   const pEsc = pSlug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const pCompact = pSlug.replace(/[-_]/g, '')
   if (new RegExp(`(?:^|[^a-z0-9_-])${pEsc}(?:$|[^a-z0-9_-])`).test(low)) return false
+  if (pCompact.length >= 4 && pCompact !== pSlug && new RegExp(`(?:^|[^a-z0-9_-])${pCompact}(?:$|[^a-z0-9_-])`).test(low)) return false
   for (const other of otherRepoSlugs) {
     const oSlug = String(other || '').toLowerCase()
-    if (!oSlug || oSlug.length < 4 || oSlug === pSlug) continue
+    if (!oSlug || oSlug.length < 3 || oSlug === pSlug) continue
     const oEsc = oSlug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
     if (new RegExp(`(?:^|[^a-z0-9_-])${oEsc}(?:$|[^a-z0-9_-])`).test(low)) return true
   }
@@ -992,6 +1023,7 @@ function clauseTargetsOtherService(clause = '', primarySlug = '', otherRepoSlugs
 function assessVerificationLevel(text = '', { primarySlug = '', otherRepoSlugs = [] } = {}) {
   const full = String(text || '')
   const hasUndeployedCaveat = UNDEPLOYED_CAVEAT_RE.test(full)
+  const hasBuildOrCiFailure = CI_OR_BUILD_FAILURE_RE.test(full)
   const clauses = full.split(/[。！？!\n;；]+/).map(s => s.trim()).filter(Boolean)
   let level = 'L0_unverified'
   let rank = 0
@@ -1003,16 +1035,23 @@ function assessVerificationLevel(text = '', { primarySlug = '', otherRepoSlugs =
       evidence = ''
       continue
     }
-    // Never treat conditional/prescriptive sentences ("只有验证通过后才能启用") as completed verification!
+    const clauseBuildFail = CI_OR_BUILD_FAILURE_RE.test(clause)
+    if (clauseBuildFail) {
+      // Whole-clause CI/build/image failure invalidates L2/L3 claims in that clause!
+      if (rank >= 2) { level = 'L0_unverified'; rank = 0; evidence = '' }
+      continue
+    }
+    // Never treat conditional/prescriptive sentences ("只有验证通过后才能启用", "如果...通过组权限") as completed verification!
     if (CONDITIONAL_VERIFIED_RE.test(clause)) continue
     // Never credit a verification clause explicitly naming a DIFFERENT service/repo to primarySlug!
     if (clauseTargetsOtherService(clause, primarySlug, otherRepoSlugs)) continue
 
+    const isLintOnly = CI_LINT_ONLY_RE.test(clause)
     const m3 = clause.match(VERIFIED_L3_PROD_RE)
-    const m2 = !m3 ? clause.match(VERIFIED_L2_CI_RE) : null
+    const m2 = (!m3 && !isLintOnly && !hasBuildOrCiFailure) ? clause.match(VERIFIED_L2_CI_RE) : null
     const m1 = (!m3 && !m2) ? clause.match(VERIFIED_L1_LOCAL_RE) : null
     if (m3) {
-      if (hasUndeployedCaveat) {
+      if (hasUndeployedCaveat || hasBuildOrCiFailure) {
         if (rank < 1) { level = 'L1_local_test'; rank = 1; evidence = extractMatchWindow(clause, m3) }
       } else {
         level = 'L3_prod_verified'; rank = 3; evidence = extractMatchWindow(clause, m3)
@@ -1053,9 +1092,9 @@ export function scoreAndFormatEpisode(ep, {
     ...(Array.isArray(relatedRepos) ? relatedRepos : []),
     ...(Array.isArray(modifiedRepos) ? modifiedRepos : []),
     sessionOriginRepo || '',
-    'quota-service', 'hades', 'ftbm', 'ftbm_viewer',
+    'quota-service', 'hades', 'ftbm', 'ftbm_viewer', 'msg', 'acs',
   ].map(r => String(r || '').replace(/\.git$/i, '').split('/').pop()?.toLowerCase() || '')
-    .filter(s => s && s.length >= 4 && s !== effectivePrimarySlug.toLowerCase())
+    .filter(s => s && s.length >= 3 && s !== effectivePrimarySlug.toLowerCase())
 
   const humanCorrections = []
   const businessConstraints = []
@@ -1151,13 +1190,17 @@ export function scoreAndFormatEpisode(ep, {
   const rejBudget = Math.floor(maxChars * 0.12)
 
   const effectivePrimary = primaryRepo || sourceRepo
+  const displayPrimary = sanitizeRepoDisplayUrl(effectivePrimary)
+  const displayModified = modifiedRepos.map(sanitizeRepoDisplayUrl)
+  const displayOrigin = sanitizeRepoDisplayUrl(sessionOriginRepo)
+  const displayRelated = relatedRepos.map(sanitizeRepoDisplayUrl)
   const sections = []
   if (effectivePrimary || relatedRepos.length > 0 || ep.jiraKeys?.length > 0) {
     const metaParts = [
-      effectivePrimary ? `主仓库: ${effectivePrimary}` : '',
-      modifiedRepos.length > 0 ? `实际改动仓库: ${modifiedRepos.join(', ')}` : '',
-      (sessionOriginRepo && sessionOriginRepo !== effectivePrimary) ? `会话启动仓库: ${sessionOriginRepo}` : '',
-      relatedRepos.length > 0 ? `关联仓库: ${relatedRepos.join(', ')}` : '',
+      displayPrimary ? `主仓库: ${displayPrimary}` : '',
+      displayModified.length > 0 ? `实际改动仓库: ${displayModified.join(', ')}` : '',
+      (sessionOriginRepo && sessionOriginRepo !== effectivePrimary) ? `会话启动仓库: ${displayOrigin}` : '',
+      displayRelated.length > 0 ? `关联仓库: ${displayRelated.join(', ')}` : '',
       `验证等级: ${bestVerified.level}`,
       ep.jiraKeys?.length > 0 ? `关联单号: ${ep.jiraKeys.join(', ')}` : '',
       ep.changedFiles?.length > 0 ? `变更文件: ${ep.changedFiles.slice(0, 8).join(', ')}` : '',
