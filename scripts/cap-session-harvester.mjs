@@ -938,18 +938,23 @@ export async function runHarvesterOnce({
         if (!formatted) continue
 
         const projectSlug = formatted.sourceRepository.split('/').pop() || ''
+        const epOccurredMs = Date.parse(String(formatted.occurredAt || ''))
+        const isHistoricalEpisode = Number.isFinite(epOccurredMs) && (Date.now() - epOccurredMs) > 24 * 3600_000
         const commitSha = (
           (!epCwdChanged && !epWsInfo.isMultiRepoParent && delta.meta.repoUrl && parseGitRemoteLocator(delta.meta.repoUrl)?.canonical === formatted.sourceRepository && delta.meta.commitSha)
-          || (epCwdGit?.origin && parseGitRemoteLocator(epCwdGit.origin)?.canonical === formatted.sourceRepository && epCwdGit.head)
+          || (!isHistoricalEpisode && epCwdGit?.origin && parseGitRemoteLocator(epCwdGit.origin)?.canonical === formatted.sourceRepository && epCwdGit.head)
           || ''
         )
         const branch = (
           (!epCwdChanged && !epWsInfo.isMultiRepoParent && delta.meta.repoUrl && parseGitRemoteLocator(delta.meta.repoUrl)?.canonical === formatted.sourceRepository && delta.meta.branch)
-          || (epCwdGit?.origin && parseGitRemoteLocator(epCwdGit.origin)?.canonical === formatted.sourceRepository && epCwdGit.branch)
+          || (!isHistoricalEpisode && epCwdGit?.origin && parseGitRemoteLocator(epCwdGit.origin)?.canonical === formatted.sourceRepository && epCwdGit.branch)
           || ''
         )
+        const stableSessionId = String(ep.sessionId || delta.meta?.sessionId || '').trim().slice(0, 120)
         appendOutboxEpisode(outboxFile, sanitizeEpisodePayload({
           ...formatted,
+          sessionId: stableSessionId,
+          rawModifiedRepositories: repoRes.rawModifiedRepositories || [],
           serverUrl: resolvedServer,
           scopeKey,
           sourcePath: src.path,
@@ -1042,16 +1047,18 @@ export async function runHarvesterOnce({
       continue
     }
     // Pre-send security gate #1: re-verify live whitelist right before transmission!
-    // If the repository was removed from the whitelist after enqueuing, quarantine locally & NEVER send.
+    // Also reject if all raw modified repositories are outside the live whitelist.
     const liveAuth = isRepoAllowed(rawItem.sourceRepository, whitelist)
-    if (!liveAuth.allowed) {
+    const rawModList = Array.isArray(rawItem.rawModifiedRepositories) ? rawItem.rawModifiedRepositories : []
+    const allRawModifiedOutside = rawModList.length > 0 && rawModList.every(u => !isRepoAllowed(u, whitelist).allowed)
+    if (!liveAuth.allowed || allRawModifiedOutside) {
       summary.quarantinedWhitelistRevoked += 1
       summary.skippedOutsideWhitelist += 1
       v2State.receipts[rawItem.episodeHash] = {
         status: 'quarantined_whitelist_revoked',
         sourcePath: rawItem.sourcePath || '',
         episodeId: rawItem.episodeId,
-        reason: liveAuth.reason || 'whitelist_revoked',
+        reason: allRawModifiedOutside ? 'modified_repos_outside_whitelist' : (liveAuth.reason || 'whitelist_revoked'),
         updatedAt: Date.now(),
       }
       continue
@@ -1112,6 +1119,7 @@ export async function runHarvesterOnce({
           related_repositories: item.relatedRepositories || [],
           episode_id: item.episodeId,
           episode_key: item.episodeKey,
+          session_id: item.sessionId || '',
           value_score: item.valueScore,
           verification_level: item.verificationLevel || 'L0_unverified',
           verification_evidence: item.verificationEvidence || '',
