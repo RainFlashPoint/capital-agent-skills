@@ -1,7 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
   buildEngineeringExcerpt,
+  runHarvesterOnce,
   isRepoAllowed,
   matchBestWhitelistedSubrepo,
   matchWhitelistRepoFromExcerpt,
@@ -130,4 +134,119 @@ test('buildEngineeringExcerpt prioritizes human business-boundary and correction
   assert.match(built.excerpt, /研发原话 \/ 业务指引/)
   assert.match(built.excerpt, /业务上不能直接释放额度/)
   assert.match(built.excerpt, /财务对账依赖取消中间态/)
+})
+
+test('#12 buildEngineeringExcerpt preserves middle human corrections even when aggressive maxChars truncation triggers', () => {
+  const turns = [
+    { role: 'user', text: 'Investigate OrderCancelService.java cancellation bug ' + 'A'.repeat(2200) },
+    { role: 'assistant', text: 'Checking OrderCancelService.java ' + 'B'.repeat(2200) },
+    { role: 'user', text: '不对，注意业务规则：绝对禁止在取消接口同步扣减历史账单，必须走异步对账兜底！' },
+    { role: 'assistant', text: '已确认该业务约束并调整异步对账逻辑 ' + 'C'.repeat(2200) },
+    { role: 'user', text: '帮我收尾发布验证 ' + 'D'.repeat(2200) },
+    { role: 'assistant', text: 'Fixed OrderCancelService.java and verified tests ' + 'E'.repeat(2200) },
+  ]
+  // Tight maxChars forces truncation (total > 11,000 chars vs maxChars=2500)
+  const built = buildEngineeringExcerpt(turns, 2500)
+  assert.ok(built)
+  assert.ok(built.excerpt.includes('绝对禁止在取消接口同步扣减历史账单'), 'middle human correction must survive maxChars truncation')
+})
+
+test('#8 & #9 runHarvesterOnce resumes interrupted mega-sessions and re-checks stale queued_async entries', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cap-harvester-audit-'))
+  try {
+    const codexDir = join(dir, '.codex', 'sessions', '2026', '12', '12')
+    mkdirSync(codexDir, { recursive: true })
+    const stateFile = join(dir, '.capital-agent', 'harvester-state.json')
+    const baseTs = Date.parse('2026-12-10T02:00:00Z')
+    const lines = [
+      JSON.stringify({ type: 'session_meta', payload: { cwd: '/tmp/repo-a', git: { repository_url: 'https://git.corp.example/fin/svc-pay.git', commit_hash: 'a'.repeat(40) } } }),
+    ]
+    for (let i = 0; i < 16; i += 1) {
+      lines.push(JSON.stringify({
+        type: 'response_item',
+        timestamp: new Date(baseTs + i * 60_000).toISOString(),
+        payload: { type: 'message', role: i % 2 === 0 ? 'user' : 'assistant', channel: 'final', content: [{ type: i % 2 === 0 ? 'input_text' : 'output_text', text: `Task A NullPointerException fix in svc-pay/PayService.java turn ${i} root cause verified with unit test` }] },
+      }))
+    }
+    for (let i = 0; i < 16; i += 1) {
+      lines.push(JSON.stringify({
+        type: 'response_item',
+        timestamp: new Date(baseTs + 3 * 3600_000 + i * 60_000).toISOString(),
+        payload: { type: 'message', role: i % 2 === 0 ? 'user' : 'assistant', channel: 'final', content: [{ type: i % 2 === 0 ? 'input_text' : 'output_text', text: `Task B IllegalStateException fix in svc-pay/RefundJob.java turn ${i} root cause verified with unit test` }] },
+      }))
+    }
+    const sessionPath = join(codexDir, 'mega.jsonl')
+    writeFileSync(sessionPath, lines.join('\n') + '\n', 'utf8')
+
+    const submittedHashes = []
+    let mode = 'queued_then_record'
+    const fetchImpl = async (url, init) => {
+      const u = String(url)
+      if (u.endsWith('/api/experience/harvester/config')) {
+        return { ok: true, status: 200, json: async () => ({ code: 0, data: { allowed_hosts: ['git.corp.example'], allowed_repo_paths: [] } }) }
+      }
+      if (u.endsWith('/api/experience/harvester/distill-and-record')) {
+        const body = JSON.parse(init.body)
+        submittedHashes.push(body.source_hash)
+        const st = mode === 'queued_then_record' && submittedHashes.length === 1 ? 'queued_async' : 'recorded'
+        return { ok: true, status: 200, json: async () => ({ code: 0, data: { ok: true, status: st, docId: st === 'recorded' ? 'doc_1' : '' } }) }
+      }
+      return { ok: true, status: 200, json: async () => ({ code: 0, data: { ok: true } }) }
+    }
+
+    // Pass 1 with maxPerPass=1 interrupts after 1st segment (which also returns queued_async)
+    const r1 = await runHarvesterOnce({
+      serverUrl: 'https://agent.corp.example',
+      userKey: 'k1',
+      homeDir: dir,
+      stateFile,
+      lookbackDays: 30,
+      maxPerPass: 1,
+      debounceActiveMs: 0,
+      fetchImpl,
+    })
+    assert.equal(r1.submitted, 1)
+    assert.equal(r1.queuedAsync, 1)
+    const st1 = JSON.parse(readFileSync(stateFile, 'utf8'))
+    assert.equal(st1.files[sessionPath].incomplete, true, 'interrupted mega-session MUST be marked incomplete')
+
+    // Pass 2 resumes immediately and harvests the remaining 2nd segment (instead of skipping whole file!)
+    const r2 = await runHarvesterOnce({
+      serverUrl: 'https://agent.corp.example',
+      userKey: 'k1',
+      homeDir: dir,
+      stateFile,
+      lookbackDays: 30,
+      maxPerPass: 5,
+      debounceActiveMs: 0,
+      fetchImpl,
+    })
+    assert.equal(r2.submitted, 1)
+    assert.equal(r2.recorded, 1)
+    // File is still incomplete because segment 1 was queued_async (not terminal yet)
+    const st2 = JSON.parse(readFileSync(stateFile, 'utf8'))
+    assert.equal(st2.files[sessionPath].incomplete, true)
+
+    // Age segment 1's queued_async past 10m grace window -> Pass 3 MUST re-check segment 1 and complete file!
+    for (const [k, v] of Object.entries(st2.files)) {
+      if (v.status === 'queued_async') v.submittedAt = Date.now() - 15 * 60_000
+    }
+    writeFileSync(stateFile, JSON.stringify(st2), 'utf8')
+    const r3 = await runHarvesterOnce({
+      serverUrl: 'https://agent.corp.example',
+      userKey: 'k1',
+      homeDir: dir,
+      stateFile,
+      lookbackDays: 30,
+      maxPerPass: 5,
+      debounceActiveMs: 0,
+      fetchImpl,
+    })
+    assert.equal(r3.submitted, 1)
+    assert.equal(r3.recorded, 1)
+    const st3 = JSON.parse(readFileSync(stateFile, 'utf8'))
+    assert.equal(st3.files[sessionPath].incomplete, false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
