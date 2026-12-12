@@ -1001,3 +1001,167 @@ test('v2.1 #4 tiered verification rejects unverified/field_verified/bare PR #N, 
   assert.equal(fProd.verificationLevel, 'L3_prod_verified')
   assert.ok(fProd.excerpt.includes('线上验证通过'), 'locked verification evidence MUST survive excerpt budget truncation')
 })
+
+test('v2.2 #1 redacts cloud AK & Chinese/SQL user IDs, and hard-blocks highRisk episodes before sending to Server', async () => {
+  const fakeCloudAk = ['LTAI', '5tFakeCloudAk12345678'].join('')
+  const sample = `查询失败：${fakeCloudAk}，UserID 是 88776655，用户ID：99887766，SQL: SELECT * FROM t WHERE user_id IN (11223344, 55667788)`
+  const out = redactText(sample)
+  assert.ok(!out.includes(fakeCloudAk), `cloud AK leaked: ${out}`)
+  assert.ok(!out.includes('88776655'), `Chinese UserID leaked: ${out}`)
+  assert.ok(!out.includes('99887766'), `Chinese 用户ID leaked: ${out}`)
+  assert.ok(!out.includes('11223344'), `SQL user_id IN list leaked: ${out}`)
+
+  // End-to-end pre-send quarantine gate: an episode with uncontextualized 32-char hex token triggers highRisk -> 0 POSTs sent!
+  const dir = mkdtempSync(join(tmpdir(), 'hv22-sens-gate-'))
+  try {
+    const sessDir = join(dir, '.codex', 'sessions', '2026', '12', '12')
+    mkdirSync(sessDir, { recursive: true })
+    const rawHex = 'abcdef0123456789abcdef0123456789'
+    writeFileSync(join(sessDir, 'risky.jsonl'), [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'rk1', cwd: '/work/svc-a', git: { repository_url: 'https://git.corp.example/fin/svc-a.git' } } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-12T01:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: `不对，PayClient.java 渠道原始值 ${rawHex} 不能写死在配置里！` }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-12T01:01:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: `已修复 PayClient.java 移除 ${rawHex} 并单测验证通过 passed。` }] } }),
+    ].join('\n') + '\n', 'utf8')
+
+    let postCount = 0
+    const res = await runHarvesterOnce({
+      homeDir: dir,
+      serverUrl: 'https://agent.corp.example',
+      userKey: 'u1',
+      lookbackDays: 30,
+      debounceActiveMs: 0,
+      fetchImpl: async (url) => {
+        if (String(url).endsWith('/config')) {
+          return { ok: true, status: 200, json: async () => ({ code: 0, data: { allowed_hosts: ['git.corp.example'], allowed_repo_paths: [] } }) }
+        }
+        if (String(url).endsWith('/distill-and-record')) postCount += 1
+        return { ok: true, status: 200, json: async () => ({ code: 0, data: { ok: true } }) }
+      },
+    })
+    assert.equal(postCount, 0, 'highRisk sensitive episode MUST be quarantined locally and NEVER POSTed to Server')
+    assert.equal(res.quarantinedSensitiveRisk, 1)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('v2.2 #2 rejects all 5 real verification false positives (#79, #149, #238, #244, #273)', () => {
+  const checkL0 = (primaryRepo, relatedRepos, aiText, label) => {
+    const res = scoreAndFormatEpisode({
+      cwd: `/work/${primaryRepo.split('/').pop()}`,
+      startTs: 1000,
+      endTs: 2000,
+      changedFiles: ['Service.java'],
+      referencedFiles: ['Service.java'],
+      exceptionNames: ['RuntimeException'],
+      turns: [
+        { role: 'user', text: '排查 Service.java 异常与发布状态', ts: 1000 },
+        { role: 'assistant', text: aiText, ts: 2000 },
+      ],
+    }, { maxChars: 4000, sourceRepo: primaryRepo, primaryRepo, relatedRepos })
+    assert.ok(res, label)
+    assert.equal(res.verificationLevel, 'L0_unverified', `${label}: got ${res.verificationLevel} (${res.verificationEvidence})`)
+  }
+
+  // #79: primary is vcc-talos, CI pass explicitly refers to quota-service
+  checkL0('https://git.corp.example/fin/vcc-talos', ['git.corp.example/fin/quota-service'], '根因排查中；quota-service 已按生产 3C 部署，CI 通过。', '#79 cross-service CI')
+  // #149: primary is operator-server, CI pass refers to Hades AND rollout still building
+  checkL0('https://git.corp.example/fin/operator-server', ['git.corp.example/fin/hades'], 'Hades 目前只确认真实 CI 通过，镜像正在构建，还没有新 Pod 启动验收结果。', '#149 cross-service building')
+  // #238: bare "all checks passed" on previous pods (no CI/merge) -> NOT L2
+  const f238 = scoreAndFormatEpisode({
+    cwd: '/work/xapi',
+    startTs: 1000,
+    endTs: 2000,
+    changedFiles: ['Xapi.java'],
+    referencedFiles: ['Xapi.java'],
+    exceptionNames: ['RuntimeException'],
+    turns: [
+      { role: 'user', text: '排查 Xapi.java 历史检查记录', ts: 1000 },
+      { role: 'assistant', text: 'previous-frontends-reaudit.json: fresh checks of previous 21 applications / 30 Pods, all checks passed.', ts: 2000 },
+    ],
+  }, { maxChars: 4000, sourceRepo: 'https://git.corp.example/fin/xapi', primaryRepo: 'https://git.corp.example/fin/xapi' })
+  assert.ok(f238)
+  assert.notEqual(f238.verificationLevel, 'L2_ci_or_merge', '#238 must NOT be L2_ci_or_merge')
+  // #244: conditional requirement ("只有...验证通过后，才能显式启用")
+  checkL0('https://git.corp.example/fin/gu-bei', [], '根因在配置开关：只有配置校验、凭据检查和最小验证通过后，才能显式启用。', '#244 conditional')
+  // #273: meta-negation ("仍不能说全绿测试通过")
+  checkL0('https://git.corp.example/fin/gu-bei', [], '根因已定位；两条诚实边界（仍不能说"全绿测试通过"）：待继续补测。', '#273 meta-negation')
+})
+
+test('v2.2 #3 cross-repo read-only tmpdir path extraction, #188 non-whitelisted subdir rejection, mirror-host dedup, and "能不能直接" non-correction', async () => {
+  const wl = {
+    allowed_hosts: ['git-a.corp.example', 'git-b.corp.example'],
+    allowed_repo_paths: [
+      'git-a.corp.example/fin/acs-service',
+      'git-b.corp.example/fin/acs-service',
+      'git-a.corp.example/fin/gu-bei',
+      'git-b.corp.example/fin/gu-bei',
+    ],
+  }
+
+  // 1) #188: changedFiles all under non-whitelisted `capital-agent-migration-2026/...` mentioning acs-service deeper in path -> REJECT!
+  const r188 = resolveEpisodeRepositories({
+    explicitRepoUrl: 'https://git-a.corp.example/fin/ftbm_viewer.git',
+    isMultiRepoParent: true,
+    cwdSubrepoEntries: [{ dirName: 'acs-service', origin: 'https://git-a.corp.example/fin/acs-service.git' }],
+    changedFiles: [
+      'capital-agent-migration-2026/inventory/pilots/acs-service/ci-readiness.md',
+      'capital-agent-migration-2026/tests/test_cicd_contract.py',
+    ],
+    excerptText: 'Migration checklist for acs-service ci-readiness',
+    whitelist: wl,
+    parseGitRemoteLocator,
+    isRepoAllowed,
+  })
+  assert.equal(r188.allowed, false)
+  assert.equal(r188.reason, 'parent_workspace_non_whitelisted_subdir')
+
+  // 2) Ambiguous same-slug subrepos across two hosts -> fail closed instead of order-dependent guess!
+  const rAmb = resolveEpisodeRepositories({
+    isMultiRepoParent: true,
+    cwdSubrepoEntries: [
+      { dirName: 'acs-service', origin: 'https://git-a.corp.example/fin/acs-service.git' },
+      { dirName: 'acs-service', origin: 'https://git-b.corp.example/fin/acs-service.git' },
+    ],
+    changedFiles: ['acs-service/src/Main.java'],
+    excerptText: 'Modified acs-service/src/Main.java',
+    whitelist: wl,
+    parseGitRemoteLocator,
+    isRepoAllowed,
+  })
+  assert.equal(rAmb.allowed, false)
+  assert.equal(rAmb.reason, 'ambiguous_same_slug_subrepos')
+
+  // 3) Mirror-host deduplication: primary git-a/gu-bei MUST NOT list git-b/gu-bei in relatedRepositories!
+  const rMirror = resolveEpisodeRepositories({
+    explicitRepoUrl: 'https://git-a.corp.example/fin/gu-bei.git',
+    excerptText: 'Investigated gu-bei calling acs-service',
+    whitelist: wl,
+    parseGitRemoteLocator,
+    isRepoAllowed,
+  })
+  assert.equal(rMirror.allowed, true)
+  assert.ok(!rMirror.relatedRepositories.some(r => r.endsWith('/gu-bei')), 'mirror host of primary repo MUST NOT appear in relatedRepositories')
+  assert.equal(rMirror.relatedRepositories.filter(r => r.endsWith('/acs-service')).length, 1, 'same-slug mirror must be deduplicated in relatedRepositories')
+
+  // 4) Cross-repo read-only inspection path inside tmpdir() extracted into inspectedLocalPaths
+  const dir = mkdtempSync(join(tmpdir(), 'hv22-ro-path-'))
+  try {
+    const file = join(dir, 'ro.jsonl')
+    const fakeBizPath = join(dir, 'vcc-talos', 'src', 'OrderService.java')
+    writeFileSync(file, [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'ro1', cwd: join(dir, 'skills') } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-12T01:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '你能不能直接一次性解决完 每次来回改代码，看看 OrderService.java 报错' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-12T01:00:10Z', payload: { type: 'function_call', name: 'exec_command', arguments: JSON.stringify({ cmd: `cat ${fakeBizPath}` }) } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-12T01:01:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '排查发现 OrderService.java 空指针根因。' }] } }),
+    ].join('\n') + '\n', 'utf8')
+    const delta = await streamParseSessionDelta({ filePath: file, kind: 'codex', startOffset: 0 })
+    const eps = aggregateEventsIntoEpisodes(delta.events, { initialCwd: join(dir, 'skills') })
+    assert.ok(eps[0].inspectedLocalPaths.some(p => p.includes('vcc-talos')), 'read-only tmpdir inspection path must be extracted')
+    const fmt = scoreAndFormatEpisode(eps[0], { maxChars: 4000, sourceRepo: 'https://git-a.corp.example/fin/vcc-talos' })
+    assert.ok(fmt)
+    assert.equal(fmt.humanCorrections.length, 0, '"能不能直接" rhetorical question must NOT count as humanCorrection')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
