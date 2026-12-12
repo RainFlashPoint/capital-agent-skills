@@ -1,0 +1,546 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, readFileSync, readdirSync, renameSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { zstdCompressSync } from 'node:zlib'
+
+import {
+  aggregateEventsIntoEpisodes,
+  compactOutboxWithReceipts,
+  computeFileIdentity,
+  redactText,
+  resolveEpisodeRepositories,
+  sanitizeEpisodePayload,
+  scoreAndFormatEpisode,
+  streamParseSessionDelta,
+} from './harvester-stream-v2.mjs'
+import {
+  isRepoAllowed,
+  matchWhitelistRepoFromExcerpt,
+  parseGitRemoteLocator,
+  runHarvesterOnce,
+} from './cap-session-harvester.mjs'
+
+test('streamParseSessionDelta reads byte offsets incrementally, skips telemetry blobs, and guards trailing partial line', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hv2-stream-'))
+  try {
+    const file = join(dir, 'rollout.jsonl')
+    const l1 = JSON.stringify({ type: 'session_meta', payload: { id: 's1', cwd: '/work/talos', git: { repository_url: 'https://git.corp.example/fin/vcc-talos.git', branch: 'main', commit_hash: 'a'.repeat(40) } } })
+    const noise = JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', total: 99999, blob: 'X'.repeat(4096) } })
+    const l2 = JSON.stringify({ type: 'response_item', timestamp: '2026-12-10T01:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'NullPointerException in TalosService.java' }] } })
+    const partial = '{"type":"response_item","timestamp":"2026-12-10T01:01:00Z","payload":{"type":"message","role":"assistant"'
+
+    writeFileSync(file, `${l1}\n${noise}\n${l2}\n${partial}`, 'utf8')
+    const id1 = computeFileIdentity(file)
+
+    // Pass 1: reads complete lines only, leaves partial line untouched
+    const d1 = await streamParseSessionDelta({ filePath: file, kind: 'codex', startOffset: 0 })
+    assert.equal(d1.meta.sessionId, 's1')
+    assert.equal(d1.meta.repoUrl, 'https://git.corp.example/fin/vcc-talos.git')
+    assert.equal(d1.events.length, 1)
+    assert.equal(d1.stats.skippedFastLines, 1)
+    assert.ok(d1.stats.trailingPartialBytes > 0)
+
+    // Finish writing the partial line + append a new user correction
+    const restOfPartial = ',"content":[{"type":"output_text","text":"Root cause: missing null check in TalosService.java, fixed and test passed."}]}}\n'
+    const l3 = JSON.stringify({ type: 'response_item', timestamp: '2026-12-10T01:02:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '不对，业务上禁止直接覆盖历史账户开户日期，必须先判断首次交易状态！' }] } }) + '\n'
+    appendFileSync(file, restOfPartial + l3, 'utf8')
+
+    // Pass 2: resumes strictly from d1.nextReadOffset -> parses completed line + new line only!
+    const d2 = await streamParseSessionDelta({ filePath: file, kind: 'codex', startOffset: d1.nextReadOffset, existingMeta: d1.meta })
+    assert.equal(d2.events.length, 2)
+    assert.equal(d2.events[0].role, 'assistant')
+    assert.equal(d2.events[1].role, 'user')
+    assert.match(d2.events[1].text, /禁止直接覆盖历史账户/)
+
+    // File move/archive preserves headHash identity
+    const moved = join(dir, 'archived-rollout.jsonl')
+    renameSync(file, moved)
+    const id2 = computeFileIdentity(moved)
+    assert.equal(id2.headHash, id1.headHash)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('aggregateEventsIntoEpisodes splits distinct problems, merges cross-time same-Jira episodes, and preserves human corrections', () => {
+  const t0 = Date.parse('2026-12-10T01:00:00Z')
+  const events = [
+    // Morning: Jira YFGDZZ-1001
+    { kind: 'user_turn', role: 'user', text: '排查 YFGDZZ-1001 绑卡失败返回 503', ts: t0, cwd: '/work/vcc-talos' },
+    { kind: 'assistant_turn', role: 'assistant', text: '初步判断需要改 TalosService.java 逻辑', ts: t0 + 60_000, cwd: '/work/vcc-talos' },
+    { kind: 'user_turn', role: 'user', text: '不对，先检查支付中心 payment-center 配置，不要盲改 Talos 代码！', ts: t0 + 120_000, cwd: '/work/vcc-talos' },
+    { kind: 'assistant_turn', role: 'assistant', text: '根因定位：payment-center 通道超时配置过短导致 503', ts: t0 + 180_000, cwd: '/work/vcc-talos' },
+    // Afternoon: Different Jira YFGDZZ-2002 (splits into new Episode)
+    { kind: 'user_turn', role: 'user', text: '处理 YFGDZZ-2002 账户日期同步需求', ts: t0 + 4 * 3600_000, cwd: '/work/vcc-talos' },
+    { kind: 'assistant_turn', role: 'assistant', text: '建议全量覆盖历史账户开户日期', ts: t0 + 4 * 3600_000 + 60_000, cwd: '/work/vcc-talos' },
+    { kind: 'user_turn', role: 'user', text: '不能这么改！业务上老数据已经产生财务对账，只能在首次交易前同步。', ts: t0 + 4 * 3600_000 + 120_000, cwd: '/work/vcc-talos' },
+    { kind: 'assistant_turn', role: 'assistant', text: '已修改 SyncService.java 并验证通过 passed', ts: t0 + 4 * 3600_000 + 180_000, cwd: '/work/vcc-talos' },
+    // Evening: Returns to YFGDZZ-1001 (should merge back into YFGDZZ-1001 Episode!)
+    { kind: 'user_turn', role: 'user', text: '继续 YFGDZZ-1001，支付中心调整完配置后生产验证通过了', ts: t0 + 8 * 3600_000, cwd: '/work/vcc-talos' },
+    { kind: 'assistant_turn', role: 'assistant', text: '已确认 YFGDZZ-1001 验证通过，无 503 回归。', ts: t0 + 8 * 3600_000 + 60_000, cwd: '/work/vcc-talos' },
+  ]
+
+  const eps = aggregateEventsIntoEpisodes(events, { initialCwd: '/work/vcc-talos' })
+  assert.equal(eps.length, 2, 'should produce 2 distinct Episodes with cross-time YFGDZZ-1001 merged')
+  assert.deepEqual(eps[0].jiraKeys, ['YFGDZZ-1001'])
+  assert.equal(eps[0].turns.length, 6)
+  assert.deepEqual(eps[1].jiraKeys, ['YFGDZZ-2002'])
+
+  const f1 = scoreAndFormatEpisode(eps[0], {
+    maxChars: 3000,
+    sourceRepo: 'https://git.corp.example/fin/vcc-talos',
+    relatedRepos: ['https://git.corp.example/fin/payment-center'],
+  })
+  assert.ok(f1 && f1.valueScore >= 75)
+  assert.equal(f1.humanCorrections.length, 1)
+  assert.match(f1.excerpt, /人工纠正与业务规则/)
+  assert.match(f1.excerpt, /不要盲改 Talos/)
+  assert.deepEqual(f1.relatedRepositories, ['https://git.corp.example/fin/payment-center'])
+})
+
+test('resolveEpisodeRepositories separates source vs related repos and refuses to launder non-whitelisted personal repos', () => {
+  const wl = {
+    allowed_hosts: ['git.corp.example'],
+    allowed_repo_paths: ['git.corp.example/fin/vcc-talos', 'git.corp.example/fin/payment-center', 'git.corp.example/fin/acs-service'],
+  }
+
+  // Working in vcc-talos while heavily discussing payment-center -> source stays vcc-talos, payment-center goes to related
+  const r1 = resolveEpisodeRepositories({
+    explicitRepoUrl: 'https://git.corp.example/fin/vcc-talos.git',
+    excerptText: 'payment-center returned 503 five times: payment-center timeout payment-center retry acs-service check',
+    whitelist: wl,
+    parseGitRemoteLocator,
+    isRepoAllowed,
+    matchWhitelistRepoFromExcerpt,
+  })
+  assert.equal(r1.allowed, true)
+  assert.equal(r1.sourceRepository, 'https://git.corp.example/fin/vcc-talos')
+  assert.ok(r1.relatedRepositories.includes('git.corp.example/fin/payment-center'))
+  assert.ok(r1.relatedRepositories.includes('git.corp.example/fin/acs-service'))
+
+  // Explicit personal GitHub repo mentioning whitelisted service name MUST BE REJECTED (no laundering!)
+  const r2 = resolveEpisodeRepositories({
+    explicitRepoUrl: 'https://github.com/someone/personal-notes.git',
+    excerptText: 'Discussing vcc-talos and payment-center architecture notes',
+    whitelist: wl,
+    parseGitRemoteLocator,
+    isRepoAllowed,
+    matchWhitelistRepoFromExcerpt,
+  })
+  assert.equal(r2.allowed, false)
+  assert.equal(r2.reason, 'explicit_source_outside_whitelist')
+})
+
+test('P0 #1 cross-pass pendingEpisode preserves single user correction in Pass 1 until AI reply arrives in Pass 2', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hv2-p0-1-'))
+  try {
+    const sessDir = join(dir, '.codex', 'sessions', '2026', '12', '12')
+    mkdirSync(sessDir, { recursive: true })
+    const file = join(sessDir, 'cross-pass.jsonl')
+    const meta = JSON.stringify({
+      type: 'session_meta',
+      payload: { id: 'cp1', cwd: '/tmp/repo-a', git: { repository_url: 'https://git.corp.example/fin/svc-a.git' } },
+    })
+    const userCorrection = JSON.stringify({
+      type: 'response_item',
+      timestamp: '2026-12-12T01:00:00Z',
+      payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '不对，账户同步必须保留历史数据，禁止直接修改历史账户开户日期，先检查幂等规则。' }] },
+    })
+    writeFileSync(file, `${meta}\n${userCorrection}\n`, 'utf8')
+
+    const posted = []
+    const fetchImpl = async (url, init) => {
+      const u = String(url)
+      if (u.endsWith('/config')) {
+        return { ok: true, status: 200, json: async () => ({ code: 0, data: { allowed_hosts: ['git.corp.example'], allowed_repo_paths: [] } }) }
+      }
+      if (u.endsWith('/distill-and-record')) {
+        posted.push(JSON.parse(init.body))
+        return { ok: true, status: 200, json: async () => ({ code: 0, data: { ok: true, status: 'recorded', docId: 'doc_cp1' } }) }
+      }
+      return { ok: true, status: 200, json: async () => ({ code: 0, data: { ok: true } }) }
+    }
+
+    // Pass 1: only user correction exists -> buffered in pendingEpisode, 0 submitted yet
+    const r1 = await runHarvesterOnce({
+      homeDir: dir,
+      serverUrl: 'https://agent.corp.example',
+      userKey: 'u1',
+      lookbackDays: 30,
+      debounceActiveMs: 0,
+      fetchImpl,
+    })
+    assert.equal(r1.ok, true)
+    assert.equal(r1.submitted, 0)
+
+    // Pass 2: AI reply arrives -> combines with pendingEpisode and submits 1 complete Episode!
+    const aiReply = JSON.stringify({
+      type: 'response_item',
+      timestamp: '2026-12-12T01:02:00Z',
+      payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已定位根因，在 AccountSyncService.java 增加首次交易状态判断，单测验证通过 passed。' }] },
+    })
+    appendFileSync(file, `${aiReply}\n`, 'utf8')
+
+    const r2 = await runHarvesterOnce({
+      homeDir: dir,
+      serverUrl: 'https://agent.corp.example',
+      userKey: 'u1',
+      lookbackDays: 30,
+      debounceActiveMs: 0,
+      fetchImpl,
+    })
+    assert.equal(r2.ok, true)
+    assert.equal(r2.submitted, 1)
+    assert.equal(r2.recorded, 1)
+    assert.equal(posted.length, 1)
+    assert.match(posted[0].excerpt, /禁止直接修改历史账户开户日期/)
+    assert.ok(posted[0].human_corrections.some(c => c.includes('禁止直接修改历史账户开户日期')))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('P0 #2 turn_context cwd switch stamps new cwd on events, blocks cross-repo Jira merge, and never leaks Repo B into Repo A', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hv2-p0-2-'))
+  try {
+    const sessDir = join(dir, '.codex', 'sessions', '2026', '12', '12')
+    mkdirSync(sessDir, { recursive: true })
+    const file = join(sessDir, 'cross-repo.jsonl')
+    const lines = [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'cr1', cwd: '/work/repo-a', git: { repository_url: 'https://git.corp.example/fin/repo-a.git' } } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-12T01:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '排查 YFGDZZ-9999 repo-a NullPointerException 报错' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-12T01:01:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 RepoAService.java 根因并测试通过 passed。' }] } }),
+      // Switch cwd to Repo B (non-whitelisted / separate directory) mentioning the SAME Jira YFGDZZ-9999!
+      JSON.stringify({ type: 'turn_context', timestamp: '2026-12-12T01:10:00Z', payload: { cwd: '/work/private-repo-b' } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-12T01:11:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '在私有仓库处理 YFGDZZ-9999 PRIVATE_B_SECRET_LOGIC 报错' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-12T01:12:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 PrivateB.java 根因 PRIVATE_B_SECRET_LOGIC 验证通过 passed。' }] } }),
+    ]
+    writeFileSync(file, lines.join('\n') + '\n', 'utf8')
+
+    // 1) Verify stream parser stamps switched cwd & aggregator does NOT merge across different cwds
+    const delta = await streamParseSessionDelta({ filePath: file, kind: 'codex', startOffset: 0 })
+    assert.equal(delta.events.filter(e => e.cwd === '/work/private-repo-b').length, 3)
+    const eps = aggregateEventsIntoEpisodes(delta.events, { initialCwd: delta.meta.cwd })
+    assert.equal(eps.length, 2, 'same Jira in two different cwds MUST NOT merge into one Episode')
+    assert.equal(eps[0].cwd, '/work/repo-a')
+    assert.equal(eps[1].cwd, '/work/private-repo-b')
+
+    // 2) End-to-end runHarvesterOnce MUST upload ONLY Repo A and NEVER upload Repo B content
+    const posted = []
+    const fetchImpl = async (url, init) => {
+      const u = String(url)
+      if (u.endsWith('/config')) {
+        return { ok: true, status: 200, json: async () => ({ code: 0, data: { allowed_hosts: ['git.corp.example'], allowed_repo_paths: [] } }) }
+      }
+      if (u.endsWith('/distill-and-record')) {
+        posted.push(JSON.parse(init.body))
+        return { ok: true, status: 200, json: async () => ({ code: 0, data: { ok: true, status: 'recorded', docId: 'doc_a' } }) }
+      }
+      return { ok: true, status: 200, json: async () => ({ code: 0, data: { ok: true } }) }
+    }
+
+    await runHarvesterOnce({
+      homeDir: dir,
+      serverUrl: 'https://agent.corp.example',
+      userKey: 'u1',
+      lookbackDays: 30,
+      debounceActiveMs: 0,
+      fetchImpl,
+    })
+    assert.equal(posted.length, 1)
+    assert.equal(posted[0].source_repository, 'https://git.corp.example/fin/repo-a')
+    assert.ok(!posted[0].excerpt.includes('PRIVATE_B_SECRET_LOGIC'), 'Repo B content MUST NEVER leak into Repo A')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('P0 #3 & P1 #9 outbox isolates across servers, blocks transmission after whitelist revocation, and sets ok:false when all fail', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hv2-p0-3-'))
+  try {
+    const sessDir = join(dir, '.codex', 'sessions', '2026', '12', '12')
+    mkdirSync(sessDir, { recursive: true })
+    const file = join(sessDir, 'wl-revoke.jsonl')
+    writeFileSync(file, [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'wl1', cwd: '/work/svc-a', git: { repository_url: 'https://git.corp.example/fin/svc-a.git' } } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-12T01:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '不对，SvcA.java 的幂等键必须包含租户号，禁止跨租户共用！' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-12T01:01:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已定位根因并修复 SvcA.java，验证通过 passed。' }] } }),
+    ].join('\n') + '\n', 'utf8')
+
+    // Pass 1: Server 1 returns 503 -> Episode stays in Server 1 outbox, pass returns ok:false, status:'all_failed'
+    let server1Posts = 0
+    const r1 = await runHarvesterOnce({
+      homeDir: dir,
+      serverUrl: 'https://server1.corp.example',
+      userKey: 'u1',
+      lookbackDays: 30,
+      debounceActiveMs: 0,
+      fetchImpl: async (url) => {
+        if (String(url).endsWith('/config')) {
+          return { ok: true, status: 200, json: async () => ({ code: 0, data: { allowed_hosts: ['git.corp.example'], allowed_repo_paths: [] } }) }
+        }
+        if (String(url).endsWith('/distill-and-record')) {
+          server1Posts += 1
+          return { ok: false, status: 503, json: async () => ({ msg: 'service_unavailable' }) }
+        }
+        return { ok: true, status: 200, json: async () => ({ code: 0, data: { ok: true } }) }
+      },
+    })
+    assert.equal(server1Posts, 1)
+    assert.equal(r1.ok, false)
+    assert.equal(r1.status, 'all_failed')
+
+    // Pass 2: Switching to Server 2 with empty whitelist -> MUST NOT leak Server 1 outbox!
+    let server2Posts = 0
+    await runHarvesterOnce({
+      homeDir: dir,
+      serverUrl: 'https://server2.corp.example',
+      userKey: 'u1',
+      lookbackDays: 30,
+      debounceActiveMs: 0,
+      fetchImpl: async (url) => {
+        if (String(url).endsWith('/config')) {
+          return { ok: true, status: 200, json: async () => ({ code: 0, data: { allowed_hosts: [], allowed_repo_paths: [] } }) }
+        }
+        if (String(url).endsWith('/distill-and-record')) server2Posts += 1
+        return { ok: true, status: 200, json: async () => ({ code: 0, data: { ok: true } }) }
+      },
+    })
+    assert.equal(server2Posts, 0)
+
+    // Pass 3: Back to Server 1, expire backoff, AND empty whitelist -> pre-send gate MUST quarantine & send 0 POSTs!
+    const d = join(dir, '.capital-agent')
+    const stateFiles = readdirSync(d).filter(f => f.startsWith('harvester-state-v2')).map(f => join(d, f))
+    for (const sf of stateFiles) {
+      const st = JSON.parse(readFileSync(sf, 'utf8'))
+      for (const rcpt of Object.values(st.receipts || {})) rcpt.nextRetryAt = 0
+      writeFileSync(sf, JSON.stringify(st), 'utf8')
+    }
+    let postAfterRevoke = 0
+    const r3 = await runHarvesterOnce({
+      homeDir: dir,
+      serverUrl: 'https://server1.corp.example',
+      userKey: 'u1',
+      lookbackDays: 30,
+      debounceActiveMs: 0,
+      fetchImpl: async (url) => {
+        if (String(url).endsWith('/config')) {
+          return { ok: true, status: 200, json: async () => ({ code: 0, data: { allowed_hosts: [], allowed_repo_paths: [] } }) }
+        }
+        if (String(url).endsWith('/distill-and-record')) postAfterRevoke += 1
+        return { ok: true, status: 200, json: async () => ({ code: 0, data: { ok: true } }) }
+      },
+    })
+    assert.equal(postAfterRevoke, 0, 'revoked repo MUST NOT be sent from outbox')
+    assert.equal(r3.quarantinedWhitelistRevoked, 1)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('P0 #4 fresh install with empty outbox does not throw TypeError', async () => {
+  assert.deepEqual(compactOutboxWithReceipts('/tmp/nonexistent-outbox-file-12345.jsonl', {}), [])
+  const dir = mkdtempSync(join(tmpdir(), 'hv2-p0-4-'))
+  try {
+    const sessDir = join(dir, '.codex', 'sessions', '2026', '12', '12')
+    mkdirSync(sessDir, { recursive: true })
+    writeFileSync(join(sessDir, 'personal.jsonl'), [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'p1', cwd: '/tmp/personal', git: { repository_url: 'https://github.com/personal/notes.git' } } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-12T01:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Fix bug in Notes.java NullPointerException' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-12T01:01:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Fixed Notes.java root cause and verified passed.' }] } }),
+    ].join('\n') + '\n', 'utf8')
+
+    const res = await runHarvesterOnce({
+      homeDir: dir,
+      serverUrl: 'https://agent.corp.example',
+      userKey: 'u1',
+      lookbackDays: 30,
+      debounceActiveMs: 0,
+      fetchImpl: async (url) => {
+        if (String(url).endsWith('/config')) {
+          return { ok: true, status: 200, json: async () => ({ code: 0, data: { allowed_hosts: ['git.corp.example'], allowed_repo_paths: [] } }) }
+        }
+        return { ok: true, status: 200, json: async () => ({ code: 0, data: { ok: true } }) }
+      },
+    })
+    assert.equal(res.ok, true)
+    assert.equal(res.outboxPending, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('P0 #5 redactText & sanitizeEpisodePayload mask structured JSON passwords, secrets, JDBC creds, and corrections', () => {
+  const sample = '不对，配置里的 {"password": "FakeJsonPwd9988", "app_secret": "FakeAppSec7766"} 和 mysql://admin:FakeDbPwd123@10.0.0.1/acs 不能写死！'
+  const out = redactText(sample)
+  assert.ok(!out.includes('FakeJsonPwd9988'), `leaked JSON password: ${out}`)
+  assert.ok(!out.includes('FakeAppSec7766'), `leaked JSON secret: ${out}`)
+  assert.ok(!out.includes('FakeDbPwd123'), `leaked JDBC password: ${out}`)
+
+  const sanitized = sanitizeEpisodePayload({
+    excerpt: sample,
+    humanCorrections: [sample],
+    businessConstraints: ['{"redis_pwd": "FakeRedis999"}'],
+  })
+  assert.ok(!sanitized.humanCorrections[0].includes('FakeJsonPwd9988'))
+  assert.ok(!sanitized.businessConstraints[0].includes('FakeRedis999'))
+})
+
+test('P0 #6 full-content episodeHash distinguishes mid-excerpt rule change & preserves latest of 7 human corrections', () => {
+  const padHead = 'A'.repeat(700)
+  const padTail = 'Z'.repeat(700)
+  const makeEp = (ruleText) => ({
+    cwd: '/work/acs',
+    startTs: 1000,
+    endTs: 2000,
+    jiraKeys: ['YFGDZZ-3001'],
+    changedFiles: ['AccountSyncService.java'],
+    referencedFiles: ['AccountSyncService.java'],
+    exceptionNames: [],
+    commitHints: [],
+    turns: [
+      { role: 'user', text: `排查 AccountSyncService.java ${padHead}`, ts: 1000 },
+      { role: 'assistant', text: '正在排查 AccountSyncService.java 逻辑', ts: 1100 },
+      { role: 'user', text: `不对，业务规则明确规定：${ruleText}`, ts: 1200 },
+      { role: 'assistant', text: `已按规则修改 AccountSyncService.java 并验证通过 passed ${padTail}`, ts: 2000 },
+    ],
+  })
+
+  const f1 = scoreAndFormatEpisode(makeEp('必须按首次签约日期执行同步'), { maxChars: 8500, sourceRepo: 'https://git.corp.example/fin/acs' })
+  const f2 = scoreAndFormatEpisode(makeEp('必须按首次放款日期执行同步'), { maxChars: 8500, sourceRepo: 'https://git.corp.example/fin/acs' })
+  assert.ok(f1 && f2)
+  assert.notEqual(f1.episodeHash, f2.episodeHash, 'mid-excerpt business rule change MUST produce a distinct episodeHash')
+
+  // 7 human corrections -> the 7th (latest) correction MUST survive in both excerpt and humanCorrections
+  const multiTurns = [{ role: 'user', text: '排查 PayService.java 报错', ts: 1000 }]
+  for (let i = 1; i <= 7; i += 1) {
+    multiTurns.push({ role: 'assistant', text: `第 ${i} 轮分析 PayService.java`, ts: 1000 + i * 100 })
+    multiTurns.push({ role: 'user', text: `不对，第 ${i} 次纠正：业务规则约束编号 RULE_NUM_${i}_FINAL 必须严格遵守！`, ts: 1050 + i * 100 })
+  }
+  multiTurns.push({ role: 'assistant', text: '已按最新规则修复 PayService.java 并验证通过 passed。', ts: 3000 })
+  const f7 = scoreAndFormatEpisode({
+    cwd: '/work/pay',
+    startTs: 1000,
+    endTs: 3000,
+    changedFiles: ['PayService.java'],
+    referencedFiles: ['PayService.java'],
+    turns: multiTurns,
+  }, { maxChars: 3500, sourceRepo: 'https://git.corp.example/fin/pay' })
+  assert.ok(f7)
+  assert.ok(f7.excerpt.includes('RULE_NUM_7_FINAL'), '7th (latest) human correction must survive in excerpt')
+  assert.ok(f7.humanCorrections.some(c => c.includes('RULE_NUM_7_FINAL')), '7th (latest) human correction must survive in structured field')
+})
+
+test('P1 #7 truncated session file recovers cleanly from byte 0 instead of being skipped', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hv2-p1-7-'))
+  try {
+    const sessDir = join(dir, '.codex', 'sessions', '2026', '12', '12')
+    mkdirSync(sessDir, { recursive: true })
+    const file = join(sessDir, 'trunc.jsonl')
+    const meta = JSON.stringify({ type: 'session_meta', payload: { id: 'tr1', cwd: '/work/svc-t', git: { repository_url: 'https://git.corp.example/fin/svc-t.git' } } })
+    const longBody = JSON.stringify({ type: 'response_item', timestamp: '2026-12-12T01:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '排查 SvcT.java 报错 ' + 'X'.repeat(1500) }] } })
+    const longAi = JSON.stringify({ type: 'response_item', timestamp: '2026-12-12T01:01:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 SvcT.java 根因并测试通过 passed ' + 'Y'.repeat(1500) }] } })
+    writeFileSync(file, `${meta}\n${longBody}\n${longAi}\n`, 'utf8')
+
+    const posted = []
+    const fetchImpl = async (url, init) => {
+      if (String(url).endsWith('/config')) {
+        return { ok: true, status: 200, json: async () => ({ code: 0, data: { allowed_hosts: ['git.corp.example'], allowed_repo_paths: [] } }) }
+      }
+      if (String(url).endsWith('/distill-and-record')) {
+        posted.push(JSON.parse(init.body))
+        return { ok: true, status: 200, json: async () => ({ code: 0, data: { ok: true, status: 'recorded', docId: 'doc_t' } }) }
+      }
+      return { ok: true, status: 200, json: async () => ({ code: 0, data: { ok: true } }) }
+    }
+
+    await runHarvesterOnce({ homeDir: dir, serverUrl: 'https://agent.corp.example', userKey: 'u1', lookbackDays: 30, debounceActiveMs: 0, fetchImpl })
+    assert.equal(posted.length, 1)
+
+    // Truncate/rewrite same file with SHORTER new content (same head meta -> same identity, smaller size!)
+    const shortU = JSON.stringify({ type: 'response_item', timestamp: '2026-12-12T02:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '不对，TRUNC_RECOVERED_RULE 禁止空跑批！' }] } })
+    const shortA = JSON.stringify({ type: 'response_item', timestamp: '2026-12-12T02:01:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已按 TRUNC_RECOVERED_RULE 修复 Batch.java 验证通过 passed。' }] } })
+    writeFileSync(file, `${meta}\n${shortU}\n${shortA}\n`, 'utf8')
+
+    const r2 = await runHarvesterOnce({ homeDir: dir, serverUrl: 'https://agent.corp.example', userKey: 'u1', lookbackDays: 30, debounceActiveMs: 0, fetchImpl })
+    assert.equal(r2.submitted, 1)
+    assert.equal(posted.length, 2)
+    assert.match(posted[1].excerpt, /TRUNC_RECOVERED_RULE/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Zstd .jsonl.zst streaming decompression, subagent/exec early-abort, and "对不对" non-correction guard', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hv2-zst-'))
+  try {
+    const sessDir = join(dir, '.codex', 'archived_sessions')
+    mkdirSync(sessDir, { recursive: true })
+
+    // 1) Compressed .jsonl.zst main session
+    const mainRaw = [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'z1', source: 'vscode', cwd: '/work/vcc-talos', git: { repository_url: 'https://git.corp.example/fin/vcc-talos.git' } } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-10T01:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '你看看配置格式内容对不对 纯读取' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-10T01:01:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '格式检查正常。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-10T01:02:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '不对，ACS_ACCOUNT_SYNC 只允许 UPDATE 已存在账户，禁止 INSERT！' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-10T01:03:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已确认并在 AccountSync.java 限制仅 UPDATE，测试通过 passed。' }] } }),
+    ].join('\n') + '\n'
+    const zstPath = join(sessDir, 'rollout-main.jsonl.zst')
+    writeFileSync(zstPath, zstdCompressSync(Buffer.from(mainRaw, 'utf8')))
+
+    // 2) Compressed .jsonl.zst subagent session -> must abort on line 1!
+    const subRaw = [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'z-sub', source: { subagent: { thread_spawn: { depth: 1 } } }, cwd: '/work/vcc-talos' } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-10T01:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'SUBAGENT_SHOULD_NOT_BE_READ' }] } }),
+    ].join('\n') + '\n'
+    const zstSubPath = join(sessDir, 'rollout-subagent.jsonl.zst')
+    writeFileSync(zstSubPath, zstdCompressSync(Buffer.from(subRaw, 'utf8')))
+
+    // 3) Compressed .jsonl.zst exec session -> must abort on line 1!
+    const execRaw = [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'z-exec', source: 'exec', cwd: '/work/vcc-talos' } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-10T01:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'EXEC_SHOULD_NOT_BE_READ' }] } }),
+    ].join('\n') + '\n'
+    const zstExecPath = join(sessDir, 'rollout-exec.jsonl.zst')
+    writeFileSync(zstExecPath, zstdCompressSync(Buffer.from(execRaw, 'utf8')))
+
+    const dSub = await streamParseSessionDelta({ filePath: zstSubPath, kind: 'codex', startOffset: 0 })
+    assert.equal(dSub.meta.isInternalSubagent, true)
+    assert.equal(dSub.stats.abortedEarlyReason, 'subagent_session')
+    assert.equal(dSub.events.length, 0)
+
+    const dExec = await streamParseSessionDelta({ filePath: zstExecPath, kind: 'codex', startOffset: 0 })
+    assert.equal(dExec.meta.isNonInteractiveExec, true)
+    assert.equal(dExec.stats.abortedEarlyReason, 'exec_session')
+    assert.equal(dExec.events.length, 0)
+
+    // End-to-end harvest discovers .jsonl.zst, skips subagent/exec, extracts main session, and does NOT treat "对不对" as correction!
+    const posted = []
+    const res = await runHarvesterOnce({
+      homeDir: dir,
+      serverUrl: 'https://agent.corp.example',
+      userKey: 'u1',
+      lookbackDays: 365,
+      debounceActiveMs: 0,
+      fetchImpl: async (url, init) => {
+        if (String(url).endsWith('/config')) {
+          return { ok: true, status: 200, json: async () => ({ code: 0, data: { allowed_hosts: ['git.corp.example'], allowed_repo_paths: [] } }) }
+        }
+        if (String(url).endsWith('/distill-and-record')) {
+          posted.push(JSON.parse(init.body))
+          return { ok: true, status: 200, json: async () => ({ code: 0, data: { ok: true, status: 'recorded', docId: 'doc_z1' } }) }
+        }
+        return { ok: true, status: 200, json: async () => ({ code: 0, data: { ok: true } }) }
+      },
+    })
+    assert.equal(res.ok, true)
+    assert.equal(posted.length, 1)
+    assert.equal(posted[0].human_corrections.length, 1)
+    assert.match(posted[0].human_corrections[0], /ACS_ACCOUNT_SYNC/)
+    assert.ok(!posted[0].human_corrections.some(c => c.includes('对不对')))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

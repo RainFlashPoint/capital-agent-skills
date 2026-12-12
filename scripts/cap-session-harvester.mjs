@@ -19,15 +19,30 @@
 
 import { createHash } from 'node:crypto'
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir, hostname, platform } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { readClientConfig } from './client-delivery.mjs'
+import {
+  HARVESTER_V2_VERSION,
+  aggregateEventsIncremental,
+  aggregateEventsIntoEpisodes,
+  appendOutboxEpisode,
+  compactOutboxWithReceipts,
+  computeFileIdentity,
+  computeOutboxScopeKey,
+  loadPendingOutboxEpisodes,
+  loadV2State,
+  resolveEpisodeRepositories,
+  sanitizeEpisodePayload,
+  saveV2StateAtomic,
+  scoreAndFormatEpisode,
+  streamParseSessionDelta,
+} from './harvester-stream-v2.mjs'
 
 const PUBLIC_GIT_HOSTS = new Set(['github.com', 'gitlab.com', 'gitee.com', 'bitbucket.org'])
 const ENGINEERING_SIGNAL_RE = /(?:\.(?:java|kt|scala|go|py|ts|tsx|js|mjs|cjs|rs|cpp|sql|xml|ya?ml|sh)\b|Exception|Error:|Traceback|stack\s*trace|git\s+(?:diff|commit|status|log)|npm\s+test|mvn\s+|pytest|node\s+--test|根因|修复|报错|异常|堆栈|排查|避坑|回滚|接口|数据库|并发|事务|死循环|空指针|业务口径|状态机|幂等|对账|契约|上游|下游)/i
-const MAX_SESSION_FILE_BYTES = 32 * 1024 * 1024
 const MAX_LOG_BYTES = 1024 * 1024
 const DAEMON_LABEL = 'com.capital-agent.session-harvester'
 const LEGACY_DAEMON_LABEL = 'com.capital-agent.offline-experience'
@@ -218,11 +233,11 @@ function walkJsonlFiles(rootDir, { maxFiles = 250, maxDepth = 5, minMtimeMs = 0 
       const full = join(dir, ent.name)
       if (ent.isDirectory()) {
         walk(full, depth + 1)
-      } else if (ent.isFile() && ent.name.endsWith('.jsonl')) {
+      } else if (ent.isFile() && (ent.name.endsWith('.jsonl') || ent.name.endsWith('.jsonl.zst'))) {
         try {
           const st = statSync(full)
-          if (st.size > 200 && st.size <= MAX_SESSION_FILE_BYTES && st.mtimeMs >= minMtimeMs) {
-            out.push({ path: full, mtimeMs: st.mtimeMs, size: st.size })
+          if (st.size > 100 && st.mtimeMs >= minMtimeMs) {
+            out.push({ path: full, mtimeMs: st.mtimeMs, size: st.size, compressed: ent.name.endsWith('.jsonl.zst') })
           }
         } catch {}
       }
@@ -460,6 +475,126 @@ function cleanEnvValue(value = '') {
   return String(value || '').trim().replace(/^(['"])(.*)\1$/, '$2').trim()
 }
 
+export async function dryRunHarvestFiles(filePaths = [], {
+  whitelist = {},
+  homeDir = homedir(),
+  maxChars = 8500,
+  sampleLimit = 10,
+} = {}) {
+  const gitCache = new Map()
+  const workspaceCache = new Map()
+  const results = []
+  let peakRssMb = Math.round(process.memoryUsage().rss / 1048576)
+
+  for (const filePath of Array.isArray(filePaths) ? filePaths : []) {
+    const started = Date.now()
+    const kind = String(filePath).includes('.claude') ? 'claude' : 'codex'
+    const idInfo = computeFileIdentity(filePath)
+    const delta = await streamParseSessionDelta({ filePath, kind, startOffset: 0 })
+    peakRssMb = Math.max(peakRssMb, Math.round(process.memoryUsage().rss / 1048576))
+
+    const rawEpisodes = aggregateEventsIntoEpisodes(delta.events, { initialCwd: delta.meta.cwd })
+    const cwdGit = delta.meta.cwd && !isBareProtectedMacDir(delta.meta.cwd, homeDir)
+      ? inspectGitRepo(delta.meta.cwd, gitCache)
+      : null
+    const subRepos = delta.meta.cwd && !isBareProtectedMacDir(delta.meta.cwd, homeDir)
+      ? listWorkspaceWhitelistedRepos(delta.meta.cwd, whitelist, gitCache, workspaceCache)
+      : []
+    const subUrls = subRepos.map(s => s?.gitInfo?.origin).filter(Boolean)
+
+    const acceptedEpisodes = []
+    let skippedLowValue = 0
+    let skippedOutsideWhitelist = 0
+    const repoBreakdown = {}
+    const humanCorrectionSamples = []
+
+    for (const ep of rawEpisodes) {
+      const epCwdChanged = Boolean(ep.cwd && delta.meta.cwd && ep.cwd !== delta.meta.cwd)
+      const epCwdGit = ep.cwd && ep.cwd !== delta.meta.cwd && !isBareProtectedMacDir(ep.cwd, homeDir)
+        ? inspectGitRepo(ep.cwd, gitCache)
+        : (epCwdChanged ? null : cwdGit)
+      const rawTextForRepo = ep.turns.map(t => t.text).join('\n').slice(0, 6000)
+      const repoRes = resolveEpisodeRepositories({
+        explicitRepoUrl: delta.meta.repoUrl,
+        cwdRepoUrl: epCwdGit?.origin || '',
+        cwdChangedFromSession: epCwdChanged,
+        cwdSubrepoUrls: epCwdChanged ? [] : subUrls,
+        excerptText: rawTextForRepo,
+        whitelist,
+        parseGitRemoteLocator,
+        isRepoAllowed,
+        matchWhitelistRepoFromExcerpt,
+      })
+      if (!repoRes.allowed) {
+        skippedOutsideWhitelist += 1
+        continue
+      }
+      const formatted = scoreAndFormatEpisode(ep, {
+        maxChars,
+        sourceRepo: repoRes.sourceRepository,
+        relatedRepos: repoRes.relatedRepositories,
+      })
+      if (!formatted) {
+        skippedLowValue += 1
+        continue
+      }
+      acceptedEpisodes.push(formatted)
+      repoBreakdown[formatted.sourceRepository] = (repoBreakdown[formatted.sourceRepository] || 0) + 1
+      for (const hc of formatted.humanCorrections || []) {
+        if (humanCorrectionSamples.length < sampleLimit) {
+          humanCorrectionSamples.push({
+            episodeId: formatted.episodeId,
+            sourceRepository: formatted.sourceRepository,
+            relatedRepositories: formatted.relatedRepositories,
+            valueScore: formatted.valueScore,
+            correction: hc.slice(0, 220),
+          })
+        }
+      }
+    }
+
+    peakRssMb = Math.max(peakRssMb, Math.round(process.memoryUsage().rss / 1048576))
+    results.push({
+      filePath,
+      fileSizeMb: Number((idInfo.size / 1048576).toFixed(2)),
+      fileIdentity: idInfo.identity,
+      elapsedMs: Date.now() - started,
+      peakRssMb,
+      meta: {
+        sessionId: delta.meta.sessionId,
+        cwd: delta.meta.cwd,
+        repoUrl: delta.meta.repoUrl,
+        branch: delta.meta.branch,
+        isInternalSubagent: delta.meta.isInternalSubagent,
+      },
+      streamStats: delta.stats,
+      rawEpisodesCount: rawEpisodes.length,
+      acceptedEpisodesCount: acceptedEpisodes.length,
+      skippedLowValue,
+      skippedOutsideWhitelist,
+      repoBreakdown,
+      topEpisodes: acceptedEpisodes
+        .sort((a, b) => b.valueScore - a.valueScore)
+        .slice(0, 5)
+        .map(e => ({
+          episodeId: e.episodeId,
+          valueScore: e.valueScore,
+          scoreReasons: e.scoreReasons,
+          turnCount: e.turnCount,
+          sourceRepository: e.sourceRepository,
+          relatedRepositories: e.relatedRepositories,
+          jiraKeys: e.jiraKeys,
+          changedFiles: e.changedFiles.slice(0, 6),
+          humanCorrectionsCount: e.humanCorrections.length,
+          businessConstraintsCount: e.businessConstraints.length,
+          excerptPreview: e.excerpt.slice(0, 280),
+        })),
+      humanCorrectionSamples,
+    })
+  }
+  return { ok: true, dryRun: true, peakRssMb, files: results }
+}
+
 export async function runHarvesterOnce({
   homeDir = homedir(),
   serverUrl = '',
@@ -505,12 +640,18 @@ export async function runHarvesterOnce({
 
   const stateFile = join(homeDir, '.capital-agent', 'harvester-state.json')
   const state = loadState(stateFile)
+  // Scope v2 state & durable outbox per (serverUrl, userKey) so switching servers or accounts
+  // can NEVER leak or cross-deliver queued episodes!
+  const scopeKey = computeOutboxScopeKey(resolvedServer, resolvedKey)
+  const v2StateFile = join(homeDir, '.capital-agent', `harvester-state-v2-${scopeKey}.json`)
+  const outboxFile = join(homeDir, '.capital-agent', `harvester-outbox-${scopeKey}.jsonl`)
+  const v2State = loadV2State(v2StateFile)
   const minMtimeMs = Date.now() - Math.max(1, lookbackDays) * 86_400_000
 
   const sources = [
-    ...walkJsonlFiles(join(homeDir, '.codex', 'sessions'), { maxFiles: 800, minMtimeMs }).map(f => ({ ...f, kind: 'codex' })),
-    ...walkJsonlFiles(join(homeDir, '.codex', 'archived_sessions'), { maxFiles: 400, minMtimeMs }).map(f => ({ ...f, kind: 'codex' })),
-    ...walkJsonlFiles(join(homeDir, '.claude', 'projects'), { maxFiles: 400, minMtimeMs }).map(f => ({ ...f, kind: 'claude' })),
+    ...walkJsonlFiles(join(homeDir, '.codex', 'sessions'), { maxFiles: 6000, minMtimeMs }).map(f => ({ ...f, kind: 'codex' })),
+    ...walkJsonlFiles(join(homeDir, '.codex', 'archived_sessions'), { maxFiles: 6000, minMtimeMs }).map(f => ({ ...f, kind: 'codex' })),
+    ...walkJsonlFiles(join(homeDir, '.claude', 'projects'), { maxFiles: 1000, minMtimeMs }).map(f => ({ ...f, kind: 'claude' })),
   ].sort((a, b) => b.mtimeMs - a.mtimeMs)
 
   const totalSources = sources.length
@@ -519,14 +660,17 @@ export async function runHarvesterOnce({
     stage: 'scanning',
     current: 0,
     total: totalSources,
-    message: totalSources > 0 ? `发现近 ${lookbackDays} 天共 ${totalSources} 个本地会话，开始扫描...` : `近 ${lookbackDays} 天暂无本地会话文件`,
+    message: totalSources > 0 ? `发现近 ${lookbackDays} 天共 ${totalSources} 个本地会话，开始流式增量解析...` : `近 ${lookbackDays} 天暂无本地会话文件`,
   })
 
   const gitCache = new Map()
   const workspaceCache = new Map()
   const summary = {
     ok: true,
+    harvesterVersion: HARVESTER_V2_VERSION,
     scanned: 0,
+    episodesExtracted: 0,
+    outboxPending: 0,
     submitted: 0,
     recorded: 0,
     queuedAsync: 0,
@@ -546,11 +690,12 @@ export async function runHarvesterOnce({
   const computeScanPercent = () => {
     const fileRatio = totalSources > 0 ? processedSources / totalSources : 1
     const submitRatio = maxPerPass > 0 ? summary.submitted / maxPerPass : 0
-    return Math.min(95, Math.max(15, Math.round(15 + Math.max(fileRatio, submitRatio * 0.95) * 80)))
+    return Math.min(95, Math.max(15, Math.round(15 + Math.max(fileRatio * 0.5, submitRatio * 0.95) * 80)))
   }
 
+  // ── Stage A: Stream ONLY new bytes since readOffset -> aggregate Episodes -> append to durable Outbox ──
+  const sessionEpisodeHashesByPath = new Map()
   for (const src of sources) {
-    if (summary.submitted >= maxPerPass) break
     processedSources += 1
     if (typeof onProgress === 'function' && (Date.now() - lastProgressPushAt) >= 1200) {
       lastProgressPushAt = Date.now()
@@ -563,237 +708,346 @@ export async function runHarvesterOnce({
         submitted: summary.submitted,
         recorded: summary.recorded,
         skippedUnchanged: summary.skippedUnchanged,
-        message: `正在本机扫描会话（${processedSources}/${totalSources}）...`,
+        message: `正在流式扫描会话（${processedSources}/${totalSources}）...`,
       })
     }
-    const prev = state.files[src.path]
-    // Re-evaluate once if a session was previously skipped under an older extractor
-    // (v1->v2 middle-turn, v2->v3 parent-workspace, v3->v4 mega-session slicing + excerpt whitelist repo match)
-    const prevVer = Number(prev?.extractorVersion || 1)
-    const needsExtractorUpgrade = Boolean(
-      prev && (
-        (prev.status === 'skipped_low_value' && prevVer < 2)
-        || (['not_git_repo', 'outside_whitelist'].includes(prev.status) && prevVer < EXTRACTOR_VERSION)
-      ),
-    )
-    const prevQueuedNeedsRecheck = Boolean(
-      prev && prev.status === 'queued_async'
-      && (Date.now() - Number(prev.submittedAt || 0)) >= QUEUED_ASYNC_RECHECK_MS
-    )
-    const prevIncomplete = Boolean(prev && (prev.incomplete === true || ['partial_pending', 'partial_error'].includes(prev.status)))
-    if (!forceRescan && !needsExtractorUpgrade && !prevQueuedNeedsRecheck && !prevIncomplete && prev && prev.mtimeMs === src.mtimeMs && prev.size === src.size) {
+
+    let idInfo
+    try {
+      idInfo = computeFileIdentity(src.path)
+    } catch {
+      continue
+    }
+
+    const sessionState = v2State.sessions[idInfo.identity] || null
+    const rawStartOffset = forceRescan ? 0 : Number(sessionState?.readOffset || 0)
+    // Detect file truncation BEFORE checking unchanged skip, so truncated files ALWAYS recover from byte 0
+    const wasTruncated = Boolean(!forceRescan && sessionState && rawStartOffset > idInfo.size)
+    const startOffset = wasTruncated ? 0 : rawStartOffset
+
+    // Skip unchanged files whose byte cursor is already at exact EOF (and not truncated)
+    if (!forceRescan && !wasTruncated && sessionState && startOffset === idInfo.size && sessionState.version >= HARVESTER_V2_VERSION) {
       summary.skippedUnchanged += 1
       continue
     }
-    // Avoid re-distilling single-segment sessions on tiny follow-ups; NEVER treat queued_async as terminal forever
-    if (!forceRescan && !needsExtractorUpgrade && !prevQueuedNeedsRecheck && !prevIncomplete && prev && !prev.segmented && TERMINAL_PROCESSED_STATUSES.includes(prev.status)) {
-      const growth = Math.max(0, src.size - Number(prev.size || 0))
-      const sinceLast = Date.now() - Number(prev.submittedAt || 0)
-      if (growth < SESSION_RESUBMIT_MIN_GROWTH_BYTES || sinceLast < SESSION_RESUBMIT_COOLDOWN_MS) {
-        summary.skippedUnchanged += 1
-        continue
-      }
-    }
-    // Wait until active chat has been idle for debounceActiveMs (default 3m) so we capture complete diagnosis & fix
+    // Debounce actively written files so current turn finishes before slicing
     if (debounceActiveMs > 0 && (Date.now() - src.mtimeMs) < debounceActiveMs) {
       summary.skippedActive += 1
       continue
     }
+
     summary.scanned += 1
-
-    let raw = ''
-    try { raw = readFileSync(src.path, 'utf8') } catch { continue }
-    const parsed = src.kind === 'codex' ? parseCodexSessionJsonl(raw) : parseClaudeSessionJsonl(raw)
-    if (parsed.isInternalSubagent || !parsed.cwd) {
-      summary.skippedNonDev += 1
-      state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: parsed.isInternalSubagent ? 'internal_subagent' : 'no_cwd', extractorVersion: EXTRACTOR_VERSION }
-      continue
-    }
-
-    const segments = splitSessionIntoSegments(parsed.turns)
-    if (segments.length === 0) {
-      summary.skippedNonDev += 1
-      state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: 'no_engineering_signal', extractorVersion: EXTRACTOR_VERSION }
-      continue
-    }
-
-    const isMegaSession = segments.length > 1
-    let fileAnySubmitted = false
-    let fileAnyAllowed = false
-    let fileAnySignal = false
-    let fileInterrupted = false
-    let fileHadError = false
-    let fileAnyQueuedAsync = false
-    let fileLastStatus = ''
-    let fileLastDocId = ''
-    let baseGitInfo = null
-    let baseOriginUrl = String(parsed.repoUrl || '').trim()
-    let baseChecked = false
-
-    for (const seg of segments) {
-      if (summary.submitted >= maxPerPass) {
-        fileInterrupted = true
-        break
-      }
-      const segKey = isMegaSession ? `${src.path}#seg:${seg.index}` : src.path
-      const segPrev = isMegaSession ? state.files[segKey] : prev
-      const segQueuedRecent = Boolean(
-        segPrev && segPrev.status === 'queued_async'
-        && (Date.now() - Number(segPrev.submittedAt || 0)) < QUEUED_ASYNC_RECHECK_MS
-      )
-      if (isMegaSession && !forceRescan && segPrev && segPrev.turnCount === seg.turns.length && (TERMINAL_PROCESSED_STATUSES.includes(segPrev.status) || segQueuedRecent)) {
-        fileAnySignal = true
-        fileAnyAllowed = true
-        if (segQueuedRecent) fileAnyQueuedAsync = true
-        continue
-      }
-      const built = buildEngineeringExcerpt(seg.turns, maxExcerptChars)
-      if (!built) continue
-      fileAnySignal = true
-
-      // Resolve repo identity per segment:
-      // 1) Explicit repo mention in excerpt (handles cross-repo work inside mega-sessions & arbitrary parent dirs with zero disk access)
-      // 2) session_meta.git.repository_url -> inspectGitRepo(cwd) -> 1-level whitelisted child repos
-      let gitInfo = baseGitInfo
-      let originUrl = baseOriginUrl
-      const excerptMatched = matchWhitelistRepoFromExcerpt(built.excerpt, whitelist)
-      if (!originUrl && !baseChecked) {
-        baseChecked = true
-        if (!isBareProtectedMacDir(parsed.cwd, homeDir)) {
-          baseGitInfo = inspectGitRepo(parsed.cwd, gitCache)
-          baseOriginUrl = baseGitInfo?.origin || ''
-          gitInfo = baseGitInfo
-          originUrl = baseOriginUrl
-        }
-      }
-      if (!originUrl && !isBareProtectedMacDir(parsed.cwd, homeDir)) {
-        const subRepos = listWorkspaceWhitelistedRepos(parsed.cwd, whitelist, gitCache, workspaceCache)
-        const matchedSub = matchBestWhitelistedSubrepo(subRepos, built.excerpt)
-        if (matchedSub?.gitInfo?.origin) {
-          gitInfo = matchedSub.gitInfo
-          originUrl = matchedSub.gitInfo.origin
-        }
-      }
-      if (!originUrl && excerptMatched?.canonical) {
-        originUrl = excerptMatched.canonical
-        gitInfo = null
-      } else if (isMegaSession && excerptMatched?.canonical && originUrl) {
-        // In mega-sessions spanning multiple repos, attribute each segment to the specific whitelisted repo discussed in that segment
-        const baseLoc = parseGitRemoteLocator(originUrl)
-        if (!baseLoc || baseLoc.canonical !== excerptMatched.canonical) {
-          originUrl = excerptMatched.canonical
-          gitInfo = null
-        }
-      }
-      if (!originUrl) continue
-
-      const allowed = isRepoAllowed(originUrl, whitelist)
-      if (!allowed.allowed) continue
-      fileAnyAllowed = true
-
-      const segTail = built.excerpt.slice(-500)
-      const sourceHash = createHash('sha256')
-        .update(`v${EXTRACTOR_VERSION}|${parsed.clientType}|${allowed.locator.canonical}|${segKey}|${seg.turns.length}|${built.excerpt.length}|${segTail}`)
-        .digest('hex')
-
-      const projectSlug = allowed.locator.path.split('/').pop() || ''
-      summary.submitted += 1
-      fileAnySubmitted = true
-      lastProgressPushAt = Date.now()
-      await emitProgress({
-        percent: computeScanPercent(),
-        stage: 'distilling',
-        current: processedSources,
-        total: totalSources,
-        scanned: summary.scanned,
-        submitted: summary.submitted,
-        recorded: summary.recorded,
-        skippedUnchanged: summary.skippedUnchanged,
-        message: `正在模型提炼 ${projectSlug || '研发会话'}${isMegaSession ? `（片段 ${seg.index + 1}）` : ''}（第 ${summary.submitted}/${maxPerPass} 条）...`,
+    let delta
+    try {
+      delta = await streamParseSessionDelta({
+        filePath: src.path,
+        kind: src.kind,
+        startOffset,
+        existingMeta: wasTruncated ? null : (sessionState?.meta || null),
       })
-      try {
-        const segOccurred = seg.turns[seg.turns.length - 1]?.ts
-          ? new Date(seg.turns[seg.turns.length - 1].ts).toISOString()
-          : (parsed.occurredAt || new Date(src.mtimeMs).toISOString())
-        const postRes = await fetchImpl(`${resolvedServer}/api/experience/harvester/distill-and-record`, {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            'x-user-key': resolvedKey,
-          },
-          body: JSON.stringify({
-            source_hash: sourceHash,
-            source_kind: 'local_session',
-            client_type: parsed.clientType,
-            repo_url: allowed.locator.canonical,
-            project_key: projectSlug,
-            commit_sha: (gitInfo?.origin === originUrl ? (parsed.commitSha || gitInfo?.head || '') : (parsed.repoUrl === originUrl ? parsed.commitSha : '')) || '',
-            branch: (gitInfo?.origin === originUrl ? (parsed.branch || gitInfo?.branch || '') : '') || '',
-            machine_name: machineName,
-            machine_platform: machinePlatform,
-            excerpt: built.excerpt,
-            changed_files: built.changedFilesHint,
-            occurred_at: segOccurred,
-          }),
-          signal: AbortSignal.timeout(45_000),
-        })
-        const postJson = await postRes.json().catch(() => ({}))
-        const st = String(postJson?.data?.status || '')
-        if (postRes.ok && postJson?.code === 0 && postJson?.data?.ok !== false && st !== 'record_failed') {
-          if (st === 'recorded') summary.recorded += 1
-          else if (st === 'queued_async') {
-            summary.queuedAsync += 1
-            fileAnyQueuedAsync = true
-          } else summary.skippedLowValue += 1
-          fileLastStatus = st || 'done'
-          fileLastDocId = postJson?.data?.docId || fileLastDocId
-          state.files[segKey] = {
-            mtimeMs: src.mtimeMs,
-            size: src.size,
-            turnCount: seg.turns.length,
-            status: st || 'done',
-            docId: postJson?.data?.docId || '',
-            submittedAt: Date.now(),
-            extractorVersion: EXTRACTOR_VERSION,
-          }
-        } else {
-          fileHadError = true
-          summary.errors += 1
-          summary.lastError = String(postJson?.data?.reason || postJson?.msg || `http_${postRes.status}`).slice(0, 140)
-        }
-      } catch (err) {
-        fileHadError = true
-        summary.errors += 1
-        summary.lastError = String(err?.message || err || 'fetch_error').slice(0, 140)
-      }
+    } catch {
+      continue
     }
 
-    if (!fileAnySignal) {
-      if (!fileInterrupted) {
-        summary.skippedNonDev += 1
-        state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: 'no_engineering_signal', extractorVersion: EXTRACTOR_VERSION }
+    if (delta.meta.isInternalSubagent || delta.meta.isNonInteractiveExec || !delta.meta.cwd) {
+      summary.skippedNonDev += 1
+      v2State.sessions[idInfo.identity] = {
+        filePath: src.path,
+        readOffset: delta.nextReadOffset,
+        size: idInfo.size,
+        mtimeMs: idInfo.mtimeMs,
+        meta: delta.meta,
+        pendingEpisode: null,
+        version: HARVESTER_V2_VERSION,
+        updatedAt: Date.now(),
       }
-    } else if (!fileAnyAllowed) {
-      if (!fileInterrupted) {
-        summary.skippedOutsideWhitelist += 1
-        state.files[src.path] = { mtimeMs: src.mtimeMs, size: src.size, status: baseOriginUrl ? 'outside_whitelist' : 'not_git_repo', extractorVersion: EXTRACTOR_VERSION }
-      }
-    } else if (isMegaSession) {
-      const incomplete = Boolean(fileInterrupted || fileHadError || fileAnyQueuedAsync)
       state.files[src.path] = {
         mtimeMs: src.mtimeMs,
         size: src.size,
-        segmented: true,
-        incomplete,
-        status: fileHadError
-          ? 'partial_error'
-          : (fileInterrupted ? 'partial_pending' : (fileAnyQueuedAsync ? 'queued_async' : (fileLastStatus || (fileAnySubmitted ? 'done' : (prev?.status || 'done'))))),
-        docId: fileLastDocId || prev?.docId || '',
-        submittedAt: Date.now(),
-        extractorVersion: EXTRACTOR_VERSION,
+        readOffset: delta.nextReadOffset,
+        status: delta.meta.isInternalSubagent ? 'internal_subagent' : (delta.meta.isNonInteractiveExec ? 'non_interactive_exec' : 'no_cwd'),
+        extractorVersion: HARVESTER_V2_VERSION,
+      }
+      continue
+    }
+
+    // Hydrate cross-pass pendingEpisode so a 1-turn human correction in Pass 1 + AI reply in Pass 2
+    // seamlessly merge into one complete Episode instead of being silently dropped!
+    const agg = aggregateEventsIncremental(delta.events, {
+      initialCwd: delta.meta.currentCwd || delta.meta.cwd,
+      initialPendingEpisode: (forceRescan || wasTruncated) ? null : (sessionState?.pendingEpisode || null),
+    })
+    const rawEpisodes = agg.episodes
+    const cwdGit = !isBareProtectedMacDir(delta.meta.cwd, homeDir)
+      ? inspectGitRepo(delta.meta.cwd, gitCache)
+      : null
+    const subRepos = !isBareProtectedMacDir(delta.meta.cwd, homeDir)
+      ? listWorkspaceWhitelistedRepos(delta.meta.cwd, whitelist, gitCache, workspaceCache)
+      : []
+    const subUrls = subRepos.map(s => s?.gitInfo?.origin).filter(Boolean)
+
+    let fileExtracted = 0
+    let fileOutsideWhitelist = 0
+    const fileHashes = []
+
+    for (const ep of rawEpisodes) {
+      const epCwdChanged = Boolean(ep.cwd && delta.meta.cwd && ep.cwd !== delta.meta.cwd)
+      const epCwdGit = ep.cwd && ep.cwd !== delta.meta.cwd && !isBareProtectedMacDir(ep.cwd, homeDir)
+        ? inspectGitRepo(ep.cwd, gitCache)
+        : (epCwdChanged ? null : cwdGit)
+      const rawTextForRepo = ep.turns.map(t => t.text).join('\n').slice(0, 6000)
+      const repoRes = resolveEpisodeRepositories({
+        explicitRepoUrl: delta.meta.repoUrl,
+        cwdRepoUrl: epCwdGit?.origin || '',
+        cwdChangedFromSession: epCwdChanged,
+        cwdSubrepoUrls: epCwdChanged ? [] : subUrls,
+        excerptText: rawTextForRepo,
+        whitelist,
+        parseGitRemoteLocator,
+        isRepoAllowed,
+        matchWhitelistRepoFromExcerpt,
+      })
+      if (!repoRes.allowed) {
+        fileOutsideWhitelist += 1
+        continue
+      }
+      const formatted = scoreAndFormatEpisode(ep, {
+        maxChars: maxExcerptChars,
+        sourceRepo: repoRes.sourceRepository,
+        relatedRepos: repoRes.relatedRepositories,
+      })
+      if (!formatted) continue
+
+      const projectSlug = formatted.sourceRepository.split('/').pop() || ''
+      const commitSha = (
+        (!epCwdChanged && delta.meta.repoUrl && parseGitRemoteLocator(delta.meta.repoUrl)?.canonical === formatted.sourceRepository && delta.meta.commitSha)
+        || (epCwdGit?.origin && parseGitRemoteLocator(epCwdGit.origin)?.canonical === formatted.sourceRepository && epCwdGit.head)
+        || ''
+      )
+      const branch = (
+        (!epCwdChanged && delta.meta.repoUrl && parseGitRemoteLocator(delta.meta.repoUrl)?.canonical === formatted.sourceRepository && delta.meta.branch)
+        || (epCwdGit?.origin && parseGitRemoteLocator(epCwdGit.origin)?.canonical === formatted.sourceRepository && epCwdGit.branch)
+        || ''
+      )
+      appendOutboxEpisode(outboxFile, sanitizeEpisodePayload({
+        ...formatted,
+        serverUrl: resolvedServer,
+        scopeKey,
+        sourcePath: src.path,
+        fileIdentity: idInfo.identity,
+        clientType: src.kind,
+        projectKey: projectSlug,
+        commitSha,
+        branch,
+        enqueuedAt: Date.now(),
+      }))
+      fileExtracted += 1
+      summary.episodesExtracted += 1
+      fileHashes.push(formatted.episodeHash)
+    }
+
+    if (fileExtracted === 0 && !agg.pendingEpisode) {
+      if (fileOutsideWhitelist > 0) summary.skippedOutsideWhitelist += 1
+      else summary.skippedNonDev += 1
+    }
+
+    // Read watermark & unfinished pendingEpisode advance atomically after outbox durability!
+    v2State.sessions[idInfo.identity] = {
+      filePath: src.path,
+      readOffset: delta.nextReadOffset,
+      size: idInfo.size,
+      mtimeMs: idInfo.mtimeMs,
+      meta: delta.meta,
+      pendingEpisode: agg.pendingEpisode,
+      episodeHashes: [...new Set([...(wasTruncated ? [] : (sessionState?.episodeHashes || [])), ...fileHashes])].slice(-200),
+      version: HARVESTER_V2_VERSION,
+      updatedAt: Date.now(),
+    }
+    sessionEpisodeHashesByPath.set(src.path, v2State.sessions[idInfo.identity].episodeHashes)
+  }
+
+  // Sync any legacy manual test aging of queued_async timestamps in state.files into v2State.receipts
+  for (const [k, v] of Object.entries(state.files || {})) {
+    if (v?.status === 'queued_async' && v?.episodeHash && v2State.receipts[v.episodeHash]) {
+      v2State.receipts[v.episodeHash].updatedAt = Math.min(
+        Number(v2State.receipts[v.episodeHash].updatedAt || Date.now()),
+        Number(v.submittedAt || Date.now()),
+      )
+    } else if (v?.status === 'queued_async' && !v?.episodeHash && v?.submittedAt) {
+      for (const r of Object.values(v2State.receipts)) {
+        if (r.status === 'queued_async' && r.sourcePath === k) {
+          r.updatedAt = Math.min(Number(r.updatedAt || Date.now()), Number(v.submittedAt))
+        }
       }
     }
   }
+
+  // ── Stage B: Drain highest-value pending Episodes from scoped durable Outbox -> Server ──
+  const pendingOutbox = loadPendingOutboxEpisodes(outboxFile, v2State.receipts, {
+    queuedRecheckMs: QUEUED_ASYNC_RECHECK_MS,
+    serverUrl: resolvedServer,
+    scopeKey,
+  })
+  summary.outboxPending = pendingOutbox.length
+  summary.quarantinedWhitelistRevoked = 0
+
+  for (const rawItem of pendingOutbox) {
+    if (summary.submitted >= maxPerPass) {
+      continue
+    }
+    // Pre-send security gate #1: re-verify live whitelist right before transmission!
+    // If the repository was removed from the whitelist after enqueuing, quarantine locally & NEVER send.
+    const liveAuth = isRepoAllowed(rawItem.sourceRepository, whitelist)
+    if (!liveAuth.allowed) {
+      summary.quarantinedWhitelistRevoked += 1
+      summary.skippedOutsideWhitelist += 1
+      v2State.receipts[rawItem.episodeHash] = {
+        status: 'quarantined_whitelist_revoked',
+        sourcePath: rawItem.sourcePath || '',
+        episodeId: rawItem.episodeId,
+        reason: liveAuth.reason || 'whitelist_revoked',
+        updatedAt: Date.now(),
+      }
+      continue
+    }
+
+    // Pre-send security gate #2: final unified redaction pass over all outbound fields
+    const item = sanitizeEpisodePayload(rawItem)
+
+    summary.submitted += 1
+    lastProgressPushAt = Date.now()
+    await emitProgress({
+      percent: computeScanPercent(),
+      stage: 'distilling',
+      current: processedSources,
+      total: totalSources,
+      scanned: summary.scanned,
+      submitted: summary.submitted,
+      recorded: summary.recorded,
+      skippedUnchanged: summary.skippedUnchanged,
+      message: `正在模型提炼 ${item.projectKey || '研发问题'}（得分 ${item.valueScore} · 第 ${summary.submitted}/${maxPerPass} 条）...`,
+    })
+    try {
+      const postRes = await fetchImpl(`${resolvedServer}/api/experience/harvester/distill-and-record`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-user-key': resolvedKey,
+        },
+        body: JSON.stringify({
+          source_hash: item.episodeHash,
+          source_kind: 'local_session',
+          client_type: item.clientType || 'codex',
+          repo_url: item.sourceRepository,
+          source_repository: item.sourceRepository,
+          related_repositories: item.relatedRepositories || [],
+          episode_id: item.episodeId,
+          episode_key: item.episodeKey,
+          value_score: item.valueScore,
+          human_corrections: item.humanCorrections || [],
+          business_constraints: item.businessConstraints || [],
+          project_key: item.projectKey,
+          commit_sha: item.commitSha || '',
+          branch: item.branch || '',
+          machine_name: machineName,
+          machine_platform: machinePlatform,
+          excerpt: item.excerpt,
+          changed_files: item.changedFiles || [],
+          occurred_at: item.occurredAt,
+        }),
+        signal: AbortSignal.timeout(45_000),
+      })
+      const postJson = await postRes.json().catch(() => ({}))
+      const st = String(postJson?.data?.status || '')
+      if (postRes.ok && postJson?.code === 0 && postJson?.data?.ok !== false && st !== 'record_failed') {
+        if (st === 'recorded') summary.recorded += 1
+        else if (st === 'queued_async') summary.queuedAsync += 1
+        else summary.skippedLowValue += 1
+        const finalStatus = st || 'done'
+        v2State.receipts[item.episodeHash] = {
+          status: finalStatus,
+          docId: postJson?.data?.docId || '',
+          sourcePath: item.sourcePath || '',
+          episodeId: item.episodeId,
+          failCount: 0,
+          nextRetryAt: 0,
+          updatedAt: Date.now(),
+        }
+      } else {
+        const prevFail = Number(v2State.receipts[item.episodeHash]?.failCount || 0) + 1
+        const backoffMs = Math.min(60 * 60_000, 5 * 60_000 * Math.pow(2, prevFail - 1))
+        summary.errors += 1
+        summary.lastError = String(postJson?.data?.reason || postJson?.msg || `http_${postRes.status}`).slice(0, 140)
+        v2State.receipts[item.episodeHash] = {
+          status: prevFail >= 5 ? 'failed_permanent' : 'retry_backoff',
+          sourcePath: item.sourcePath || '',
+          episodeId: item.episodeId,
+          failCount: prevFail,
+          nextRetryAt: prevFail >= 5 ? 0 : Date.now() + backoffMs,
+          lastError: summary.lastError,
+          updatedAt: Date.now(),
+        }
+      }
+    } catch (err) {
+      const prevFail = Number(v2State.receipts[item.episodeHash]?.failCount || 0) + 1
+      const backoffMs = Math.min(60 * 60_000, 5 * 60_000 * Math.pow(2, prevFail - 1))
+      summary.errors += 1
+      summary.lastError = String(err?.message || err || 'fetch_error').slice(0, 140)
+      v2State.receipts[item.episodeHash] = {
+        status: prevFail >= 5 ? 'failed_permanent' : 'retry_backoff',
+        sourcePath: item.sourcePath || '',
+        episodeId: item.episodeId,
+        failCount: prevFail,
+        nextRetryAt: prevFail >= 5 ? 0 : Date.now() + backoffMs,
+        lastError: summary.lastError,
+        updatedAt: Date.now(),
+      }
+    }
+  }
+
+  // Honest pass outcome status: never report ok:true if EVERY attempted submission failed!
+  if (summary.submitted > 0 && summary.errors === summary.submitted) {
+    summary.ok = false
+    summary.status = 'all_failed'
+  } else if (summary.errors > 0) {
+    summary.status = 'partial_failure'
+    summary.partialFailure = true
+  } else {
+    summary.status = 'ok'
+  }
+
+  // Compact outbox down to ALL genuinely non-terminal items (preserving queued_async items in grace window!)
+  const remainingUnconfirmed = compactOutboxWithReceipts(outboxFile, v2State.receipts)
+  summary.outboxPending = remainingUnconfirmed.length
+
+  // Mirror file-level completion status into legacy state.files for status UI & backward compatibility
+  const pendingByPath = new Map()
+  for (const rem of remainingUnconfirmed) {
+    if (!rem.sourcePath) continue
+    pendingByPath.set(rem.sourcePath, (pendingByPath.get(rem.sourcePath) || 0) + 1)
+  }
+  for (const sess of Object.values(v2State.sessions)) {
+    if (!sess?.filePath) continue
+    const pendingCnt = pendingByPath.get(sess.filePath) || 0
+    const hashes = Array.isArray(sess.episodeHashes) ? sess.episodeHashes : []
+    const anyQueued = hashes.some(h => v2State.receipts[h]?.status === 'queued_async')
+    const lastRcpt = hashes.length ? v2State.receipts[hashes[hashes.length - 1]] : null
+    state.files[sess.filePath] = {
+      mtimeMs: sess.mtimeMs,
+      size: sess.size,
+      readOffset: sess.readOffset,
+      segmented: hashes.length > 1,
+      incomplete: pendingCnt > 0 || anyQueued,
+      pendingEpisodes: pendingCnt,
+      status: anyQueued ? 'queued_async' : (pendingCnt > 0 ? 'partial_pending' : (lastRcpt?.status || 'done')),
+      docId: lastRcpt?.docId || '',
+      submittedAt: lastRcpt?.updatedAt || Date.now(),
+      extractorVersion: HARVESTER_V2_VERSION,
+    }
+  }
+
+  v2State.lastRunAt = new Date().toISOString()
+  saveV2StateAtomic(v2StateFile, v2State)
 
   // Send lightweight machine heartbeat so the console always reflects active daemon machines
   await fetchImpl(`${resolvedServer}/api/experience/harvester/heartbeat`, {
@@ -1061,7 +1315,7 @@ function rotateLogIfLarge() {
   } catch {}
 }
 
-const HARVESTER_VERSION_BASE = 'harvester/1.8'
+const HARVESTER_VERSION_BASE = 'harvester/2.0'
 let cachedClientVersion = ''
 
 function getHarvesterClientVersion() {
@@ -1207,6 +1461,20 @@ async function main() {
   if (has('uninstall-daemon')) return manageDaemon('uninstall')
   if (has('status')) return manageDaemon('status', { serverUrl })
 
+  if (has('dry-run-file')) {
+    const dryFiles = []
+    for (let i = 0; i < argv.length; i += 1) {
+      if (argv[i] === '--dry-run-file' && argv[i + 1]) dryFiles.push(argv[i + 1])
+    }
+    const allowHosts = String(get('allow-hosts', 'gitlab.tjzimu.com,git.zhongkeyunjing.top')).split(',').map(s => s.trim()).filter(Boolean)
+    const allowRepos = String(get('allow-repos', 'github.com/RainFlashPoint/capital-agent-server,github.com/RainFlashPoint/capital-agent-ticket,github.com/RainFlashPoint/capital-agent-evolution,github.com/RainFlashPoint/capital-agent-skills')).split(',').map(s => s.trim()).filter(Boolean)
+    const report = await dryRunHarvestFiles(dryFiles, {
+      whitelist: { allowed_hosts: allowHosts, allowed_repo_paths: allowRepos },
+    })
+    console.log(JSON.stringify(report, null, 2))
+    return
+  }
+
   if (has('watch')) {
     try {
       const logDir = join(homedir(), '.capital-agent')
@@ -1254,6 +1522,14 @@ async function main() {
   } while (true)
 }
 
-if (resolve(process.argv[1] || '') === resolve(fileURLToPath(import.meta.url))) {
+const isMainModule = (() => {
+  try {
+    return realpathSync(resolve(process.argv[1] || '')) === realpathSync(fileURLToPath(import.meta.url))
+  } catch {
+    return resolve(process.argv[1] || '') === resolve(fileURLToPath(import.meta.url))
+  }
+})()
+
+if (isMainModule) {
   main()
 }
