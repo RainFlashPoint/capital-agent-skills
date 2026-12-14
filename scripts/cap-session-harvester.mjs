@@ -1006,16 +1006,21 @@ export async function runHarvesterOnce({
   }
 
   // Sync any legacy manual test aging of queued_async timestamps in state.files into v2State.receipts
+  // ONLY for exact episodeHash match or single-episode files (never let one old episode backdate siblings in a multi-episode file!).
   for (const [k, v] of Object.entries(state.files || {})) {
-    if (v?.status === 'queued_async' && v?.episodeHash && v2State.receipts[v.episodeHash]) {
-      v2State.receipts[v.episodeHash].updatedAt = Math.min(
-        Number(v2State.receipts[v.episodeHash].updatedAt || Date.now()),
-        Number(v.submittedAt || Date.now()),
-      )
+    if (v?.status === 'queued_async' && v?.episodeHash && v2State.receipts[v.episodeHash] && v.submittedAt) {
+      const r = v2State.receipts[v.episodeHash]
+      if (Number(v.submittedAt) < Number(r.updatedAt || Date.now())) {
+        r.updatedAt = Number(v.submittedAt)
+        r.nextRetryAt = Math.min(Number(r.nextRetryAt || 0), Number(v.submittedAt) + QUEUED_ASYNC_RECHECK_MS)
+      }
     } else if (v?.status === 'queued_async' && !v?.episodeHash && v?.submittedAt) {
-      for (const r of Object.values(v2State.receipts)) {
-        if (r.status === 'queued_async' && r.sourcePath === k) {
-          r.updatedAt = Math.min(Number(r.updatedAt || Date.now()), Number(v.submittedAt))
+      const matching = Object.values(v2State.receipts).filter(r => r.status === 'queued_async' && r.sourcePath === k)
+      if (matching.length === 1) {
+        const r = matching[0]
+        if (Number(v.submittedAt) < Number(r.updatedAt || Date.now())) {
+          r.updatedAt = Number(v.submittedAt)
+          r.nextRetryAt = Math.min(Number(r.nextRetryAt || 0), Number(v.submittedAt) + QUEUED_ASYNC_RECHECK_MS)
         }
       }
     }
@@ -1168,17 +1173,47 @@ export async function runHarvesterOnce({
         } else {
           summary.skippedLowValue += 1
         }
-        v2State.receipts[item.episodeHash] = {
-          status: finalStatus,
-          docId: postJson?.data?.docId || '',
-          sourcePath: item.sourcePath || '',
-          episodeId: item.episodeId,
-          failCount: 0,
-          nextRetryAt: 0,
-          updatedAt: Date.now(),
+        const prevReceipt = v2State.receipts[item.episodeHash] || null
+        const nowTs = Date.now()
+        if (finalStatus === 'queued_async') {
+          const prevRequeue = Number(prevReceipt?.asyncRequeueCount || 0) + 1
+          const prevAttempts = Number(prevReceipt?.attemptCount || 0) + 1
+          // Progressive backoff on repeated unresolved queued_async so slow-failing async items NEVER starve due retry_backoff items!
+          const nextAsyncBackoffMs = Math.min(
+            2 * 60 * 60_000,
+            QUEUED_ASYNC_RECHECK_MS * Math.pow(2, Math.min(prevRequeue - 1, 4)),
+          )
+          v2State.receipts[item.episodeHash] = {
+            status: finalStatus,
+            docId: postJson?.data?.docId || '',
+            sourcePath: item.sourcePath || '',
+            episodeId: item.episodeId,
+            failCount: Math.max(Number(prevReceipt?.failCount || 0), prevRequeue - 1),
+            asyncRequeueCount: prevRequeue,
+            attemptCount: prevAttempts,
+            lastAttemptAt: nowTs,
+            nextRetryAt: nowTs + nextAsyncBackoffMs,
+            updatedAt: nowTs,
+          }
+        } else {
+          v2State.receipts[item.episodeHash] = {
+            status: finalStatus,
+            docId: postJson?.data?.docId || '',
+            sourcePath: item.sourcePath || '',
+            episodeId: item.episodeId,
+            failCount: 0,
+            asyncRequeueCount: 0,
+            attemptCount: Number(prevReceipt?.attemptCount || 0) + 1,
+            lastAttemptAt: nowTs,
+            nextRetryAt: 0,
+            updatedAt: nowTs,
+          }
         }
       } else {
-        const prevFail = Number(v2State.receipts[item.episodeHash]?.failCount || 0) + 1
+        const prevReceipt = v2State.receipts[item.episodeHash] || null
+        const prevFail = Number(prevReceipt?.failCount || 0) + 1
+        const prevAttempts = Number(prevReceipt?.attemptCount || 0) + 1
+        const nowTs = Date.now()
         // Never permanently delete transient 5xx / network failures! Cap exponential backoff at 6 hours.
         const backoffMs = Math.min(6 * 60 * 60_000, 5 * 60_000 * Math.pow(2, Math.min(prevFail - 1, 7)))
         summary.errors += 1
@@ -1188,13 +1223,18 @@ export async function runHarvesterOnce({
           sourcePath: item.sourcePath || '',
           episodeId: item.episodeId,
           failCount: prevFail,
-          nextRetryAt: Date.now() + backoffMs,
+          attemptCount: prevAttempts,
+          lastAttemptAt: nowTs,
+          nextRetryAt: nowTs + backoffMs,
           lastError: summary.lastError,
-          updatedAt: Date.now(),
+          updatedAt: nowTs,
         }
       }
     } catch (err) {
-      const prevFail = Number(v2State.receipts[item.episodeHash]?.failCount || 0) + 1
+      const prevReceipt = v2State.receipts[item.episodeHash] || null
+      const prevFail = Number(prevReceipt?.failCount || 0) + 1
+      const prevAttempts = Number(prevReceipt?.attemptCount || 0) + 1
+      const nowTs = Date.now()
       const backoffMs = Math.min(6 * 60 * 60_000, 5 * 60_000 * Math.pow(2, Math.min(prevFail - 1, 7)))
       summary.errors += 1
       summary.lastError = String(err?.message || err || 'fetch_error').slice(0, 140)
@@ -1203,9 +1243,11 @@ export async function runHarvesterOnce({
         sourcePath: item.sourcePath || '',
         episodeId: item.episodeId,
         failCount: prevFail,
-        nextRetryAt: Date.now() + backoffMs,
+        attemptCount: prevAttempts,
+        lastAttemptAt: nowTs,
+        nextRetryAt: nowTs + backoffMs,
         lastError: summary.lastError,
-        updatedAt: Date.now(),
+        updatedAt: nowTs,
       }
     }
   }
@@ -1238,8 +1280,15 @@ export async function runHarvesterOnce({
   }
   const oldestPendingAgeSec = oldestPendingMs > 0 ? Math.max(0, Math.round((nowMs - oldestPendingMs) / 1000)) : 0
   const retryBacklog = Object.values(v2State.receipts || {}).filter(r => r?.status === 'retry_backoff').length
+  const stalledAsyncCount = remainingUnconfirmed.filter(rem => Number(v2State.receipts[rem?.episodeHash]?.asyncRequeueCount || 0) >= 2).length
+  const distillConfirmed = Number(summary.recorded || 0) + Number(summary.skippedLowValue || 0)
   summary.oldestPendingAgeSec = oldestPendingAgeSec
   summary.retryBacklog = retryBacklog
+  summary.stalledAsyncCount = stalledAsyncCount
+  summary.distillConfirmed = distillConfirmed
+  if (summary.status === 'ok' && summary.outboxPending > 0 && distillConfirmed === 0 && (stalledAsyncCount > 0 || oldestPendingAgeSec >= 1800)) {
+    summary.status = 'stalled_backlog'
+  }
 
   // Mirror file-level completion status into legacy state.files for status UI & backward compatibility
   const pendingByPath = new Map()
@@ -1253,6 +1302,7 @@ export async function runHarvesterOnce({
     const hashes = Array.isArray(sess.episodeHashes) ? sess.episodeHashes : []
     const anyQueued = hashes.some(h => v2State.receipts[h]?.status === 'queued_async')
     const lastRcpt = hashes.length ? v2State.receipts[hashes[hashes.length - 1]] : null
+    const newestSubmittedAt = hashes.reduce((m, h) => Math.max(m, Number(v2State.receipts[h]?.updatedAt || 0)), 0)
     state.files[sess.filePath] = {
       mtimeMs: sess.mtimeMs,
       size: sess.size,
@@ -1262,7 +1312,7 @@ export async function runHarvesterOnce({
       pendingEpisodes: pendingCnt,
       status: anyQueued ? 'queued_async' : (pendingCnt > 0 ? 'partial_pending' : (lastRcpt?.status || 'done')),
       docId: lastRcpt?.docId || '',
-      submittedAt: lastRcpt?.updatedAt || Date.now(),
+      submittedAt: newestSubmittedAt || lastRcpt?.updatedAt || Date.now(),
       extractorVersion: HARVESTER_V2_VERSION,
     }
   }

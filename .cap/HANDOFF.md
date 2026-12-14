@@ -1,20 +1,21 @@
 {
   "schema": "cap-team-handoff/v1",
   "repository": "remote:github.com/RainFlashPoint/capital-agent-skills",
-  "branch": "fix/p1-harvester-heartbeat-health",
-  "baseCommit": "6695f30983e459120fca9f9085089fd4d0a2fe35",
-  "sourceCommit": "b2bcb8a4f0edc281a06ff7045cb00ad573d71cee",
-  "sourceTree": "9ea2664e745246051e582c14630a45a69b05a55e",
+  "branch": "codex/p1-1-harvester-queue-fairness",
+  "baseCommit": "9c2ce256fb6bec7fc7b4be70895c1795be349dfc",
+  "sourceCommit": "fb3e51c9d166bfcde0f378ee917b2f5779c676a5",
+  "sourceTree": "d328d89df43fce1b03a6ba8e3890260fe3a79de9",
   "changedFiles": [
     "scripts/cap-session-harvester.mjs",
-    "scripts/test-cap-session-harvester.mjs"
+    "scripts/harvester-stream-v2.mjs",
+    "scripts/test-harvester-fairness.mjs"
   ],
-  "intent": "Fix P1-3 harvester heartbeat to report failure and backlog health metrics",
-  "decisions": "Include status ok errors parseErrors queuedAsync outboxPending retryBacklog oldestPendingAgeSec and lastError in machine heartbeat summary",
-  "nextActions": "Roll out updated harvester script and inspect fleet heartbeat health",
-  "verification": "Ran 40 harvester unit tests including new heartbeat failure and backlog assertion",
-  "invalidatesOn": "Changes to harvester heartbeat payload schema",
+  "intent": "Fix Skills harvester outbox queue starvation with fair round robin scheduling, progressive queued async backoff, and honest backlog heartbeat status",
+  "decisions": "Sort previously attempted due items by least recently attempted timestamp so slow failing queued async items cannot starve due retry backoff items, track attemptCount and asyncRequeueCount with exponential backoff, prevent multi episode session files from backdating sibling timestamps, report stalled backlog and distillConfirmed in heartbeat",
+  "nextActions": "Sync local main so resident harvester picks up fair scheduling immediately",
+  "verification": "41 of 41 Skills harvester tests passed including 4 round 6 queued async vs 8 retry backoff fairness simulation",
+  "invalidatesOn": "Changes to cap session harvester or harvester stream v2",
   "verificationStatus": "pending-verification",
   "nonTransferable": "Task / Session / authorization / Gate / Delivery / Outbox / PASS",
-  "summarySha256": "7e48b23705cc8cd81b17ecd262197356a37a5bb19e819612f544e3d0d31ca269"
+  "summarySha256": "d01e928f39aa695078eb1a27a0dba1fa165a00a2a8fc3dca5f49a3b07601d28e"
 }
