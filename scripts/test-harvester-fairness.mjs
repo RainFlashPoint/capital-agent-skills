@@ -82,3 +82,15 @@ test('P1-1 fairness: 6 slow-failing queued_async items NEVER starve 8 due retry_
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('P1-1 closing: sendHeartbeat wire payload includes distillConfirmed and stalledAsyncCount', async () => {
+  const { readFileSync } = await import('node:fs')
+  const { fileURLToPath } = await import('node:url')
+  const srcPath = new URL('./cap-session-harvester.mjs', import.meta.url)
+  const src = readFileSync(fileURLToPath(srcPath), 'utf8')
+  const idx = src.indexOf('/api/experience/harvester/heartbeat')
+  assert.ok(idx > 0, 'heartbeat endpoint call should exist')
+  const hbSlice = src.slice(idx, idx + 1200)
+  assert.ok(hbSlice.includes('stalledAsyncCount: summary.stalledAsyncCount'), 'wire payload must include stalledAsyncCount')
+  assert.ok(hbSlice.includes('distillConfirmed: summary.distillConfirmed'), 'wire payload must include distillConfirmed')
+})

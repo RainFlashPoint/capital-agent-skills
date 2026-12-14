@@ -1344,6 +1344,8 @@ export async function runHarvesterOnce({
         outboxPending: summary.outboxPending,
         retryBacklog: summary.retryBacklog,
         oldestPendingAgeSec: summary.oldestPendingAgeSec,
+        stalledAsyncCount: summary.stalledAsyncCount,
+        distillConfirmed: summary.distillConfirmed,
         quarantinedSensitiveRisk: summary.quarantinedSensitiveRisk,
         lastError: summary.lastError || '',
         skippedLowValue: summary.skippedLowValue,
