@@ -1678,10 +1678,26 @@ export function loadPendingOutboxEpisodes(outboxPath, receipts = {}, {
     if (!ignoreBackoff && rcpt && Number(rcpt.nextRetryAt || 0) > nowMs) continue
     pending.push(item)
   }
-  // Fair scheduling: prioritize zero-failure items over repeatedly failing ones, then valueScore, then recency
+  // Fair round-robin scheduling:
+  // 1) Never-attempted fresh episodes (attemptCount === 0 && !rcpt) go first by valueScore/recency;
+  // 2) Among all previously attempted due items (both queued_async rechecks and due retry_backoff),
+  //    order strictly by least-recently-attempted (lastAttemptAt || updatedAt ascending) so slow-failing
+  //    queued_async items can NEVER starve due retry_backoff items!
   pending.sort((a, b) => {
-    const fa = Number(receipts[a.episodeHash]?.failCount || 0)
-    const fb = Number(receipts[b.episodeHash]?.failCount || 0)
+    const ra = receipts[a.episodeHash] || null
+    const rb = receipts[b.episodeHash] || null
+    const aFresh = !ra ? 0 : 1
+    const bFresh = !rb ? 0 : 1
+    if (aFresh !== bFresh) return aFresh - bFresh
+    if (aFresh === 0) {
+      return (Number(b.valueScore || 0) - Number(a.valueScore || 0))
+        || (Date.parse(b.occurredAt || '') - Date.parse(a.occurredAt || ''))
+    }
+    const aAttempt = Number(ra.lastAttemptAt || ra.updatedAt || 0)
+    const bAttempt = Number(rb.lastAttemptAt || rb.updatedAt || 0)
+    if (aAttempt !== bAttempt) return aAttempt - bAttempt
+    const fa = Number(ra.failCount || 0)
+    const fb = Number(rb.failCount || 0)
     if (fa !== fb) return fa - fb
     return (Number(b.valueScore || 0) - Number(a.valueScore || 0))
       || (Date.parse(b.occurredAt || '') - Date.parse(a.occurredAt || ''))
