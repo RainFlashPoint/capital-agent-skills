@@ -250,3 +250,94 @@ test('#8 & #9 runHarvesterOnce resumes interrupted mega-sessions and re-checks s
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('P1-3: harvester heartbeat summary reports errors, queuedAsync, outboxPending, retryBacklog, oldestPendingAgeSec, and lastError', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cap-harvester-hb-'))
+  try {
+    const codexDir = join(dir, '.codex', 'sessions', '2026', '12', '14')
+    mkdirSync(codexDir, { recursive: true })
+    const sessionPath = join(codexDir, 'hb-session.jsonl')
+    const baseTs = Date.now() - 120_000
+    const lines = [
+      JSON.stringify({
+        type: 'session_meta',
+        payload: {
+          id: 'hb-1',
+          cwd: '/tmp/repo-hb',
+          git: { repository_url: 'https://git.corp.example/fin/order-svc.git', commit_hash: 'b'.repeat(40) },
+        },
+      }),
+      JSON.stringify({
+        type: 'response_item',
+        timestamp: new Date(baseTs).toISOString(),
+        payload: {
+          type: 'message',
+          role: 'user',
+          channel: 'final',
+          content: [{ type: 'input_text', text: '排查 OrderService.java 退款幂等异常，不要只看单表，还要核对 vcc_talos 在途订单和放款记录，否则会误恢复额度。' }],
+        },
+      }),
+      JSON.stringify({
+        type: 'response_item',
+        timestamp: new Date(baseTs + 30_000).toISOString(),
+        payload: {
+          type: 'message',
+          role: 'assistant',
+          channel: 'final',
+          content: [{ type: 'output_text', text: '已确认 OrderService.java 缺少在途校验，已补齐 vcc_talos 订单与放款查询，单元测试全部通过并已验证回归用例。' }],
+        },
+      }),
+    ]
+    writeFileSync(sessionPath, lines.join('\n') + '\n', 'utf8')
+
+    const heartbeats = []
+    const stateFile = join(dir, '.capital-agent', 'harvester-state.json')
+    const fetchImpl = async (url, opts = {}) => {
+      const u = String(url)
+      if (u.endsWith('/api/experience/harvester/config')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ code: 0, data: { allowed_hosts: ['git.corp.example'], allowed_repo_paths: [] } }),
+        }
+      }
+      if (u.endsWith('/api/experience/harvester/distill-and-record')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ code: 0, data: { ok: false, status: 'llm_parse_failed', reason: 'invalid_json' } }),
+        }
+      }
+      if (u.endsWith('/api/experience/harvester/heartbeat')) {
+        heartbeats.push(JSON.parse(opts.body || '{}'))
+        return { ok: true, status: 200, json: async () => ({ code: 0, data: { ok: true } }) }
+      }
+      return { ok: true, status: 200, json: async () => ({ code: 0, data: { ok: true } }) }
+    }
+
+    const res = await runHarvesterOnce({
+      serverUrl: 'https://agent.corp.example',
+      userKey: 'k1',
+      homeDir: dir,
+      stateFile,
+      lookbackDays: 30,
+      maxPerPass: 5,
+      debounceActiveMs: 0,
+      fetchImpl,
+    })
+    assert.equal(res.errors, 1)
+    assert.equal(res.status, 'all_failed')
+    assert.equal(heartbeats.length, 1)
+    const hb = heartbeats[0].summary
+    assert.equal(hb.errors, 1)
+    assert.equal(hb.status, 'all_failed')
+    assert.equal(hb.ok, false)
+    assert.equal(hb.retryBacklog, 1)
+    assert.equal(hb.outboxPending, 1)
+    assert.equal(hb.lastError, 'invalid_json')
+    assert.ok(typeof hb.oldestPendingAgeSec === 'number' && hb.oldestPendingAgeSec >= 0)
+    assert.equal(hb.queuedAsync, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

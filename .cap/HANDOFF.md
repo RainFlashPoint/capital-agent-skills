@@ -1,21 +1,20 @@
 {
   "schema": "cap-team-handoff/v1",
   "repository": "remote:github.com/RainFlashPoint/capital-agent-skills",
-  "branch": "fix/harvester-repo-and-traceability",
-  "baseCommit": "30cd3a4d087a007bc2c3f7f06b42ed051100835d",
-  "sourceCommit": "2fe618e9356e861e246460f100162af3f6e5dea2",
-  "sourceTree": "2291b501cc5ae2e1c210e5e1127efe116070a8d3",
+  "branch": "fix/p1-harvester-heartbeat-health",
+  "baseCommit": "6695f30983e459120fca9f9085089fd4d0a2fe35",
+  "sourceCommit": "b2bcb8a4f0edc281a06ff7045cb00ad573d71cee",
+  "sourceTree": "9ea2664e745246051e582c14630a45a69b05a55e",
   "changedFiles": [
     "scripts/cap-session-harvester.mjs",
-    "scripts/harvester-stream-v2.mjs",
-    "scripts/test-harvester-stream-v2.mjs"
+    "scripts/test-cap-session-harvester.mjs"
   ],
-  "intent": "Close Skills-side P1 convergence items: (1) preserve pre-whitelist rawModifiedRepositories and block episodes whose modified repos are all outside the whitelist instead of falling back to a whitelisted read-only reference repo (both at attribution time and pre-send live whitelist gate); (2) forward stable session_id in harvester payloads; (3) do not attach current workspace git HEAD/branch to historical (>24h) episodes.",
-  "decisions": "Keep pure read-only investigations (zero modified repos) attributing cleanly to touched whitelisted repos.",
-  "nextActions": "Merge PR #50 and verify GitHub Actions CI passes.",
-  "verification": "39/39 PASS across test-cap-session-harvester & test-harvester-stream-v2; audit-open-source PASS; validate-skills PASS.",
-  "invalidatesOn": "Edits to harvester-stream-v2.mjs or cap-session-harvester.mjs.",
+  "intent": "Fix P1-3 harvester heartbeat to report failure and backlog health metrics",
+  "decisions": "Include status ok errors parseErrors queuedAsync outboxPending retryBacklog oldestPendingAgeSec and lastError in machine heartbeat summary",
+  "nextActions": "Roll out updated harvester script and inspect fleet heartbeat health",
+  "verification": "Ran 40 harvester unit tests including new heartbeat failure and backlog assertion",
+  "invalidatesOn": "Changes to harvester heartbeat payload schema",
   "verificationStatus": "pending-verification",
   "nonTransferable": "Task / Session / authorization / Gate / Delivery / Outbox / PASS",
-  "summarySha256": "6dff72c6d9cdf443e3bb4eb8f9c8ab11f85024b49e6e8697e07f66c891c40b5d"
+  "summarySha256": "7e48b23705cc8cd81b17ecd262197356a37a5bb19e819612f544e3d0d31ca269"
 }
