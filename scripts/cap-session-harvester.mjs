@@ -1227,6 +1227,19 @@ export async function runHarvesterOnce({
   // Compact outbox down to ALL genuinely non-terminal items (preserving queued_async items in grace window!)
   const remainingUnconfirmed = compactOutboxWithReceipts(outboxFile, v2State.receipts)
   summary.outboxPending = remainingUnconfirmed.length
+  const nowMs = Date.now()
+  let oldestPendingMs = 0
+  for (const rem of remainingUnconfirmed) {
+    const rcpt = rem?.episodeHash ? v2State.receipts[rem.episodeHash] : null
+    const ts = Number(rem?.enqueuedAt || Date.parse(rem?.occurredAt || '') || rcpt?.updatedAt || 0)
+    if (Number.isFinite(ts) && ts > 0 && (oldestPendingMs === 0 || ts < oldestPendingMs)) {
+      oldestPendingMs = ts
+    }
+  }
+  const oldestPendingAgeSec = oldestPendingMs > 0 ? Math.max(0, Math.round((nowMs - oldestPendingMs) / 1000)) : 0
+  const retryBacklog = Object.values(v2State.receipts || {}).filter(r => r?.status === 'retry_backoff').length
+  summary.oldestPendingAgeSec = oldestPendingAgeSec
+  summary.retryBacklog = retryBacklog
 
   // Mirror file-level completion status into legacy state.files for status UI & backward compatibility
   const pendingByPath = new Map()
@@ -1270,9 +1283,19 @@ export async function runHarvesterOnce({
       client_version: getHarvesterClientVersion(),
       server_url: resolvedServer,
       summary: {
+        status: summary.status,
+        ok: summary.ok,
         scanned: summary.scanned,
         submitted: summary.submitted,
         recorded: summary.recorded,
+        queuedAsync: summary.queuedAsync,
+        errors: summary.errors,
+        parseErrors: summary.parseErrors,
+        outboxPending: summary.outboxPending,
+        retryBacklog: summary.retryBacklog,
+        oldestPendingAgeSec: summary.oldestPendingAgeSec,
+        quarantinedSensitiveRisk: summary.quarantinedSensitiveRisk,
+        lastError: summary.lastError || '',
         skippedLowValue: summary.skippedLowValue,
         skippedOutsideWhitelist: summary.skippedOutsideWhitelist,
         skippedNonDev: summary.skippedNonDev,
