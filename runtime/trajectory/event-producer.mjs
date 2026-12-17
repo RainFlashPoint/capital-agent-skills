@@ -292,7 +292,7 @@ export async function appendTrajectoryEvent(repoPath, input) {
       fetchImpl: input?.fetchImpl || globalThis.fetch,
       timeoutMs: input?.remoteTimeoutMs || 2500,
     }).catch(() => ({ sent: false, accepted: 0, reason: 'remote_push_error' }))
-    if (remote?.sent === true && !syncedSet.has(targetEvent.event_id)) {
+    if (remote?.sent === true && remote?.verified === true && Number(remote?.accepted || 0) >= 1 && Number(remote?.rejected || 0) === 0 && !syncedSet.has(targetEvent.event_id)) {
       await appendFile(syncedPath, `${targetEvent.event_id}\n`, { mode: 0o600 }).catch(() => {})
     }
   }

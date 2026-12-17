@@ -53,6 +53,7 @@ export async function pushTrajectoryEventsRemote(events, {
 
   let accepted = 0
   let rejected = 0
+  let unverified = 0
   for (let i = 0; i < list.length; i += 50) {
     const batch = list.slice(i, i + 50)
     const controller = new AbortController()
@@ -71,14 +72,52 @@ export async function pushTrajectoryEventsRemote(events, {
         rejected += batch.length
         continue
       }
-      const body = await res.json().catch(() => ({}))
-      accepted += Number(body?.data?.accepted ?? batch.length)
-      rejected += Number(body?.data?.rejected ?? 0)
+      let body = null
+      try {
+        body = await res.json()
+      } catch {
+        // Unparseable body on HTTP 200 MUST NEVER be treated as accepted.
+        unverified += batch.length
+        rejected += batch.length
+        continue
+      }
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        unverified += batch.length
+        rejected += batch.length
+        continue
+      }
+      // Require explicit business success (code === 0 or ok === true) AND explicit numeric accepted count.
+      const hasCode = Object.prototype.hasOwnProperty.call(body, 'code')
+      const hasOk = Object.prototype.hasOwnProperty.call(body, 'ok')
+      const bizOk = (hasCode && Number(body.code) === 0) || (!hasCode && hasOk && body.ok === true)
+      const rawAccepted = body?.data?.accepted ?? body?.accepted
+      const parsedAccepted = Number(rawAccepted)
+      const rawRejected = body?.data?.rejected ?? body?.rejected
+      const parsedRejected = rawRejected === undefined ? 0 : Number(rawRejected)
+      if (!bizOk || rawAccepted === undefined || rawAccepted === null || !Number.isInteger(parsedAccepted) || parsedAccepted < 0) {
+        unverified += batch.length
+        rejected += batch.length
+        continue
+      }
+      const boundedAccepted = Math.min(batch.length, parsedAccepted)
+      const boundedRejected = Number.isInteger(parsedRejected) && parsedRejected >= 0
+        ? Math.max(parsedRejected, batch.length - boundedAccepted)
+        : Math.max(0, batch.length - boundedAccepted)
+      accepted += boundedAccepted
+      rejected += boundedRejected
     } catch {
       rejected += batch.length
     } finally {
       clearTimeout(timer)
     }
   }
-  return { sent: accepted > 0, accepted, rejected, reason: accepted > 0 ? '' : 'remote_push_failed' }
+  const verified = accepted > 0 && rejected === 0 && unverified === 0
+  return {
+    sent: verified,
+    verified,
+    accepted,
+    rejected,
+    unverified,
+    reason: verified ? '' : (unverified > 0 ? 'remote_ack_unverified' : 'remote_push_failed'),
+  }
 }
