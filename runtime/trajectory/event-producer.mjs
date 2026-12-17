@@ -258,28 +258,45 @@ export async function appendTrajectoryEvent(repoPath, input) {
     }
   }
   if (!acquired) throw new Error('trajectory_event_lock_timeout')
+  const syncedPath = join(directory, '.synced-ids')
+  let duplicate = false
+  let targetEvent = event
   try {
     const current = await lstat(path).catch(error => error.code === 'ENOENT' ? null : (() => { throw error })())
     if (current?.isSymbolicLink() || (current && !current.isFile())) throw new Error('trajectory_event_file_invalid')
     if (current && current.size > 16 * 1024 * 1024) throw new Error('trajectory_event_store_limit')
     if (current) {
       const existing = (await readFile(path, 'utf8')).split('\n').filter(Boolean).map(line => { try { return JSON.parse(line) } catch { return null } }).find(row => row?.event_id === event.event_id)
-      if (existing) return { path: '.cap/trajectory/events.jsonl', event: existing, duplicate: true }
+      if (existing) {
+        duplicate = true
+        targetEvent = existing
+      }
     }
-    await appendFile(path, `${JSON.stringify(event)}\n`, { mode: 0o600 })
+    if (!duplicate) {
+      await appendFile(path, `${JSON.stringify(event)}\n`, { mode: 0o600 })
+    }
   } finally {
     await rm(lock, { recursive: true, force: true })
   }
-  let remote = { sent: false, accepted: 0, reason: 'skipped' }
+  const syncedSet = new Set(
+    (await readFile(syncedPath, 'utf8').catch(() => '')).split('\n').map(s => s.trim()).filter(Boolean),
+  )
+  let remote = { sent: false, accepted: 0, reason: duplicate && syncedSet.has(targetEvent.event_id) ? 'already_synced' : 'skipped' }
   const isTestEnv = Boolean(process.env.NODE_TEST_CONTEXT || process.env.NODE_ENV === 'test')
-  if (input?.remoteSync !== false && (!isTestEnv || input?.remoteConfig || input?.fetchImpl)) {
-    remote = await pushTrajectoryEventsRemote([event], {
+  const shouldPushRemote = input?.remoteSync !== false
+    && (!isTestEnv || input?.remoteConfig || input?.fetchImpl)
+    && (!duplicate || !syncedSet.has(targetEvent.event_id))
+  if (shouldPushRemote) {
+    remote = await pushTrajectoryEventsRemote([targetEvent], {
       config: input?.remoteConfig || null,
       fetchImpl: input?.fetchImpl || globalThis.fetch,
       timeoutMs: input?.remoteTimeoutMs || 2500,
     }).catch(() => ({ sent: false, accepted: 0, reason: 'remote_push_error' }))
+    if (remote?.sent === true && !syncedSet.has(targetEvent.event_id)) {
+      await appendFile(syncedPath, `${targetEvent.event_id}\n`, { mode: 0o600 }).catch(() => {})
+    }
   }
-  return { path: '.cap/trajectory/events.jsonl', event, remote }
+  return { path: '.cap/trajectory/events.jsonl', event: targetEvent, ...(duplicate ? { duplicate: true } : {}), remote }
 }
 
 export async function appendSignalEvent(repoPath, input) {
