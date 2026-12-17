@@ -1,20 +1,21 @@
 {
   "schema": "cap-team-handoff/v1",
   "repository": "remote:github.com/RainFlashPoint/capital-agent-skills",
-  "branch": "fix/pre-freeze-skills-retry",
-  "baseCommit": "5ad896dc9eab03e9ef90a66ba42e273bbd83a762",
-  "sourceCommit": "5a6dc37027d2d0209a25cfd13e1468bbed0396a3",
-  "sourceTree": "88cd245e2c6c60b854247c75b0b64f7cd3e4105d",
+  "branch": "fix/pre-freeze-final-closure",
+  "baseCommit": "f004400e68039841f32a16595de8b85cdd67cba2",
+  "sourceCommit": "f084e30aed34a0e521c384297544c82ccf403ed3",
+  "sourceTree": "ef56ee00a1f587aee8e5ce3bfcca95b288fabf46",
   "changedFiles": [
     "runtime/trajectory/event-producer.mjs",
+    "runtime/trajectory/remote-sink.mjs",
     "test/pre-freeze-skills-retry.test.mjs"
   ],
-  "intent": "Fix event producer so a failed initial remote trajectory upload retries cleanly when the same event id re-enters without duplicating local JSONL rows.",
-  "decisions": "Track remotely acknowledged event ids in a local marker file alongside events.jsonl so unsynced duplicates retry remote push while synced duplicates skip remote push and never append a second local row.",
-  "nextActions": "Merge PR and deploy cleanly to production host with verification and 24h observation.",
-  "verification": "All 5 skills trajectory tests passed including failed-first-push retry and already-synced deduplication.",
-  "invalidatesOn": "Further changes to execution completion, patrol sync, handoff requests, auth middlewares, or canary guard.",
+  "intent": "Prevent Skills trajectory producer from marking events synced on HTTP 200 with unparseable body or non-zero business code.",
+  "decisions": "Require explicit code===0 or ok===true and accepted>=1 && rejected===0 in remote-sink.mjs and event-producer.mjs.",
+  "nextActions": "Deploy to 10.66.19.157 and observe natural production runs without mutating historical records.",
+  "verification": "node --test test/pre-freeze-skills-retry.test.mjs test/trajectory-metrics.test.mjs (6/6 passed).",
+  "invalidatesOn": "Any schema or delivery contract change in skills.",
   "verificationStatus": "pending-verification",
   "nonTransferable": "Task / Session / authorization / Gate / Delivery / Outbox / PASS",
-  "summarySha256": "f34d292b735fbe8530ee1b8629ad62a07ef128383402cd161e92c70a99a941e1"
+  "summarySha256": "e2458e6b4fef85132d1fdc5c6538cce397ef2ba1f2926f02d021194a38ec684e"
 }
