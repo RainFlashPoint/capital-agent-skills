@@ -1,21 +1,20 @@
 {
   "schema": "cap-team-handoff/v1",
   "repository": "remote:github.com/RainFlashPoint/capital-agent-skills",
-  "branch": "codex/p1-1-harvester-queue-fairness",
-  "baseCommit": "9c2ce256fb6bec7fc7b4be70895c1795be349dfc",
-  "sourceCommit": "fb3e51c9d166bfcde0f378ee917b2f5779c676a5",
-  "sourceTree": "d328d89df43fce1b03a6ba8e3890260fe3a79de9",
+  "branch": "fix/pre-freeze-skills-retry",
+  "baseCommit": "5ad896dc9eab03e9ef90a66ba42e273bbd83a762",
+  "sourceCommit": "5a6dc37027d2d0209a25cfd13e1468bbed0396a3",
+  "sourceTree": "88cd245e2c6c60b854247c75b0b64f7cd3e4105d",
   "changedFiles": [
-    "scripts/cap-session-harvester.mjs",
-    "scripts/harvester-stream-v2.mjs",
-    "scripts/test-harvester-fairness.mjs"
+    "runtime/trajectory/event-producer.mjs",
+    "test/pre-freeze-skills-retry.test.mjs"
   ],
-  "intent": "Fix Skills harvester outbox queue starvation with fair round robin scheduling, progressive queued async backoff, and honest backlog heartbeat status",
-  "decisions": "Sort previously attempted due items by least recently attempted timestamp so slow failing queued async items cannot starve due retry backoff items, track attemptCount and asyncRequeueCount with exponential backoff, prevent multi episode session files from backdating sibling timestamps, report stalled backlog and distillConfirmed in heartbeat",
-  "nextActions": "Sync local main so resident harvester picks up fair scheduling immediately",
-  "verification": "41 of 41 Skills harvester tests passed including 4 round 6 queued async vs 8 retry backoff fairness simulation",
-  "invalidatesOn": "Changes to cap session harvester or harvester stream v2",
+  "intent": "Fix event producer so a failed initial remote trajectory upload retries cleanly when the same event id re-enters without duplicating local JSONL rows.",
+  "decisions": "Track remotely acknowledged event ids in a local marker file alongside events.jsonl so unsynced duplicates retry remote push while synced duplicates skip remote push and never append a second local row.",
+  "nextActions": "Merge PR and deploy cleanly to production host with verification and 24h observation.",
+  "verification": "All 5 skills trajectory tests passed including failed-first-push retry and already-synced deduplication.",
+  "invalidatesOn": "Further changes to execution completion, patrol sync, handoff requests, auth middlewares, or canary guard.",
   "verificationStatus": "pending-verification",
   "nonTransferable": "Task / Session / authorization / Gate / Delivery / Outbox / PASS",
-  "summarySha256": "d01e928f39aa695078eb1a27a0dba1fa165a00a2a8fc3dca5f49a3b07601d28e"
+  "summarySha256": "f34d292b735fbe8530ee1b8629ad62a07ef128383402cd161e92c70a99a941e1"
 }
