@@ -9,7 +9,7 @@ const NON_TRANSFERABLE = 'Task / Session / authorization / Gate / Delivery / Out
 const FIELDS = ['schema', 'repository', 'branch', 'baseCommit', 'sourceCommit', 'sourceTree', 'changedFiles', 'intent', 'decisions', 'nextActions', 'verification', 'invalidatesOn', 'verificationStatus', 'nonTransferable']
 const DRAFT_FIELDS = ['intent', 'decisions', 'nextActions', 'verification', 'invalidatesOn']
 const SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/
-const SENSITIVE = [/(?:gh[pousr]_|github_pat_|sk-(?:proj-)?|xox[baprs]-)[A-Za-z0-9_-]{12,}/i, /(?:password|passwd|secret|token|api[_-]?key)\s*[:=]\s*\S+/i, /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/]
+const SENSITIVE = [/(?:gh[pousr]_|github_pat_|sk-(?:proj-)?|xox[baprs]-)[A-Za-z0-9_-]{12,}/i, /(?:password|passwd|secret|token|api[_-]?key)\s*[:=]\s*\S+/i, /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/, /\b(?:10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2})\b/]
 const fail = reason => { throw new Error(reason) }
 const git = (repo, ...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 const digest = data => createHash('sha256').update(JSON.stringify(data)).digest('hex')
