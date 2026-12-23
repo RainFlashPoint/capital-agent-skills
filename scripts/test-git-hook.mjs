@@ -108,6 +108,14 @@ test('ignored active state requires a committed, exact team handoff before devel
     encoding: 'utf8', env: { ...portableEnv(), CAPITAL_AGENT_PACKAGE_ROOT: root },
   })
   assert.equal(push().status, 1)
+  const samplePrivateIp = ['10', '66', '19', '1'].join('.')
+  await writeFile(join(repo, '.cap/draft.json'), JSON.stringify({
+    intent: 'Share the current change with the team', decisions: 'Keep runtime state local',
+    nextActions: `Deploy to ${samplePrivateIp}`, verification: 'Pending independent verification',
+    invalidatesOn: 'Source commit, tree, branch, scope, or conditions change',
+  }))
+  const badCreate = spawnSync(process.execPath, [join(root, 'scripts/cap-team-handoff.mjs'), 'create', repo, '--base', base, '--input', '.cap/draft.json'], { cwd: repo, encoding: 'utf8' })
+  assert.notEqual(badCreate.status, 0, 'private IPv4 in handoff draft must be rejected before commit')
   await writeFile(join(repo, '.cap/draft.json'), JSON.stringify({
     intent: 'Share the current change with the team', decisions: 'Keep runtime state local',
     nextActions: 'Recreate Task and verify implementation', verification: 'Pending independent verification',
