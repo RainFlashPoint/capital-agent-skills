@@ -96,7 +96,7 @@ test('loadHeadlessCapabilities fails closed to baseline and emitHeadlessEvidence
     },
     fetchImpl: async (url, init) => {
       posted.push({ url, body: JSON.parse(init.body) })
-      return { ok: true, status: 200, json: async () => ({ accepted: 1, rejected: 0 }) }
+      return { ok: true, status: 200, json: async () => ({ code: 0, ok: true, data: { accepted: 1, rejected: 0 } }) }
     },
   })
   assert.equal(event.source, 'capital-agent-skills-headless')

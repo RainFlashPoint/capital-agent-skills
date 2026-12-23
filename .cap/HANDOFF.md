@@ -1,20 +1,19 @@
 {
   "schema": "cap-team-handoff/v1",
   "repository": "remote:github.com/RainFlashPoint/capital-agent-skills",
-  "branch": "fix/handoff-private-ipv4-guard",
-  "baseCommit": "6f0d28d9d68cda35f8b88d7f4265f640bb6a5d38",
-  "sourceCommit": "eee698e5fc4ca8ed13823df78c19bbf6e4fb1375",
-  "sourceTree": "8867e69eca1bf0138be0574864b294a99c004c49",
+  "branch": "fix/headless-harness-verified-ack-fixture",
+  "baseCommit": "6d1bf4386946a7d5e11d327ca4b2d4ef953eb785",
+  "sourceCommit": "cce62afe8f72149934c333a732603a1488da32c6",
+  "sourceTree": "e23e0e207dcd6d9dd97f97f81671a104c6c89cfa",
   "changedFiles": [
-    "scripts/cap-team-handoff.mjs",
-    "scripts/test-git-hook.mjs"
+    "scripts/test-headless-harness.mjs"
   ],
-  "intent": "Block private IPv4 literals in team handoff drafts so committed handoff metadata always satisfies the open-source security audit.",
-  "decisions": "Added RFC1918 private IPv4 pattern detection to SENSITIVE in scripts/cap-team-handoff.mjs, added a regression assertion in scripts/test-git-hook.mjs, and regenerated a clean team handoff.",
-  "nextActions": "Merge pull request into main and confirm GitHub Actions CI passes all audit and regression gates.",
-  "verification": "Sixteen test-git-hook cases, release-contract worktree check, and validate-skills open-source audit passed.",
-  "invalidatesOn": "Changes to open-source audit redaction rules or team handoff schema.",
+  "intent": "Align test-headless-harness remote trajectory sink stub with the verified business response contract introduced in PR 55.",
+  "decisions": "Updated the mock fetch response in scripts/test-headless-harness.mjs to return code 0, ok true, and data accepted 1 rejected 0 matching the server trajectory ingestion contract.",
+  "nextActions": "Merge pull request into main and verify GitHub Actions Node regression job passes.",
+  "verification": "test-headless-harness (3/3), test-pre-freeze-skills-retry, release-contract check, and validate-skills open-source audit passed.",
+  "invalidatesOn": "Changes to remote trajectory sink acknowledgment schema.",
   "verificationStatus": "pending-verification",
   "nonTransferable": "Task / Session / authorization / Gate / Delivery / Outbox / PASS",
-  "summarySha256": "2dc70f16db33810b59c7ac4b24a7bc3c7992b8ad446550ffb764763f8ddaaa8c"
+  "summarySha256": "7b6a765f11deeaecdb90724222735bcc7a7c2e17f0ce3f8c6b4630fcc6ce7565"
 }
