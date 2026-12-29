@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { lstat, mkdtemp, mkdir, readFile, readlink, realpath, symlink, writeFile } from 'fs/promises'
+import { lstat, utimes, mkdtemp, mkdir, readFile, readlink, realpath, symlink, writeFile } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { activationRuleBlock, activationRuleTargets, bootstrapLocalTestProvider, checkLocalTestProvider, checkPlatformConnection, checkPlatformHandshake, clientRestartNotice, codexConfigPath, cursorMcpConfigPath, hasActivationRule, hasCodexMcpConfig, hasCursorMcpConfig, hasSkillLink, inspectClaudeMcpConfig, inspectCodexMcpConfig, inspectCursorMcpConfig, inspectInstallationState, inspectInstallManifest, inspectLegacyCodexSkills, inspectLocalTestProvider, installActivationRule, installClaudeMcpConfig, installCodexMcpConfig, installCursorActivationRule, installCursorMcpConfig, installLocalTestProvider, installSkillLinks, installationNeedsAttention, isCompatibleLocalNode, isCompatibleMcpNode, legacySkillNames, migrateLegacyCodexSkills, minimumLocalNodeVersion, minimumMcpNodeVersion, normalizeServerUrl, parseSetupArgs, pollDeviceAuthorization, probeRemoteMcp, publicSkillNames, refreshActivationRules, resolveSystemAddresses, skillTargets, systemCurlJson, writeInstallManifest } from './setup-lib.mjs'
@@ -555,6 +555,21 @@ test('installs local provider runtime and test-only credentials with a valid doc
 })
 
 test('offline refresh replaces only the linked managed instructions, preserving client settings', async () => {
+  const { home, source, rules, legacy } = await ruleFixture()
+  for (const target of [rules.codex, rules.claude]) await installActivationRule(target, legacy)
+  await writeFile(rules.codex, 'before\n' + legacy + '\nafter\n')
+  await writeFile(codexConfigPath(home), 'user settings')
+  for (let i = 0; i < 2; i++) assert.deepEqual(await refreshActivationRules(home, source), ['codex'])
+  assert.equal(await readFile(rules.codex, 'utf8'), 'before\n' + activationRuleBlock + '\nafter\n')
+  assert.equal(await readFile(rules.claude, 'utf8'), legacy + '\n')
+  assert.equal(await readFile(codexConfigPath(home), 'utf8'), 'user settings')
+  assert.equal((await inspectInstallManifest(home, source)).ok, true)
+  await writeFile(join(source, 'pending'), 'local')
+  await assert.rejects(refreshActivationRules(home, source), /未提交改动/)
+  await assert.rejects(refreshActivationRules(home, home), /现有安装/)
+})
+
+async function ruleFixture() {
   const home = await realpath(await mkdtemp(join(tmpdir(), 'cap-rules-')))
   const source = join(home, 'skills-source')
   const rules = activationRuleTargets(home)
@@ -569,15 +584,123 @@ test('offline refresh replaces only the linked managed instructions, preserving 
   await mkdir(targets.codex, { recursive: true })
   await symlink(join(source, 'skills/cap'), join(targets.codex, 'cap'), process.platform === 'win32' ? 'junction' : 'dir')
   const legacy = '<!-- capital-agent:auto-activation:start -->\n--quick\n<!-- capital-agent:auto-activation:end -->'
-  for (const target of [rules.codex, rules.claude]) await installActivationRule(target, legacy)
-  await writeFile(rules.codex, 'before\n' + legacy + '\nafter\n')
-  await writeFile(codexConfigPath(home), 'user settings')
-  for (let i = 0; i < 2; i++) assert.deepEqual(await refreshActivationRules(home, source), ['codex'])
-  assert.equal(await readFile(rules.codex, 'utf8'), 'before\n' + activationRuleBlock + '\nafter\n')
+  return { home, source, rules, targets, git, legacy }
+}
+
+test('checks repair owned rules on a current cached install, without rewriting unchanged files or the manifest', async () => {
+  const { home, source, rules, targets, git, legacy } = await ruleFixture()
+  const head = git('rev-parse', 'HEAD').toString().trim()
+  const branch = git('branch', '--show-current').toString().trim()
+  git('remote', 'add', 'origin', 'https://git.example.com/team/skills.git')
+  for (const client of ['claude', 'cursor']) {
+    await mkdir(targets[client], { recursive: true })
+    await symlink(join(source, 'skills/cap'), join(targets[client], 'cap'), process.platform === 'win32' ? 'junction' : 'dir')
+  }
+  let probes = 0
+  const check = () => inspectInstallationState(home, source, { repairRules: true, remoteResolver: async () => {
+    probes++
+    return { remoteHead: head, remoteRef: 'refs/heads/' + branch }
+  } })
+  assert.equal((await check()).status, 'current')
+  const manifest = join(home, '.capital-agent/install-manifest.json')
+  const sentinel = new Date('2020-01-01T00:00:00Z')
+  await utimes(manifest, sentinel, sentinel)
+  const before = '---\r\nalwaysApply: true\r\n---\r\n个人规则\r\n'
+  for (const path of Object.values(rules)) await installActivationRule(path, legacy)
+  await writeFile(rules.cursor, before + legacy.replaceAll('\n', '\r\n') + '\r\nkeep\r\n')
+  const result = await check()
+  assert.equal(result.status, 'current')
+  assert.deepEqual(result.ruleRefresh, { updated: ['codex', 'claude', 'cursor'], failed: [] })
+  assert.equal(await readFile(rules.cursor, 'utf8'), before + activationRuleBlock.replaceAll('\n', '\r\n') + '\r\nkeep\r\n')
+  for (const path of Object.values(rules)) await utimes(path, sentinel, sentinel)
+  assert.equal((await check()).ruleRefresh, undefined)
+  for (const path of [...Object.values(rules), manifest]) assert.equal((await lstat(path)).mtimeMs, sentinel.getTime())
+  assert.equal(probes, 1)
+})
+
+test('auto refresh will not create missing rules, overwrite ambiguous markers or touch unlinked clients', async () => {
+  const { home, source, rules, legacy } = await ruleFixture()
+  const check = () => inspectInstallationState(home, source, { offline: true, repairRules: true })
+  await installActivationRule(rules.claude, legacy)
+  await check()
+  await assert.rejects(readFile(rules.codex), { code: 'ENOENT' })
+  await mkdir(join(home, '.codex'), { recursive: true })
+  for (const bad of ['custom only', 'example ' + legacy, legacy + '\n' + legacy, legacy.split('\n')[0] + '\nunfinished']) {
+    await writeFile(rules.codex, bad)
+    const state = await check()
+    if (bad !== 'custom only') assert.deepEqual(state.ruleRefresh.failed, ['codex'])
+    assert.equal(await readFile(rules.codex, 'utf8'), bad)
+  }
   assert.equal(await readFile(rules.claude, 'utf8'), legacy + '\n')
-  assert.equal(await readFile(codexConfigPath(home), 'utf8'), 'user settings')
-  assert.equal((await inspectInstallManifest(home, source)).ok, true)
-  await writeFile(join(source, 'pending'), 'local')
-  await assert.rejects(refreshActivationRules(home, source), /未提交改动/)
-  await assert.rejects(refreshActivationRules(home, home), /现有安装/)
+  await writeFile(rules.codex, legacy)
+  await writeFile(join(source, 'not-ready'), 'pending')
+  await check()
+  assert.equal(await readFile(rules.codex, 'utf8'), legacy)
+})
+
+test('managed rule refresh skips a foreign installation and does not follow a linked rules file', async () => {
+  const { home, source, rules, legacy } = await ruleFixture()
+  await installActivationRule(rules.codex, legacy)
+  const check = () => inspectInstallationState(home, source, { offline: true, repairRules: true })
+  const foreign = join(home, 'other-installation')
+  await mkdir(foreign)
+  await writeInstallManifest(home, foreign)
+  await check()
+  assert.equal(await readFile(rules.codex, 'utf8'), legacy + '\n')
+  if (process.platform === 'win32') return
+  await writeInstallManifest(home, source)
+  const { rename } = await import('node:fs/promises')
+  const external = join(home, 'personal.md')
+  await rename(rules.codex, external)
+  await symlink(external, rules.codex)
+  assert.deepEqual((await check()).ruleRefresh.failed, ['codex'])
+  assert.equal(await readFile(external, 'utf8'), legacy + '\n')
+  assert.equal((await lstat(rules.codex)).isSymbolicLink(), true)
+})
+
+test('fast-forwarded checkout with a previous manifest uses confirmed remote HEAD and keeps unrelated install drift visible', async () => {
+  const { home, source, rules, git, legacy } = await ruleFixture()
+  await installActivationRule(rules.codex, legacy)
+  git('remote', 'add', 'origin', 'https://git.example.com/team/skills.git')
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '--allow-empty', '-qm', 'latest')
+  const head = git('rev-parse', 'HEAD').toString().trim()
+  const branch = git('branch', '--show-current').toString().trim()
+  const offline = await inspectInstallationState(home, source, { repairRules: true, offline: true })
+  assert.equal(offline.ruleRefresh, undefined)
+  const remoteResolver = async () => ({ remoteHead: head, remoteRef: 'refs/heads/' + branch })
+  await inspectInstallationState(home, source, { remoteResolver })
+  const cachedOffline = await inspectInstallationState(home, source, { repairRules: true, offline: true })
+  assert.equal(cachedOffline.remote.source, 'cache')
+  assert.equal(cachedOffline.ruleRefresh, undefined)
+  assert.equal(await readFile(rules.codex, 'utf8'), legacy + '\n')
+  const result = await inspectInstallationState(home, source, { repairRules: true, remoteResolver })
+  assert.equal(result.status, 'install_drifted')
+  assert.deepEqual(result.ruleRefresh.updated, ['codex'])
+  assert.equal(await readFile(rules.codex, 'utf8'), activationRuleBlock + '\n')
+})
+
+test('auto refresh rechecks once after advancing past a cached head and still refuses genuine local changes', async () => {
+  const { home, source, rules, git, legacy } = await ruleFixture()
+  git('remote', 'add', 'origin', 'https://git.example.com/team/skills.git')
+  const branch = git('branch', '--show-current').toString().trim()
+  const current = () => git('rev-parse', 'HEAD').toString().trim()
+  const advance = () => git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '--allow-empty', '-qm', 'advance')
+  let remoteHead = current()
+  let probes = 0
+  const check = () => inspectInstallationState(home, source, { repairRules: true, remoteResolver: async () => {
+    probes++
+    return { remoteHead, remoteRef: 'refs/heads/' + branch }
+  } })
+  await check()
+  await installActivationRule(rules.codex, legacy)
+  advance()
+  remoteHead = current()
+  assert.deepEqual((await check()).ruleRefresh.updated, ['codex'])
+  assert.equal(probes, 2)
+  await writeFile(rules.codex, legacy)
+  advance()
+  assert.equal((await check()).remote.status, 'local_ahead')
+  assert.equal((await check()).ruleRefresh, undefined)
+  assert.equal(probes, 3)
+  assert.equal(await readFile(rules.codex, 'utf8'), legacy)
 })

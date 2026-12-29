@@ -301,11 +301,12 @@ export async function inspectCapStatus({ repoRoot = '.', homeDir = homedir(), fe
   const configPath = join(homeDir, '.config/capital-agent/env')
   const configText = await readFile(configPath, 'utf8').catch(() => '')
   const config = Object.fromEntries(configText.split(/\r?\n/).map(line => line.match(/^([A-Z0-9_]+)=(.*)$/)).filter(Boolean).map(match => [match[1], match[2]]))
-  const installProbe = await inspectInstallationState(homeDir, packageRoot, { offline })
+  const installProbe = await inspectInstallationState(homeDir, packageRoot, { offline, repairRules: !verifyRootOnly })
   const installation = installProbe.status === 'unmanaged'
     ? { status: 'unmanaged', upgradeRecommended: false, bootstrapRecommended: true, reason: 'manifest_missing', changedFiles: [], sourceRoot: packageRoot, nextActions: [{ kind: 'bootstrap_local_skills', label: '初始化本地 Skills 安装清单', reason: 'manifest_missing', requiresUser: false }] }
     : {
         status: installProbe.status,
+        ...(installProbe.ruleRefresh && { ruleRefresh: installProbe.ruleRefresh }),
         conditions: installProbe.conditions || [],
         upgradeRecommended: installProbe.upgradeRecommended === true && installProbe.safeToUpgrade === true,
         updateAvailable: installProbe.remote?.status === 'remote_update_available',
@@ -830,6 +831,7 @@ export function compactCapStatus(result = {}) {
     installation: {
       status: installation.status || '',
       conditions: installation.conditions || [],
+      ...(installation.ruleRefresh && { ruleRefresh: installation.ruleRefresh }),
       upgradeRecommended: installation.upgradeRecommended === true,
       updateAvailable: installation.updateAvailable === true,
       safeToUpgrade: installation.safeToUpgrade === true,
@@ -991,6 +993,8 @@ function render(result) {
   const task = result.task.id || (result.mode === 'platform_ready' ? '待创建' : '未关联')
   return [
     'CAP CLIENT HANDSHAKE',
+    result.installation?.ruleRefresh?.updated.length ? `已自动更新托管规则 ${result.installation.ruleRefresh.updated.join('、')}，新会话生效。` : '',
+    result.installation?.ruleRefresh?.failed.length ? `未能更新托管规则 ${result.installation.ruleRefresh.failed.join('、')}，请检查标记和文件权限。` : '',
     `模式：${result.mode}`,
     `平台：${connected}`,
     `仓库：${result.repository.remote || result.repository.root}`,
