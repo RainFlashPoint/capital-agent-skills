@@ -2,7 +2,7 @@
 
 把 Coding Agent 的需求、实现、测试、评审、发布和经验复用变成一条可恢复、可验证、可移植的研发主线。
 
-<!-- release-version: 0.14.8 -->
+<!-- release-version: 0.14.9 -->
 
 [![CI](https://github.com/RainFlashPoint/capital-agent-skills/actions/workflows/ci.yml/badge.svg)](https://github.com/RainFlashPoint/capital-agent-skills/actions/workflows/ci.yml)
 [![Release Check](https://github.com/RainFlashPoint/capital-agent-skills/actions/workflows/release-check.yml/badge.svg)](https://github.com/RainFlashPoint/capital-agent-skills/actions/workflows/release-check.yml)
@@ -10,7 +10,7 @@
 
 ## 公开状态与证据
 
-当前候选版本：`v0.14.8`。版本单一事实源是 [`.claude-plugin/plugin.json`](.claude-plugin/plugin.json)；marketplace、README、CHANGELOG、Tag 与 GitHub Release 的关系由 `scripts/release-contract.mjs` 确定性检查。
+当前候选版本：`v0.14.9`。版本单一事实源是 [`.claude-plugin/plugin.json`](.claude-plugin/plugin.json)；marketplace、README、CHANGELOG、Tag 与 GitHub Release 的关系由 `scripts/release-contract.mjs` 确定性检查。
 
 公开证据按入口区分：
 
@@ -22,6 +22,8 @@
 | `node scripts/node-test-runner.mjs --stress` | 显式执行 Outbox 的 40 次并发写入压力覆盖 | 常规回归已通过 |
 | GitHub Actions | 提交到 GitHub 后，各公开 runner 的真实结果 | 私有 Server/Harness 的状态 |
 | Tag + GitHub Release | 某个公开 Commit 已按发布 workflow 建立版本关系 | 尚未创建的候选版本已发布 |
+
+`v0.14.9` 支持同一会话连续处理多个仓库。直接描述需求即可，Agent 会根据文件和调用关系定位需要修改的仓库。只读参考不创建任务。各仓保留自己的任务、验证结果和提交记录，遇到歧义或改动冲突才询问。
 
 `v0.14.8` 完成了 **Headless SDLC Harness 内核抽离** 与 **Trajectory → Evolution → Runtime 自进化闭环**：抽离零依赖的 `runtime/headless/runner-harness.mjs` 供本地 IDE 与无人值守 Runner 复用；默认采集脱敏任务轨迹并支持非阻塞上报至私有 Server `/api/evolution/skills-events`；支持运行时加载已验证的 Evolution Active Capabilities；补齐 SKL-001～SKL-008（负向信号、指标、知识对账、漂移控制、不可变版本注册表、历史重放、Converge Oracle、受控灰度/回滚）以及工厂级契约守卫与 4 并发有界全量回归。正式发布仍以目标 Commit、Tag、GitHub Actions 与 Release API 回读为准。
 
@@ -128,6 +130,12 @@ node scripts/cap-session-harvester.mjs --once            # 单次试跑验证
 node scripts/cap-session-harvester.mjs --install-daemon  # macOS 安装后台常驻（每 5 分钟增量扫描）
 node scripts/cap-session-harvester.mjs --status          # 查看运行状态与最近统计
 node scripts/cap-session-harvester.mjs --uninstall-daemon
+```
+
+已经通过安装脚本链接到当前 Skills 仓库的同事，可在干净的 `main` 分支更新。以下命令仅刷新已有的客户端托管规则和安装清单，保留登录、MCP 和本地模式设置。完成后新开会话。
+
+```bash
+git pull --ff-only && node scripts/setup.mjs --refresh-rules
 ```
 
 已有安装切换 Server 地址或原地重注册（拉取最新主干后**不加 `--upgrade`**）：

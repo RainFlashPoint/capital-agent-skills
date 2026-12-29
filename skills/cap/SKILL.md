@@ -20,7 +20,7 @@ node <loaded-cap-directory>/scripts/cap-package.mjs run scripts/cap-status.mjs <
 
 研发前检查宿主 Capital Agent MCP。`--compact` 返回路由状态；`outputMode=full-fallback`（阻断、纠偏、未知 blocker、异常同步）必须加载完整 `skills/cap-flow/SKILL.md`。
 
-首次检查锁定 canonical Git root 为唯一可写主仓；`.cap`、历史、其他 clone/worktree 路径只能校验，不能选仓。
+按需求、文件和调用链定位，无需报仓名或手动切仓。多仓父目录先只读定位，参考仓不登记。仅在开发目标逐仓运行 `cap-status`，各自绑定或续接 Task/Session、验证、提交和回写。旧 `.cap` 只做校验。歧义或改动冲突再问。
 
 先处理安装：`installation.upgradeRecommended=true` 先升级并重跑；`bootstrapRecommended=true` 初始化清单。已加载旧 Skill 的会话提示新任务验证，不能冒充新版本。
 
@@ -47,7 +47,7 @@ L1/L2 无风险时只加载必要 reference 和当前阶段 Skill。L3/L4、安�
 
 ## 3. 状态分流
 
-- `mode=session_root_blocked`：误入错误目录则回到锁定仓；若用户本轮明确查看或修改另一仓/worktree，直接运行 `scripts/cap-session-root.mjs switch <原仓> <目标仓> --quick` 切换并提示（各仓独立维护 `.cap/STATE.md` 与 Task）；正式跨项目交接才按 `cross-project-handoff.md` 附 `--handoff`。
+- `mode=session_root_blocked`：核对同项目副本。仅迁移或正式交接用 `cap-session-root.mjs switch`，见 `cross-project-handoff.md`。
 - `mode=boundary_blocked`：停止研发；`done` 先严格 Retire，未完成态才可切换。tracked `.cap` 默认阻断，用户授权后方可用 `cap-task-state-switch.mjs --migrate-tracked-active` 原子迁移。
 - `mode=restart_required`：团队配置存在但会话无 MCP。可选启动只保证能聊天；每个新研发任务仍检查 MCP 并尝试团队握手。让用户选择重启，或明确“本次本地继续”后以 `--allow-local-once` 重跑；禁止静默降级。
 - `mode=local_explicit` / `mode=local_fallback_explicit`：只做本地证据，不写平台 Task/Experience/Delivery/Gate/Outbox，只能称本地 PASS。后者绑定运行会话 + 分支 + Task，新会话或 MCP 加载后失效。

@@ -104,7 +104,7 @@ export const isCompatibleLocalNode = version => isCompatibleNode(version, [18, 0
 
 export function parseSetupArgs(argv = []) {
   const value = flag => { const index = argv.indexOf(flag); return index >= 0 ? argv[index + 1] || '' : '' }
-  return { server: value('--server'), local: argv.includes('--local'), project: argv.includes('--project'), doctor: argv.includes('--doctor'), upgrade: argv.includes('--upgrade'), configOnly: argv.includes('--config-only'), codexOnly: argv.includes('--codex-only'), claudeOnly: argv.includes('--claude-only') }
+  return { server: value('--server'), local: argv.includes('--local'), project: argv.includes('--project'), doctor: argv.includes('--doctor'), upgrade: argv.includes('--upgrade'), refreshRules: argv.includes('--refresh-rules'), configOnly: argv.includes('--config-only'), codexOnly: argv.includes('--codex-only'), claudeOnly: argv.includes('--claude-only') }
 }
 
 export const skillTargets = home => ({ codex: join(home, '.agents/skills'), claude: join(home, '.claude/skills'), cursor: join(home, '.cursor/skills') })
@@ -391,7 +391,9 @@ const ACTIVATION_END = '<!-- capital-agent:auto-activation:end -->'
 export const activationRuleBlock = `${ACTIVATION_START}
 ## Capital Agent 自动研发入口
 
-当当前目录位于 Git 仓库中，且用户意图是实现功能、修复问题、重构、补测试、代码评审或发布交付时，必须在实质分析或修改前加载已安装的 \`cap\` Skill。先以用户当前打开的仓库（或本轮明确指定的目标仓）运行 \`scripts/cap-status.mjs\`，防止不同仓库的 \`.cap/STATE.md\` 与 Task 串台；旧 \`.cap\` 中的 worktree 或绝对路径只用于校验，绝不能自动把 A 仓状态写进 B 仓。当用户在同一会话中自然要求查看或修改另一仓库/worktree 时，**不阻断、不强迫重开会话或手写交接摘要**，直接运行 \`scripts/cap-session-root.mjs switch <A> <B> --quick\` 轻量切换目标仓并一句告知（各仓独立维护 Task/Session，目标仓脏文件与本次改动重叠时先确认归属）；仅在需要正式跨项目审计交接时才按 \`cross-project-handoff.md\` 附带 \`--handoff\`。Codex MCP 的磁盘配置允许会话在平台暂时不可达时启动，但这不代表本地模式；团队配置下每个新研发任务仍必须检查当前宿主是否实际暴露 Capital Agent MCP 工具，并把结果作为 \`loaded\` / \`missing\` 传给 \`scripts/cap-status.mjs --mcp-runtime\`，主动尝试平台握手。若返回 \`session_root_blocked\`，属于误入错误目录则回到锁定仓库，属于用户明确跨仓则按上述 \`--quick\` 自动切换。若返回 \`restart_required\`，先提示用户选择“重启后使用团队模式”或“本次明确改用本地模式继续”；用户选择本地继续后，使用 \`--allow-local-once\` 重跑状态检查，本次选择只绑定当前运行会话 + 分支 + Task，不创建平台 Task、不回写经验或 Server Gate，也不修改机器的团队模式配置；新会话或 MCP 恢复加载时必须再次走团队尝试。若 \`CAPITAL_AGENT_MODE=local\`，按纯本地流程完成代码侦察、实现和本地证据，不连接平台、不创建 Task、不写 Outbox；否则按 Skill 要求完成平台握手、创建或绑定统一 Task、实现和证据回写。不要等待用户显式输入 \`$cap\` 或 \`/cap\`。
+当前目录位于 Git 仓库中或包含多个 Git 仓库，且用户意图是实现功能、修复问题、重构、补测试、代码评审或发布交付时，必须在实质分析或修改前加载已安装的 \`cap\` Skill。从当前需求、工作目录、涉及文件和代码调用关系判断改动落点。无需用户报仓库名或手动切仓。在多仓父目录先只读定位，禁止批量登记。只读参考可直接查看，不登记为开发目标。对任务所需的每个独立仓库分别运行 \`scripts/cap-status.mjs\`，按实际 Git 根目录各自创建或续接 Task/Session，分别验证、提交和回写。回到先前仓库时复用该仓任务。旧 \`.cap\` 路径只用来核对，不能替用户选仓。仅当目标仍有歧义或已有改动归属冲突时再询问。
+
+Codex MCP 的磁盘配置允许会话在平台暂时不可达时启动，但这不代表本地模式；团队配置下每个新研发任务仍必须检查当前宿主是否实际暴露 Capital Agent MCP 工具，并把结果作为 \`loaded\` / \`missing\` 传给 \`scripts/cap-status.mjs --mcp-runtime\`，主动尝试平台握手。若返回 \`session_root_blocked\`，先核对同一项目的多个副本和任务归属。若返回 \`restart_required\`，先提示用户选择“重启后使用团队模式”或“本次明确改用本地模式继续”；用户选择本地继续后，使用 \`--allow-local-once\` 重跑状态检查，本次选择只绑定当前运行会话 + 分支 + Task，不创建平台 Task、不回写经验或 Server Gate，也不修改机器的团队模式配置；新会话或 MCP 恢复加载时必须再次走团队尝试。若 \`CAPITAL_AGENT_MODE=local\`，按纯本地流程完成代码侦察、实现和本地证据，不连接平台、不创建 Task、不写 Outbox；否则按 Skill 要求完成平台握手、创建或绑定统一 Task、实现和证据回写。不要等待用户显式输入 \`$cap\` 或 \`/cap\`。
 
 纯问答、概念讨论、调研、翻译、状态查询，以及明确不需要代码或仓库变更的请求，不创建平台 Task。MCP 已加载但远端调用临时失败时，必须明确报告离线降级及影响，不得宣称已经同步；MCP 未加载且团队模式已配置时，必须先取得用户“本次本地继续”的明确选择，不能静默降级。用户的显式指令始终优先。
 ${ACTIVATION_END}`
@@ -438,6 +440,26 @@ export async function hasSkillLink(sourceDir, targetDir, name = 'cap', platform 
     const stat = await lstat(target)
     return stat.isSymbolicLink() && await linkPointsTo(target, join(sourceDir, name), platform)
   } catch { return false }
+}
+
+// A fast-forward updates linked scripts, but each editor also has a copy
+// of the activation instructions. Only refresh managed, linked clients.
+export async function refreshActivationRules(home, sourceRoot) {
+  const root = await realpath(sourceRoot)
+  const manifest = await inspectInstallManifest(home, root)
+  if (manifest.recorded?.sourceRoot !== root) throw new Error('请在现有安装链接的 Skills 仓库更新')
+  if (gitText(root, ['status', '--porcelain'])) throw new Error('Skills 工作区有未提交改动，未刷新入口规则')
+  const targets = skillTargets(home)
+  const refreshed = []
+  for (const [client, path] of Object.entries(activationRuleTargets(home))) {
+    if (!await hasSkillLink(join(root, 'skills'), targets[client])) continue
+    if (!await hasActivationRule(path)) continue
+    await installActivationRule(path)
+    refreshed.push(client)
+  }
+  if (!refreshed.length) throw new Error('未找到当前安装的托管规则，请使用原安装方式重新注册')
+  await writeInstallManifest(home, root)
+  return refreshed
 }
 
 export async function installCursorActivationRule(filePath) {

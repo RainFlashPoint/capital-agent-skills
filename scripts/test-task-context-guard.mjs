@@ -345,7 +345,7 @@ test('context guard rejects a self-consistent sibling worktree after the session
 
   const result = spawnSync('bash', [guard, '--stage', 'implement', repoB], { cwd: repoB, encoding: 'utf8', env })
   assert.equal(result.status, 1)
-  assert.match(result.stderr, /本会话锁定.*拒绝切换/)
+  assert.match(result.stderr, /未登记当前工作目录.*cap-status/)
 })
 
 test('missing test evidence blocks the workflow', () => {
