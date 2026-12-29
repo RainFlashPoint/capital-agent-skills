@@ -252,7 +252,7 @@ function classifyRemoteState(root, localHead, observed, options = {}) {
 }
 
 export function installationNeedsAttention(state = {}) {
-  if (!state.local?.ok || state.workingTreeModified) return true
+  if (!state.local?.ok || state.workingTreeModified || state.ruleRefresh?.failed.length) return true
   return !['current', 'offline_unknown'].includes(state.status)
 }
 
@@ -276,7 +276,11 @@ export async function inspectInstallationState(home, sourceRoot, options = {}) {
   const root = local.current?.sourceRoot || local.recorded?.sourceRoot || resolve(sourceRoot)
   const localHead = local.current?.sourceCommit || ''
   let workingTreeModified = false
-  try { workingTreeModified = Boolean(gitText(root, ['status', '--porcelain'])) } catch {}
+  let workingTreeClean = false
+  try {
+    workingTreeModified = Boolean(gitText(root, ['status', '--porcelain']))
+    workingTreeClean = !workingTreeModified
+  } catch { /* An unreadable checkout cannot authorize a background write. */ }
   const remoteUrl = (() => { try { return gitText(root, ['remote', 'get-url', 'origin']) } catch { return '' } })()
   const cache = await readUpdateCache(home)
   const cacheKey = createHash('sha256').update(`${root}\n${remoteUrl}`).digest('hex')
@@ -286,8 +290,12 @@ export async function inspectInstallationState(home, sourceRoot, options = {}) {
   const cacheFresh = Boolean(cached?.remoteHead && now - Number(cached.checkedAtMs || 0) >= 0 && now - Number(cached.checkedAtMs || 0) < ttlMs)
   let remote
   if (cacheFresh) remote = classifyRemoteState(root, localHead, { ...cached, source: 'cache', cacheFresh: true }, { remoteUrl, timeoutMs: options.timeoutMs })
-  else if (options.offline || !remoteUrl) remote = { status: 'offline_unknown', error: options.offline ? 'offline_requested' : 'origin_missing', checkedAtMs: now, source: 'none', cacheFresh: false }
-  else {
+  // A manual pull can move HEAD beyond the cached remote tip. Verify the new
+  // head once before treating it as an unpublished local commit.
+  const recheckHead = options.repairRules && workingTreeClean && !options.offline &&
+    remote?.status === 'local_ahead' && cached.observedLocalHead !== localHead
+  if (!cacheFresh && (options.offline || !remoteUrl)) remote = { status: 'offline_unknown', error: options.offline ? 'offline_requested' : 'origin_missing', checkedAtMs: now, source: 'none', cacheFresh: false }
+  else if (!cacheFresh || recheckHead) {
     try {
       const resolved = options.remoteResolver
         ? await options.remoteResolver({ root, remoteUrl, timeoutMs: Number(options.timeoutMs || 2000) })
@@ -318,7 +326,16 @@ export async function inspectInstallationState(home, sourceRoot, options = {}) {
                 : conditions.includes('remote_relation_unknown') ? 'remote_relation_unknown'
         : conditions.includes('offline_unknown') ? 'offline_unknown' : 'current'
   const upgradeRecommended = !local.ok || remote.status === 'remote_update_available'
-  return { status, conditions, local, remote, workingTreeModified, safeToUpgrade: remote.status === 'remote_update_available' && !workingTreeModified, upgradeRecommended, bootstrapRecommended: false }
+  const result = { status, conditions, local, remote, workingTreeModified, safeToUpgrade: remote.status === 'remote_update_available' && !workingTreeModified, upgradeRecommended, bootstrapRecommended: false }
+  // A direct fast-forward can leave an older manifest. Only a verified remote
+  // HEAD may stand in for it. Offline, require an exact local manifest match.
+  const trusted = (remote.status === 'current' && (!options.offline || local.ok)) ||
+    (remote.status === 'offline_unknown' && local.ok)
+  if (options.repairRules && trusted && workingTreeClean && local.current?.sourceRoot === local.recorded.sourceRoot) {
+    const { updated, failed } = await syncLinkedActivationRules(home, root)
+    if (updated.length || failed.length) result.ruleRefresh = { updated, failed }
+  }
+  return result
 }
 
 async function packageSkillNames(sourceDir) {
@@ -442,24 +459,72 @@ export async function hasSkillLink(sourceDir, targetDir, name = 'cap', platform 
   } catch { return false }
 }
 
-// A fast-forward updates linked scripts, but each editor also has a copy
-// of the activation instructions. Only refresh managed, linked clients.
+// The Git cache says nothing about the instructions copied into each editor.
+// Never bootstrap a missing block during a background check.
+async function syncManagedBlock(path, block) {
+  const info = await lstat(path).catch(error => {
+    if (error.code === 'ENOENT') return null
+    throw error
+  })
+  if (!info) return null
+  if (!info.isFile() || info.nlink !== 1) throw new Error('unsafe_rule_file')
+  const original = await readFile(path, 'utf8')
+  const start = original.indexOf(ACTIVATION_START)
+  const end = original.indexOf(ACTIVATION_END)
+  if (start < 0 && end < 0) return null
+  if (start < 0 || end < start || original.lastIndexOf(ACTIVATION_START) !== start ||
+      original.lastIndexOf(ACTIVATION_END) !== end || original.includes('\uFFFD')) {
+    throw new Error('ambiguous_rule_block')
+  }
+  const after = end + ACTIVATION_END.length
+  if ((start && original[start - 1] !== '\n' && original.slice(0, start) !== '\uFEFF') ||
+      (after < original.length && !/^\r?\n/.test(original.slice(after)))) throw new Error('inline_rule_markers')
+  const current = original.slice(start, after)
+  if (current.replaceAll('\r\n', '\n') === block) return false
+  const replacement = current.includes('\r\n') ? block.replaceAll('\n', '\r\n') : block
+  const next = original.slice(0, start) + replacement + original.slice(after)
+
+  const temporary = path + '.' + randomUUID() + '.tmp'
+  await writeFile(temporary, next, { flag: 'wx', mode: info.mode & 0o777 })
+  try {
+    await chmod(temporary, info.mode & 0o777)
+    const latest = await lstat(path)
+    if (latest.dev !== info.dev || latest.ino !== info.ino || latest.mode !== info.mode || await readFile(path, 'utf8') !== original) {
+      throw new Error('client_rules_changed')
+    }
+    await rename(temporary, path)
+    return true
+  } finally {
+    await unlink(temporary).catch(() => {})
+  }
+}
+
+async function syncLinkedActivationRules(home, root) {
+  const targets = skillTargets(home)
+  const managed = [], updated = [], failed = []
+  for (const [client, path] of Object.entries(activationRuleTargets(home))) {
+    if (!await hasSkillLink(join(root, 'skills'), targets[client])) continue
+    try {
+      const changed = await syncManagedBlock(path, client === 'cursor' ? cursorActivationRuleBlock : activationRuleBlock)
+      if (changed !== null) managed.push(client)
+      if (changed) updated.push(client)
+    } catch {
+      failed.push(client)
+    }
+  }
+  return { managed, updated, failed }
+}
+
 export async function refreshActivationRules(home, sourceRoot) {
   const root = await realpath(sourceRoot)
   const manifest = await inspectInstallManifest(home, root)
   if (manifest.recorded?.sourceRoot !== root) throw new Error('请在现有安装链接的 Skills 仓库更新')
   if (gitText(root, ['status', '--porcelain'])) throw new Error('Skills 工作区有未提交改动，未刷新入口规则')
-  const targets = skillTargets(home)
-  const refreshed = []
-  for (const [client, path] of Object.entries(activationRuleTargets(home))) {
-    if (!await hasSkillLink(join(root, 'skills'), targets[client])) continue
-    if (!await hasActivationRule(path)) continue
-    await installActivationRule(path)
-    refreshed.push(client)
-  }
-  if (!refreshed.length) throw new Error('未找到当前安装的托管规则，请使用原安装方式重新注册')
-  await writeInstallManifest(home, root)
-  return refreshed
+  const { managed, failed } = await syncLinkedActivationRules(home, root)
+  if (failed.length) throw new Error('请检查客户端托管标记和文件权限 ' + failed.join('、'))
+  if (!managed.length) throw new Error('未找到当前安装的托管规则，请使用原安装方式重新注册')
+  if (!manifest.ok) await writeInstallManifest(home, root)
+  return managed
 }
 
 export async function installCursorActivationRule(filePath) {

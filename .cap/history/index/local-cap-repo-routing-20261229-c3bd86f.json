@@ -1,0 +1,57 @@
+{
+  "schemaVersion": 1,
+  "taskId": "local-cap-repo-routing-20261229-c3bd86f",
+  "parentTaskId": "",
+  "title": "同一会话处理多个独立项目并隔离提交归属",
+  "intentSummary": "按任务识别目标仓库，保护各自任务、验证、提交、交付记录及已有工作。",
+  "keywords": [
+    "cap-status",
+    "project identity",
+    "activation rules"
+  ],
+  "branch": "fix/cap-repository-routing",
+  "baseCommit": "c3bd86f007f2cf50a7c7e8151e66746a0171c1a0",
+  "deliveryCommit": "496246b1128205b5a1c9d1d08971360401ff2910",
+  "completedAt": "2026-12-29",
+  "status": "completed",
+  "knowledgeDisposition": "pending-sync",
+  "artifactRoot": ".cap/history/local-cap-repo-routing-20261229-c3bd86f",
+  "experienceIndex": {
+    "schema": "cap-experience-index/v1",
+    "title": "同一会话跨项目时让提交和上报使用同一套归属校验",
+    "sourceCommit": "496246b1128205b5a1c9d1d08971360401ff2910",
+    "retrievalCues": [
+      "当开发者在同一会话改动独立项目并返回原项目，或原工作目录更换了项目时。",
+      "cap-status、session_root_mismatch、旧登记、提交后上报、工作目录。",
+      "Git 提交信息没有旧任务标记，但提交回执仍排入另一个任务的队列。"
+    ],
+    "problemPatterns": [
+      "进入新仓时反复强制交接，误用旧记录时还会产生跨任务交付。",
+      "单一登记与多个开发目标冲突。提交钩子与交付模块分别取任务，后者没有检查分支和工作目录。"
+    ],
+    "decisionRules": [
+      "当一个会话涉及多个独立项目时，应先辨别开发目标与只读参考，按项目分别建档并在使用时重新验证。"
+    ],
+    "invalidationSignals": [
+      "宿主会话标识、工作区身份算法、任务字段或提交回传协议变化。"
+    ],
+    "entryPoints": [
+      "inspectCapStatus、inspectSessionRoot、buildCommitDelivery。"
+    ],
+    "symbols": [
+      "inspectCapStatus",
+      "inspectSessionRoot",
+      "buildCommitDelivery",
+      "Outbox"
+    ],
+    "invariants": [
+      "只读项目不登记，单纯移动目录不转移任务。已有任务的证据、交付与 Outbox 保留在原仓。"
+    ],
+    "codePaths": [
+      "scripts/cap-session-root.mjs",
+      "scripts/client-delivery.mjs",
+      "scripts/prepare-commit-msg.mjs"
+    ],
+    "path": ".cap/history/local-cap-repo-routing-20261229-c3bd86f/experience.md"
+  }
+}

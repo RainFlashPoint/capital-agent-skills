@@ -57,6 +57,10 @@ function run(command, values, options={}) {
   }
   return execFileSync(command,values,{stdio:'inherit',...options})
 }
+function reportRuleRefresh(state) {
+  if (state.ruleRefresh?.updated.length) process.stdout.write(`已自动更新托管规则 ${state.ruleRefresh.updated.join('、')}，新会话生效。\n`)
+  if (state.ruleRefresh?.failed.length) process.stdout.write(`未能更新托管规则 ${state.ruleRefresh.failed.join('、')}，请检查标记和文件权限。\n`)
+}
 function installStateDetail(state, localMode = false) {
   const local = state.local || {}
   const current = local.current || {}
@@ -98,8 +102,9 @@ if (args.doctor && args.local) {
   const codexActivation = await hasActivationRule(rules.codex)
   const claudeActivation = await hasActivationRule(rules.claude)
   const cursorActivation = await hasActivationRule(rules.cursor)
-  const installState = await inspectInstallationState(homedir(), root)
+  const installState = await inspectInstallationState(homedir(), root, { repairRules: true })
   const legacySkills = await inspectLegacyCodexSkills(homedir(), join(root, 'skills'))
+  reportRuleRefresh(installState)
   const installDetail = installStateDetail(installState, true)
   process.stdout.write(`运行模式: 本地（显式）\n安装源码一致性: ${installDetail}\n旧版 Codex Skill 隔离: ${legacySkillDetail(legacySkills)}\nCodex Skill: ${codexSkill?'PASS':'未安装'}\nClaude Skill: ${claudeSkill?'PASS':'未安装'}\nCursor Skill: ${cursorSkill?'PASS':'未安装'}\nCodex 自动进入 Cap: ${codexActivation?'PASS':'FAIL'}\nClaude 自动进入 Cap: ${claudeActivation?'PASS':'FAIL'}\nCursor 自动进入 Cap: ${cursorActivation?'PASS':'FAIL'}\n平台 / MCP / Test Provider: 本地模式跳过\n当前会话加载状态: Doctor 只能验证磁盘配置；已打开的客户端需重启后才会加载更新。\n`)
   if (installationNeedsAttention(installState) || !legacySkills.ok || (!codexSkill && !claudeSkill && !cursorSkill) || !codexActivation || !claudeActivation || !cursorActivation) process.exitCode = 1
@@ -134,8 +139,9 @@ if (args.doctor) {
   const codexActivation = await hasActivationRule(rules.codex)
   const claudeActivation = await hasActivationRule(rules.claude)
   const cursorActivation = await hasActivationRule(rules.cursor)
-  const installState = await inspectInstallationState(homedir(), root)
+  const installState = await inspectInstallationState(homedir(), root, { repairRules: true })
   const legacySkills = await inspectLegacyCodexSkills(homedir(), join(root, 'skills'))
+  reportRuleRefresh(installState)
   const installDetail = installStateDetail(installState)
   const label = (state,index) => {
     if (!state.registered) return '未注册'
@@ -151,7 +157,13 @@ if (args.doctor) {
 }
 
 if (args.upgrade) {
-  const updateState = await inspectInstallationState(homedir(), root)
+  const updateState = await inspectInstallationState(homedir(), root, { repairRules: true })
+  reportRuleRefresh(updateState)
+  if (updateState.status === 'current') {
+    const detail = installStateDetail(updateState, args.local)
+    process.stdout.write(`Skills 源码已是最新版本 ${detail}\n`)
+    process.exit(updateState.ruleRefresh?.failed.length ? 1 : 0)
+  }
   if (updateState.workingTreeModified) throw new Error('工作区存在未提交或未跟踪改动，已拒绝自动 pull；请先提交、转移或明确处理这些改动。')
   if (!updateState.safeToUpgrade) throw new Error(`当前安装状态 ${updateState.status} 未证明是远端默认分支的可快进落后状态，已拒绝自动 pull。`)
   const remoteBranch = String(updateState.remote?.remoteRef || '').replace(/^refs\/heads\//, '')

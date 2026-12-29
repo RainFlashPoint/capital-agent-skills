@@ -2,7 +2,7 @@
 
 把 Coding Agent 的需求、实现、测试、评审、发布和经验复用变成一条可恢复、可验证、可移植的研发主线。
 
-<!-- release-version: 0.14.9 -->
+<!-- release-version: 0.14.10 -->
 
 [![CI](https://github.com/RainFlashPoint/capital-agent-skills/actions/workflows/ci.yml/badge.svg)](https://github.com/RainFlashPoint/capital-agent-skills/actions/workflows/ci.yml)
 [![Release Check](https://github.com/RainFlashPoint/capital-agent-skills/actions/workflows/release-check.yml/badge.svg)](https://github.com/RainFlashPoint/capital-agent-skills/actions/workflows/release-check.yml)
@@ -10,7 +10,7 @@
 
 ## 公开状态与证据
 
-当前候选版本：`v0.14.9`。版本单一事实源是 [`.claude-plugin/plugin.json`](.claude-plugin/plugin.json)；marketplace、README、CHANGELOG、Tag 与 GitHub Release 的关系由 `scripts/release-contract.mjs` 确定性检查。
+当前候选版本：`v0.14.10`。版本单一事实源是 [`.claude-plugin/plugin.json`](.claude-plugin/plugin.json)；marketplace、README、CHANGELOG、Tag 与 GitHub Release 的关系由 `scripts/release-contract.mjs` 确定性检查。
 
 公开证据按入口区分：
 
@@ -132,7 +132,9 @@ node scripts/cap-session-harvester.mjs --status          # 查看运行状态与
 node scripts/cap-session-harvester.mjs --uninstall-daemon
 ```
 
-已经通过安装脚本链接到当前 Skills 仓库的同事，可在干净的 `main` 分支更新。以下命令仅刷新已有的客户端托管规则和安装清单，保留登录、MCP 和本地模式设置。完成后新开会话。
+从 `0.14.10` 起，日常研发入口和安装诊断会自动核对已链接的 Codex、Claude、Cursor 托管规则。即使代码已经最新或命中版本缓存，旧规则也会自动更新，新会话生效。内容一致时不写文件。离线时只有本地安装清单与源码一致才会更新。
+
+自动检查保留个人指令、登录、MCP 和运行模式。Skills 仓库有未提交变更、安装来源不匹配时跳过。客户端标记残缺或重复时保留原文并报告。需要手动排查时，仍可在安装仓库的干净主干上执行以下命令。
 
 ```bash
 git pull --ff-only && node scripts/setup.mjs --refresh-rules

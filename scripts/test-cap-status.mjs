@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { cp, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { cp, mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { join } from 'node:path'
@@ -643,4 +643,34 @@ test('status keeps an unmanaged install usable while exposing bootstrap guidance
   assert.equal(result.installation.bootstrapRecommended, true)
   assert.equal(result.workflow.action, '项目了解')
   assert.equal(result.nextActions[0].kind, 'bootstrap_local_skills')
+})
+
+test('development status repairs old managed instructions offline and returns a compact receipt', async t => {
+  const repo = await fixture()
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'cap-rule-home-')))
+  const source = await realpath(await fixture())
+  t.after(() => Promise.all([repo, home, source].map(path => rm(path, { recursive: true, force: true }))))
+  const packageRoot = fileURLToPath(new URL('..', import.meta.url))
+  for (const path of ['scripts', 'runtime', 'ontology', 'skills', '.claude-plugin']) await cp(join(packageRoot, path), join(source, path), { recursive: true })
+  execFileSync('git', ['add', '.'], { cwd: source })
+  execFileSync('git', ['commit', '-qm', 'linked package'], { cwd: source })
+  const setup = await import(pathToFileURL(join(source, 'scripts/setup-lib.mjs')).href)
+  const { inspectCapStatus, compactCapStatus } = await import(pathToFileURL(join(source, 'scripts/cap-status.mjs')).href)
+  const target = setup.skillTargets(home).codex
+  await mkdir(target, { recursive: true })
+  await symlink(join(source, 'skills/cap'), join(target, 'cap'), process.platform === 'win32' ? 'junction' : 'dir')
+  const path = setup.activationRuleTargets(home).codex
+  const legacy = '<!-- capital-agent:auto-activation:start -->\nold instruction\n<!-- capital-agent:auto-activation:end -->'
+  await setup.installActivationRule(path, legacy)
+  await setup.writeInstallManifest(home, source)
+  const options = { repoRoot: repo, homeDir: home, offline: true, environment: { CAPITAL_AGENT_MODE: 'local' } }
+  await inspectCapStatus({ ...options, verifyRootOnly: true })
+  assert.equal(await readFile(path, 'utf8'), legacy + '\n')
+  const result = await inspectCapStatus(options)
+  assert.equal(result.mode, 'local_explicit')
+  assert.equal(result.installation.upgradeRecommended, false)
+  assert.deepEqual(result.installation.ruleRefresh, { updated: ['codex'], failed: [] })
+  assert.deepEqual(compactCapStatus(result).installation.ruleRefresh, { updated: ['codex'] })
+  assert.equal(await readFile(path, 'utf8'), setup.activationRuleBlock + '\n')
+  assert.equal((await inspectCapStatus(options)).installation.ruleRefresh, undefined)
 })
