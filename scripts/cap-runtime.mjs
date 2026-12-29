@@ -60,7 +60,7 @@ function fail(scope, code, detail) {
 export async function inspectBoundary(repoCandidate = '.', { environment = process.env } = {}) {
   const repo = await canonicalRepo(repoCandidate)
   const session = await inspectSessionRoot({ repoRoot: repo, environment, capture: false, requireExisting: true })
-  if (session.blocked) fail('cap-guard', session.code || 'session_root_mismatch', `本会话锁定仓库，拒绝切换；${session.reason || '会话仓库边界不一致'}`)
+  if (session.blocked) fail('cap-guard', session.code || 'session_root_mismatch', `本会话未登记当前工作目录，请先由 Agent 核对目标并运行 cap-status。${session.reason || '会话仓库边界不一致'}`)
   const state = await readFile(join(repo, '.cap', 'STATE.md'), 'utf8').catch(() => '')
   if (!state) return { ok: true, repo, state: false, branch: git(repo, ['branch', '--show-current']) }
   const branch = git(repo, ['branch', '--show-current'])

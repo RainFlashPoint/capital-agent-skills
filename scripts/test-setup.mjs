@@ -4,12 +4,13 @@ import { execFileSync } from 'node:child_process'
 import { lstat, mkdtemp, mkdir, readFile, readlink, realpath, symlink, writeFile } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { activationRuleBlock, activationRuleTargets, bootstrapLocalTestProvider, checkLocalTestProvider, checkPlatformConnection, checkPlatformHandshake, clientRestartNotice, codexConfigPath, cursorMcpConfigPath, hasActivationRule, hasCodexMcpConfig, hasCursorMcpConfig, hasSkillLink, inspectClaudeMcpConfig, inspectCodexMcpConfig, inspectCursorMcpConfig, inspectInstallationState, inspectInstallManifest, inspectLegacyCodexSkills, inspectLocalTestProvider, installActivationRule, installClaudeMcpConfig, installCodexMcpConfig, installCursorActivationRule, installCursorMcpConfig, installLocalTestProvider, installSkillLinks, installationNeedsAttention, isCompatibleLocalNode, isCompatibleMcpNode, legacySkillNames, migrateLegacyCodexSkills, minimumLocalNodeVersion, minimumMcpNodeVersion, normalizeServerUrl, parseSetupArgs, pollDeviceAuthorization, probeRemoteMcp, publicSkillNames, resolveSystemAddresses, skillTargets, systemCurlJson, writeInstallManifest } from './setup-lib.mjs'
+import { activationRuleBlock, activationRuleTargets, bootstrapLocalTestProvider, checkLocalTestProvider, checkPlatformConnection, checkPlatformHandshake, clientRestartNotice, codexConfigPath, cursorMcpConfigPath, hasActivationRule, hasCodexMcpConfig, hasCursorMcpConfig, hasSkillLink, inspectClaudeMcpConfig, inspectCodexMcpConfig, inspectCursorMcpConfig, inspectInstallationState, inspectInstallManifest, inspectLegacyCodexSkills, inspectLocalTestProvider, installActivationRule, installClaudeMcpConfig, installCodexMcpConfig, installCursorActivationRule, installCursorMcpConfig, installLocalTestProvider, installSkillLinks, installationNeedsAttention, isCompatibleLocalNode, isCompatibleMcpNode, legacySkillNames, migrateLegacyCodexSkills, minimumLocalNodeVersion, minimumMcpNodeVersion, normalizeServerUrl, parseSetupArgs, pollDeviceAuthorization, probeRemoteMcp, publicSkillNames, refreshActivationRules, resolveSystemAddresses, skillTargets, systemCurlJson, writeInstallManifest } from './setup-lib.mjs'
 import { buildMcpHttpHeaders } from './mcp-http-headers.mjs'
 
 test('parses setup modes and validates server URL', () => {
   assert.deepEqual(parseSetupArgs(['--server','https://example.test/','--doctor']).doctor, true)
   assert.equal(parseSetupArgs(['--local','--upgrade']).local, true)
+  assert.equal(parseSetupArgs(['--refresh-rules']).refreshRules, true)
   assert.equal(normalizeServerUrl('https://example.test/'), 'https://example.test')
   assert.equal(normalizeServerUrl('http://127.0.0.1:3210/'), 'http://127.0.0.1:3210')
   assert.equal(normalizeServerUrl('http://localhost:3210/'), 'http://localhost:3210')
@@ -194,6 +195,10 @@ test('installs one managed activation block without overwriting user instruction
   assert.equal(content.split('capital-agent:auto-activation:start').length - 1,1)
   assert.equal(await hasActivationRule(target),true)
   assert.match(activationRuleBlock,/纯问答.*不创建平台 Task/)
+  assert.match(activationRuleBlock,/无需用户报仓库名或手动切仓/)
+  assert.match(activationRuleBlock,/多仓父目录.*禁止批量登记/)
+  assert.match(activationRuleBlock,/只读参考.*不登记/)
+  assert.doesNotMatch(activationRuleBlock,/--quick|切换到项目|唯一可写|--handoff/)
   assert.match(activationRuleBlock,/restart_required/)
   assert.match(activationRuleBlock,/本次明确改用本地模式继续/)
   assert.match(activationRuleBlock,/--allow-local-once/)
@@ -547,4 +552,32 @@ test('installs local provider runtime and test-only credentials with a valid doc
   assert.equal(probe.ok,true)
   assert.equal(request.options.headers['x-runner-id'],'runner_1')
   assert.equal(JSON.parse(request.options.body).capabilities.patch,false)
+})
+
+test('offline refresh replaces only the linked managed instructions, preserving client settings', async () => {
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'cap-rules-')))
+  const source = join(home, 'skills-source')
+  const rules = activationRuleTargets(home)
+  const targets = skillTargets(home)
+  await mkdir(join(source, 'skills/cap'), { recursive: true })
+  await writeFile(join(source, 'skills/cap/SKILL.md'), '# cap\n')
+  const git = (...args) => execFileSync('git', args, { cwd: source })
+  git('init', '-q')
+  git('add', '.')
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qm', 'fixture')
+  await writeInstallManifest(home, source)
+  await mkdir(targets.codex, { recursive: true })
+  await symlink(join(source, 'skills/cap'), join(targets.codex, 'cap'), process.platform === 'win32' ? 'junction' : 'dir')
+  const legacy = '<!-- capital-agent:auto-activation:start -->\n--quick\n<!-- capital-agent:auto-activation:end -->'
+  for (const target of [rules.codex, rules.claude]) await installActivationRule(target, legacy)
+  await writeFile(rules.codex, 'before\n' + legacy + '\nafter\n')
+  await writeFile(codexConfigPath(home), 'user settings')
+  for (let i = 0; i < 2; i++) assert.deepEqual(await refreshActivationRules(home, source), ['codex'])
+  assert.equal(await readFile(rules.codex, 'utf8'), 'before\n' + activationRuleBlock + '\nafter\n')
+  assert.equal(await readFile(rules.claude, 'utf8'), legacy + '\n')
+  assert.equal(await readFile(codexConfigPath(home), 'utf8'), 'user settings')
+  assert.equal((await inspectInstallManifest(home, source)).ok, true)
+  await writeFile(join(source, 'pending'), 'local')
+  await assert.rejects(refreshActivationRules(home, source), /未提交改动/)
+  await assert.rejects(refreshActivationRules(home, home), /现有安装/)
 })

@@ -23,6 +23,10 @@ test('post-commit payload carries task, commit and changed paths without code co
   assert.deepEqual(item.payload.changed_files, ['a.txt'])
   assert.equal(item.payload.delivery_candidate, false)
   assert.doesNotMatch(JSON.stringify(item), /secret body/)
+  await writeFile(join(repo, '.cap/STATE.md'), 'task-id: task_demo\nbranch: another-branch\n')
+  assert.equal(await buildCommitDelivery(repo), null)
+  await writeFile(join(repo, '.cap/STATE.md'), `task-id: task_demo\nbranch: main\nworktree: ${repo}-other\n`)
+  assert.equal(await buildCommitDelivery(repo), null)
 })
 
 test('task-scoped local fallback is visible to post-commit and does not leak to another task', async () => {

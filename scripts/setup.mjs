@@ -7,9 +7,15 @@ import { homedir } from 'os'
 import { execFileSync, spawn } from 'child_process'
 import { randomUUID } from 'crypto'
 import { hostname } from 'os'
-import { activationRuleTargets, bootstrapLocalTestProvider, checkLocalTestProvider, checkPlatformHandshake, clientRestartNotice, codexConfigPath, cursorMcpConfigPath, hasActivationRule, hasSkillLink, inspectClaudeMcpConfig, inspectCodexMcpConfig, inspectCursorMcpConfig, inspectInstallationState, inspectLegacyCodexSkills, inspectLocalTestProvider, installActivationRule, installClaudeMcpConfig, installCodexMcpConfig, installCursorActivationRule, installCursorMcpConfig, installLocalTestProvider, installSkillLinks, installationNeedsAttention, isCompatibleLocalNode, isCompatibleMcpNode, localTestProviderPolicy, migrateLegacyCodexSkills, minimumLocalNodeVersion, minimumMcpNodeVersion, normalizeServerUrl, parseSetupArgs, pollDeviceAuthorization, probeRemoteMcp, skillTargets, writeInstallManifest } from './setup-lib.mjs'
+import { activationRuleTargets, bootstrapLocalTestProvider, checkLocalTestProvider, checkPlatformHandshake, clientRestartNotice, codexConfigPath, cursorMcpConfigPath, hasActivationRule, hasSkillLink, inspectClaudeMcpConfig, inspectCodexMcpConfig, inspectCursorMcpConfig, inspectInstallationState, inspectLegacyCodexSkills, inspectLocalTestProvider, installActivationRule, installClaudeMcpConfig, installCodexMcpConfig, installCursorActivationRule, installCursorMcpConfig, installLocalTestProvider, installSkillLinks, installationNeedsAttention, isCompatibleLocalNode, isCompatibleMcpNode, localTestProviderPolicy, migrateLegacyCodexSkills, minimumLocalNodeVersion, minimumMcpNodeVersion, normalizeServerUrl, parseSetupArgs, pollDeviceAuthorization, probeRemoteMcp, refreshActivationRules, skillTargets, writeInstallManifest } from './setup-lib.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url)); const root = resolve(here, '..'); const args = parseSetupArgs(process.argv.slice(2))
+if (args.refreshRules) {
+  if (process.argv.length !== 3) throw new Error('--refresh-rules 需单独使用')
+  const clients = await refreshActivationRules(homedir(), root)
+  process.stdout.write(`已更新 ${clients.join('、')} 的托管规则和安装清单，重新打开客户端后新建会话生效。\n`)
+  process.exit(0)
+}
 const configDir = join(homedir(), '.config/capital-agent'); const configFile = join(configDir, 'env')
 const mcpRuntimeDir = join(homedir(), '.capital-agent', 'mcp-runtime')
 const mcpRuntimePackage = join(mcpRuntimeDir, 'node_modules', 'mcp-remote', 'package.json')
@@ -150,6 +156,9 @@ if (args.upgrade) {
   if (!updateState.safeToUpgrade) throw new Error(`当前安装状态 ${updateState.status} 未证明是远端默认分支的可快进落后状态，已拒绝自动 pull。`)
   const remoteBranch = String(updateState.remote?.remoteRef || '').replace(/^refs\/heads\//, '')
   run('git',['pull','--ff-only','origin',remoteBranch],{cwd:root})
+  // Use the new setup-lib rather than the module cached before the pull.
+  run(process.execPath, [fileURLToPath(import.meta.url), ...process.argv.slice(2).filter(arg => arg !== '--upgrade')])
+  process.exit(0)
 }
 if (args.local) {
   await mkdir(configDir,{recursive:true,mode:0o700})

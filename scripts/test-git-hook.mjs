@@ -239,10 +239,10 @@ test('project hook blocks commit in a self-consistent sibling worktree from anot
 
   const result = spawnSync('git', ['commit', '-m', 'must not land in sibling'], { cwd: repoB, encoding: 'utf8', env })
   assert.notEqual(result.status, 0)
-  assert.match(`${result.stdout}${result.stderr}`, /本会话当前主仓.*拒绝/)
+  assert.match(`${result.stdout}${result.stderr}`, /未登记当前工作目录.*拒绝/)
   const amend = spawnSync('git', ['commit', '--amend', '-m', 'must not amend sibling'], { cwd: repoB, encoding: 'utf8', env })
   assert.notEqual(amend.status, 0)
-  assert.match(`${amend.stdout}${amend.stderr}`, /本会话当前主仓.*拒绝/)
+  assert.match(`${amend.stdout}${amend.stderr}`, /未登记当前工作目录.*拒绝/)
   assert.equal(run(repoB, 'git', ['rev-list', '--count', 'HEAD']).trim(), '1')
 })
 
@@ -283,7 +283,7 @@ test('an explicit independent-project switch allows target commits and blocks th
   run(repoA, process.execPath, [join(root, 'scripts/install-git-governance.mjs')])
   const oldCommit = spawnSync('git', ['commit', '-m', 'wrong old root'], { cwd: repoA, encoding: 'utf8', env })
   assert.notEqual(oldCommit.status, 0)
-  assert.match(`${oldCommit.stdout}${oldCommit.stderr}`, /当前主仓.*拒绝/)
+  assert.match(`${oldCommit.stdout}${oldCommit.stderr}`, /未登记当前工作目录.*拒绝/)
 })
 
 test('project hook requires cap-status to establish a stable Codex session root before commit', async () => {
@@ -374,3 +374,35 @@ async function fixtureRepo(prefix) {
   run(repo, 'git', ['commit', '-m', 'fixture'])
   return repo
 }
+
+test('ordinary status enables A/B/A commits with only each repository’s own task', async () => {
+  const a = await fixtureRepo('cap-route-a-')
+  const b = await fixtureRepo('cap-route-b-')
+  const env = { ...portableEnv(), HOME: a, USERPROFILE: a, CODEX_THREAD_ID: 'hook-automatic', CAPITAL_AGENT_SESSION_LOCK_DIR: a + '-locks', CAPITAL_AGENT_MODE: 'local' }
+  for (const [repo, id] of [[a, 'a'], [b, 'b']]) {
+    await mkdir(join(repo, '.cap'))
+    await writeFile(join(repo, '.gitignore'), '.cap/\n')
+    await writeFile(join(repo, '.cap/STATE.md'), `task-id: task_${id}\nsession-id: session_${id}\nbranch: main\nworktree: ${repo}\n`)
+    run(repo, process.execPath, [join(root, 'scripts/install-git-governance.mjs')])
+    execFileSync(process.execPath, [join(root, 'scripts/cap-status.mjs'), '--offline', '--json'], { cwd: repo, env })
+  }
+  for (const [index, repo] of [a, b, a].entries()) {
+    const id = repo === a ? 'a' : 'b'
+    await writeFile(join(repo, 'sample.txt'), 'round ' + index)
+    execFileSync('git', ['commit', '-am', 'test route'], { cwd: repo, env })
+    const trailers = run(repo, 'git', ['log', '-1', '--pretty=%B']).trim().split('\n').filter(line => /^(Task|Session):/.test(line))
+    assert.deepEqual(trailers, ['Task: task_' + id, 'Session: session_' + id])
+  }
+  await writeFile(join(b, '.cap/STATE.md'), await readFile(join(a, '.cap/STATE.md')))
+  const blocked = spawnSync('git', ['commit', '--allow-empty', '-m', 'wrong task'], { cwd: b, env, encoding: 'utf8' })
+  assert.notEqual(blocked.status, 0)
+  assert.match(blocked.stderr, /task_state_worktree_mismatch/)
+  const amend = spawnSync('git', ['commit', '--amend', '--no-edit'], { cwd: b, env, encoding: 'utf8' })
+  assert.notEqual(amend.status, 0)
+  assert.match(amend.stderr, /task_state_worktree_mismatch/)
+  // No host session, no actual client configuration or remote.
+  const manual = { ...portableEnv(), HOME: a, USERPROFILE: a, CAPITAL_AGENT_MODE: 'server' }
+  execFileSync('git', ['commit', '--allow-empty', '-m', 'ordinary git'], { cwd: b, env: manual })
+  await assert.rejects(readFile(join(b, '.cap/outbox.jsonl')), { code: 'ENOENT' })
+  assert.doesNotMatch(run(b, 'git', ['log', '-1', '--pretty=%B']), /^(Task|Session):/m)
+})

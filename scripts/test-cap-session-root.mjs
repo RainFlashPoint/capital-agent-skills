@@ -1,4 +1,5 @@
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -67,7 +68,7 @@ async function handoffFixture(repo, targetRepo, name = 'project-a-to-b.md', over
   return path
 }
 
-test('first repository becomes the immutable root for one Codex thread', async () => {
+test('a passive capture never expands a Codex thread to a sibling worktree', async () => {
   const { repoA, repoB, registryRoot } = await worktreeFixture()
   const environment = { CODEX_THREAD_ID: 'thread-a-b-regression' }
   const first = await inspectSessionRoot({ repoRoot: repoA, environment, registryRoot })
@@ -253,6 +254,7 @@ test('legacy persisted project identities cannot permit a same-project worktree 
     schema: 2, kind: 'codex-thread', root: await realpath(repoA), project: `git-dir:${join(await realpath(repoA), '.git')}`,
   }))
   await assert.rejects(switchSessionRoot({ fromRepoRoot: repoA, targetRepoRoot: repoB, environment, registryRoot }), /session_root_same_project/)
+  assert.equal((await inspectCapStatus({ repoRoot: repoB, environment, offline: true, sessionRootRegistry: registryRoot })).mode, 'session_root_blocked')
   assert.equal((await inspectSessionRoot({ repoRoot: repoA, environment, registryRoot })).blocked, false)
 })
 
@@ -310,4 +312,121 @@ test('a symlinked registry directory fails closed instead of writing outside the
     /session_root_registry_symlink/,
   )
   assert.equal(dirname(linkedRegistry), parent)
+})
+
+test('status admits independent repositories in the same conversation and preserves both task histories', async () => {
+  const { parent, repoA, repoB, registryRoot } = await independentReposFixture()
+  const environment = { CAPITAL_AGENT_MODE: 'local', CODEX_THREAD_ID: 'multi-project' }
+  const options = { homeDir: join(parent, 'home'), environment, sessionRootRegistry: registryRoot, offline: true }
+  for (const [index, repo] of [repoA, repoB].entries()) {
+    await mkdir(join(repo, '.cap'))
+    await writeFile(join(repo, '.cap/STATE.md'), `task-id: task_${index}\nsession-id: skill_session_${index}\nbranch: main\nworktree: ${repo}\nstage: understand\nstatus: in-progress\n`)
+    await writeFile(join(repo, '.cap/outbox.jsonl'), JSON.stringify({ localTaskRef: 'task_' + index }) + '\n')
+  }
+  const check = repoRoot => inspectSessionRoot({ repoRoot, registryRoot, environment, capture: false, requireExisting: true })
+  const first = await inspectCapStatus({ ...options, repoRoot: repoA })
+  assert.equal(first.task.id, 'task_0')
+  assert.equal((await check(repoB)).blocked, true)
+  const probe = await inspectCapStatus({ ...options, repoRoot: repoB, verifyRootOnly: true })
+  assert.equal(probe.mode, 'session_root_blocked')
+  assert.equal(probe.task.id, '')
+  assert.equal((await check(repoB)).blocked, true)
+
+  const second = await inspectCapStatus({ ...options, repoRoot: repoB })
+  assert.equal(second.mode, 'local_explicit')
+  assert.equal(second.task.id, 'task_1')
+  assert.equal(second.task.sessionId, 'skill_session_1')
+  assert.equal(second.repository.root, await realpath(repoB))
+  for (const [index, repo] of [repoA, repoB].entries()) {
+    assert.equal((await check(repo)).blocked, false)
+    assert.equal((await inspectCapStatus({ ...options, repoRoot: repo })).task.id, 'task_' + index)
+    assert.equal(JSON.parse(await readFile(join(repo, '.cap/outbox.jsonl'), 'utf8')).localTaskRef, 'task_' + index)
+    await assert.rejects(readFile(join(repo, '.cap/handoff/incoming')), { code: 'ENOENT' })
+  }
+})
+
+test('a new checkout cannot borrow an existing project identity or mint its own admission during verification', async () => {
+  const { parent, repoA, repoB, registryRoot } = await independentReposFixture({ sameRemote: true })
+  const environment = { CAPITAL_AGENT_MODE: 'local', CLAUDE_CODE_SESSION_ID: 'same-project-clone' }
+  const call = (repoRoot, verifyRootOnly = false) => inspectCapStatus({ repoRoot, homeDir: parent, offline: true, sessionRootRegistry: registryRoot, environment, verifyRootOnly })
+  assert.equal((await call(repoA, true)).boundary.code, 'session_root_uninitialized')
+  assert.equal((await call(repoA)).mode, 'local_explicit')
+  assert.equal((await call(repoB)).mode, 'session_root_blocked')
+  assert.equal((await call(repoA, true)).mode, 'local_explicit')
+})
+
+test('the CLI follows the actual target Git root from subdirectories without switch flags', async () => {
+  const { parent, repoA, repoB, registryRoot } = await independentReposFixture()
+  const env = { ...process.env, HOME: parent, CAPITAL_AGENT_RUNTIME_SESSION_ID: 'multi-from-cwd', CAPITAL_AGENT_SESSION_LOCK_DIR: registryRoot, CAPITAL_AGENT_MODE: 'local' }
+  const script = join(dirname(fileURLToPath(import.meta.url)), 'cap-status.mjs')
+  for (const repo of [repoA, repoB]) {
+    await mkdir(join(repo, '.cap'))
+    await writeFile(join(repo, '.cap/STATE.md'), `task-id: task_${repo === repoA ? 'a' : 'b'}\nbranch: main\nworktree: ${repo}\nstage: understand\nstatus: in-progress\n`)
+    await mkdir(join(repo, 'src', '.cap'), { recursive: true })
+    await writeFile(join(repo, 'src/.cap/STATE.md'), 'task-id: task_stale\n')
+  }
+  for (const repo of [repoA, repoB, repoA]) {
+    const info = JSON.parse(execFileSync(process.execPath, [script, '--offline', '--json'], { cwd: join(repo, 'src'), env }))
+    assert.equal(info.repository.root, await realpath(repo))
+    assert.equal(info.task.id, repo === repoA ? 'task_a' : 'task_b')
+  }
+})
+
+test('parallel first use keeps every independent project, and a copied STATE still blocks its target', async () => {
+  const { parent, repoA, repoB, registryRoot } = await independentReposFixture()
+  const repoC = join(parent, 'project-c')
+  await mkdir(repoC)
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: repoC })
+  const environment = { CAPITAL_AGENT_RUNTIME_SESSION_ID: 'concurrent-targets', CAPITAL_AGENT_MODE: 'local' }
+  const call = repoRoot => inspectCapStatus({ repoRoot, environment, offline: true, homeDir: parent, sessionRootRegistry: registryRoot })
+  await call(repoA)
+  const results = await Promise.all([repoB, repoC, repoB].map(call))
+  assert.ok(results.every(x => !x.repository.sessionRoot.blocked))
+  execFileSync('git', ['remote', 'add', 'origin', 'https://git.example.com/team/first-remote.git'], { cwd: repoC })
+  assert.equal((await call(repoC)).boundary.blocked, false)
+  for (const repoRoot of [repoA, repoB, repoC]) {
+    assert.equal((await inspectSessionRoot({ repoRoot, registryRoot, environment, capture: false, requireExisting: true })).blocked, false)
+  }
+  await mkdir(join(repoB, '.cap'), { recursive: true })
+  await writeFile(join(repoB, '.cap/STATE.md'), `task-id: task_other\nbranch: main\nworktree: ${repoA}\n`)
+  assert.equal((await call(repoB)).mode, 'boundary_blocked')
+})
+
+test('a previously registered path cannot silently become a second copy of another project', async () => {
+  const { parent, repoA, repoB, registryRoot } = await independentReposFixture()
+  const environment = { CODEX_THREAD_ID: 'changed-origin' }
+  const status = repoRoot => inspectCapStatus({ repoRoot, homeDir: parent, offline: true, sessionRootRegistry: registryRoot, environment })
+  await status(repoA)
+  await status(repoB)
+  const setRemote = url => execFileSync('git', ['remote', 'set-url', 'origin', url], { cwd: repoB })
+  setRemote('git@git.example.com:team/project-0.git')
+  assert.equal((await status(repoB)).mode, 'session_root_blocked')
+  assert.equal((await inspectSessionRoot({ repoRoot: repoB, environment, registryRoot, capture: false, requireExisting: true })).blocked, true)
+  setRemote('git@git.example.com:team/project-1.git')
+  assert.equal((await status(repoB)).boundary.blocked, false)
+})
+
+test('a removed checkout does not make an unrelated new target unavailable', async () => {
+  const { parent, repoA, repoB, registryRoot } = await independentReposFixture()
+  const environment = { CODEX_THREAD_ID: 'removed-checkout' }
+  const call = repoRoot => inspectCapStatus({ repoRoot, homeDir: parent, offline: true, sessionRootRegistry: registryRoot, environment })
+  await call(repoA)
+  await rename(repoA, repoA + '-archived')
+  assert.equal((await call(repoB)).boundary.blocked, false)
+})
+
+test('upgrading a legacy registration also checks the original checkout on return', async () => {
+  const { parent, repoA, repoB, registryRoot } = await independentReposFixture()
+  const environment = { CODEX_THREAD_ID: 'legacy-return' }
+  const key = createHash('sha256').update('codex-thread:legacy-return').digest('hex')
+  const call = repoRoot => inspectCapStatus({ repoRoot, homeDir: parent, offline: true, sessionRootRegistry: registryRoot, environment })
+  await mkdir(registryRoot)
+  const path = join(registryRoot, key + '.json')
+  await writeFile(path, JSON.stringify({ schema: 2, root: await realpath(repoA), project: 'git-dir:' + join(repoA, '.git') }))
+  assert.equal((await call(repoB)).boundary.blocked, false)
+  assert.equal(JSON.parse(await readFile(path, 'utf8')).project, handoffRepositoryIdentity(repoA))
+  execFileSync('git', ['remote', 'set-url', 'origin', 'git@git.example.com:team/project-1.git'], { cwd: repoA })
+  assert.equal((await call(repoA)).mode, 'session_root_blocked')
+  assert.equal((await inspectSessionRoot({ repoRoot: repoA, environment, registryRoot, capture: false, requireExisting: true })).blocked, true)
+  assert.equal((await call(repoB)).boundary.blocked, false)
 })

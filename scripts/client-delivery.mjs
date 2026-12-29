@@ -1,7 +1,8 @@
 import { readFile, rename, writeFile } from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
+import { realpathSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { acknowledgeOutboxEvent, enqueueOutboxEvent, inspectOutbox, markOutboxAttempt, outboxEventTaskRef } from './cap-outbox.mjs'
 import { inspectContextFingerprint } from './cap-context-fingerprint.mjs'
@@ -49,11 +50,34 @@ export async function readClientConfig(homeDir = homedir()) {
   return Object.fromEntries(raw.split(/\r?\n/).map(line => line.match(/^([A-Z0-9_]+)=(.*)$/)).filter(Boolean).map(match => [match[1], match[2]]))
 }
 
+export function inspectTaskBoundary({ stateText = '', branch = '', worktree = '' } = {}) {
+  if (!stateText) return { blocked: false, code: '', mismatches: [], state: {}, current: { branch: text(branch), worktree: text(worktree) } }
+  const stateBranch = field(stateText, 'branch')
+  const stateWorktree = field(stateText, 'worktree')
+  const usable = value => value && value !== '(none)' && !value.startsWith('<')
+  const mismatches = []
+  if (usable(stateBranch) && branch && stateBranch !== branch) mismatches.push('branch')
+  const canonicalPath = value => { try { return realpathSync.native(resolve(value)) } catch { return resolve(value) } }
+  if (usable(stateWorktree) && worktree && canonicalPath(stateWorktree) !== canonicalPath(worktree)) mismatches.push('worktree')
+  const blocked = mismatches.length > 0
+  return {
+    blocked,
+    code: blocked ? `task_state_${mismatches.join('_and_')}_mismatch` : '',
+    mismatches,
+    state: { taskId: field(stateText, 'task-id'), sessionId: field(stateText, 'session-id'), branch: stateBranch, worktree: stateWorktree },
+    current: { branch: text(branch), worktree: text(worktree) },
+    detail: blocked ? `活动 STATE 属于 ${mismatches.join('、')} 边界之外的旧任务` : '',
+    remediation: blocked ? '先安全保存旧 .cap 活动态并为本次 Task 初始化新 STATE；完成前禁止需求确认、计划、编码、测试或评审' : '',
+  }
+}
+
 export async function buildCommitDelivery(repoRoot) {
   const state = await readFile(join(repoRoot, '.cap/STATE.md'), 'utf8').catch(() => '')
   const taskId = field(state, 'task-id') || field(state, 'task_id')
   const commitSha = git(repoRoot, ['rev-parse', 'HEAD'])
   if (!taskId || !commitSha) return null
+  const branch = git(repoRoot, ['branch', '--show-current'])
+  if (inspectTaskBoundary({ stateText: state, branch, worktree: repoRoot }).blocked) return null
   const parent = git(repoRoot, ['rev-parse', `${commitSha}^`])
   const changedFiles = git(repoRoot, ['diff-tree', '--root', '--no-commit-id', '--name-only', '-r', commitSha]).split(/\r?\n/).filter(Boolean)
   return {
@@ -63,7 +87,7 @@ export async function buildCommitDelivery(repoRoot) {
       idempotency_key: `client-commit:${taskId}:${commitSha}`,
       base_commit: parent,
       commit_sha: commitSha,
-      branch: git(repoRoot, ['branch', '--show-current']),
+      branch,
       changed_files: changedFiles,
       delivery_candidate: false,
       verification: { source: 'client_post_commit', pending: true },

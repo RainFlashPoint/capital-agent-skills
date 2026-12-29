@@ -140,9 +140,9 @@ Claude、Codex 或其它 CLI 上都能跑。
 
 # 一、Orient —— 定位现在在哪
 
-目标仓 = 本会话当前显式选定的 canonical Git root。默认由用户当前打开目录首次锁定；锁定后不能被 `.cap`、历史索引、绝对路径或 sibling worktree 自动覆盖。跨独立项目顺序开发时，用户必须显式执行 `scripts/cap-session-root.mjs switch <source-repo> <target-repo> --handoff <reviewed-outgoing.md>`，原子复制已审阅摘要并切换唯一可写主仓，再按 [`cross-project-handoff.md`](references/cross-project-handoff.md) 重建目标 Task/Session；同一远程项目的不同 clone/worktree 仍需新会话。所有状态都落在当前 `<target-repo>/.cap/`，其中 `worktree` 字段只用于 verify-only 边界比较，禁止作为 target resolver：
+从当前需求、工作目录、涉及文件和代码调用关系判断改动落点。无需用户报仓库名或手动切仓。只读参考可直接查看，不登记为开发目标。对任务所需的每个独立仓库分别运行 `scripts/cap-status.mjs`，按实际 Git 根目录各自创建或续接 Task/Session，分别验证、提交和回写。回到先前仓库时复用该仓任务。旧 `.cap` 路径只用来核对，不能替用户选仓。仅当目标仍有歧义或已有改动归属冲突时再询问。 多仓父目录先只读定位。各仓所有状态都落在本仓 `<target-repo>/.cap/`。STATE 的 `worktree` 字段仅供 verify-only 校验，不能反向选择目录。正式交接见 [`cross-project-handoff.md`](references/cross-project-handoff.md)。
 
-进入 Git 仓库后先静默确保 Capital Agent 项目 Hook 已安装（复用 package 根 `scripts/install-git-governance.mjs`）；安装失败须检查交接门，不得把失败说成已安装。提交 Hook 自动追加 Task/Session trailer；推送 Hook 对未跟踪原始 STATE 且实际交付代码的开发分支核验已提交的 `.cap/HANDOFF.md`，其精确来源与规则见 `references/collaboration-discipline.md`。已有跟踪活动态的仓库仍阻断遗漏的可见产物。
+仅在本任务登记的开发目标内静默确保 Capital Agent 项目 Hook 已安装（复用 package 根 `scripts/install-git-governance.mjs`）；安装失败须检查交接门，不得把失败说成已安装。提交 Hook 自动追加 Task/Session trailer；推送 Hook 对未跟踪原始 STATE 且实际交付代码的开发分支核验已提交的 `.cap/HANDOFF.md`，其精确来源与规则见 `references/collaboration-discipline.md`。已有跟踪活动态的仓库仍阻断遗漏的可见产物。
 
 | 文件 | 是什么 | 谁写 |
 |---|---|---|
@@ -175,7 +175,7 @@ sh <cap-flow 目录>/scripts/cap-guard    # 脚本自包含;确定性比对 STAT
 原生 Windows / PowerShell 没有 POSIX shell 时，使用 package 根的 Node 入口 `node scripts/cap-runtime.mjs guard <target-repo>`；Git for Windows Hook 仍由其自带的 `sh` 执行现有脚本。两条入口必须保持相同的 branch/worktree/session-root 阻断语义。
 
 - **守卫报错(串台)** → `cap-status` 必须投影为 `mode=boundary_blocked`。要续接旧任务就切回原分支/worktree；要执行已创建的新 Task，就用 package 根 `scripts/cap-task-state-switch.mjs` 先原子保存旧活动态、初始化新 STATE，再重跑守卫。串台状态下不要继续推进，不能只写一句说明后绕过。
-- **会话根报错** → `cap-status` 投影为 `mode=session_root_blocked`，其优先级高于 STATE 自洽检查。不得读取当前错误目录的 STATE 来决定去哪；只读参考按 `cross-project-handoff.md` 处理，或由用户显式执行 `cap-session-root.mjs switch` 切换到独立项目并重建 Task/Session；同一项目的 worktree 仍新建会话。
+- **会话根报错** → `mode=session_root_blocked` 时先核对当前任务目录、分支和同项目的其他副本。正常跨独立项目只需各跑一次 `cap-status`，阶段守卫和提交钩子只验证已登记目录。
 - **守卫通过、但本次意图是"开新特性"而 STATE 里还有进行中的特性** → 用编号文本警告:
   ```
   ⚠ 当前分支已有进行中特性 '<F1>'(stage=<x>)。同分支再开一个会文件冲突 + STATE 互相覆盖。

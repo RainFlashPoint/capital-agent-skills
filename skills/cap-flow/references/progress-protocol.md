@@ -8,7 +8,7 @@
 
 先检查当前宿主是否实际暴露 Capital Agent MCP 工具，再运行 package 根的 `scripts/cap-status.mjs <target-repo> --json --mcp-runtime <loaded|missing|unknown>`。结合 `create_or_attach_task` 的真实结果，第一条状态必须包含：平台连接、仓库、分支、Task ID、当前阶段、下一动作。
 
-`cap-status.mode=session_root_blocked` 用于防止不同仓库的 `.cap/STATE.md` 与 Task 串台：各仓始终独立读写各自的 `.cap` 与源码。若属于误读错误目录，停止读取并回到原仓；若用户在当前会话自然要求切换到另一仓库或 worktree 继续开发，**不要强迫用户重开新会话或手写交接摘要**，直接运行 `scripts/cap-session-root.mjs switch <源仓> <目标仓> --quick` 轻量切换主根并一句话告知即可，目标仓独立绑定自己的 Task/Session。仅当需要正式跨项目审计交接时才使用 `--handoff <outgoing.md>`。
+在任务涉及的独立仓库中分别握手。依据当前需求、文件和调用链定位，无需开发者报仓名或手动切仓。只读参考不登记。`cap-status.mode=session_root_blocked` 时先核对目标和同项目副本。遇到歧义或已有改动归属冲突才询问。禁止跨仓沿用 Task、Session、Gate 和 Outbox。
 
 Codex 的 Capital Agent MCP 使用可选启动配置：平台暂时不可达时允许会话和普通对话启动，但团队模式没有因此变成本地模式。每个新研发任务仍必须检查宿主 MCP 工具并主动尝试团队握手；Skill 不是常驻后台进程，不能靠心跳给已启动会话热插入缺失工具。
 

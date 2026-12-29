@@ -929,7 +929,7 @@ def _verify_server_retire_gate(cap, task_id, delivery_commit):
     status_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cap-status.mjs")
     try:
         completed = subprocess.run(
-            ["node", status_script, repo, "--json", "--mcp-runtime", "loaded"],
+            ["node", status_script, repo, "--json", "--mcp-runtime", "loaded", "--verify-root-only"],
             capture_output=True,
             text=True,
             timeout=30,

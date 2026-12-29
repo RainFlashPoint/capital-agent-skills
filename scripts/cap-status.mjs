@@ -1,14 +1,13 @@
 #!/usr/bin/env node
 
 import { lstat, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
-import { realpathSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL, fileURLToPath } from 'node:url'
 import { checkPlatformHandshake, normalizeServerUrl, inspectInstallationState } from './setup-lib.mjs'
-import { flushPendingDeliveries, readHarnessMode, sanitizeRepositoryUrl } from './client-delivery.mjs'
+import { flushPendingDeliveries, inspectTaskBoundary, readHarnessMode, sanitizeRepositoryUrl } from './client-delivery.mjs'
 import { inspectOutbox } from './cap-outbox.mjs'
 import { activateLocalFallback, isLocalFallbackActive, revokeLocalFallback } from './local-fallback.mjs'
 import { inspectSessionRoot } from './cap-session-root.mjs'
@@ -243,26 +242,7 @@ export function reconcileRepositoryState({ head = '', upstreamHead = '', deliver
   }
 }
 
-export function inspectTaskBoundary({ stateText = '', branch = '', worktree = '' } = {}) {
-  if (!stateText) return { blocked: false, code: '', mismatches: [], state: {}, current: { branch: text(branch), worktree: text(worktree) } }
-  const stateBranch = field(stateText, 'branch')
-  const stateWorktree = field(stateText, 'worktree')
-  const usable = value => value && value !== '(none)' && !value.startsWith('<')
-  const mismatches = []
-  if (usable(stateBranch) && branch && stateBranch !== branch) mismatches.push('branch')
-  const canonicalPath = value => { try { return realpathSync.native(resolve(value)) } catch { return resolve(value) } }
-  if (usable(stateWorktree) && worktree && canonicalPath(stateWorktree) !== canonicalPath(worktree)) mismatches.push('worktree')
-  const blocked = mismatches.length > 0
-  return {
-    blocked,
-    code: blocked ? `task_state_${mismatches.join('_and_')}_mismatch` : '',
-    mismatches,
-    state: { taskId: field(stateText, 'task-id'), sessionId: field(stateText, 'session-id'), branch: stateBranch, worktree: stateWorktree },
-    current: { branch: text(branch), worktree: text(worktree) },
-    detail: blocked ? `活动 STATE 属于 ${mismatches.join('、')} 边界之外的旧任务` : '',
-    remediation: blocked ? '先安全保存旧 .cap 活动态并为本次 Task 初始化新 STATE；完成前禁止需求确认、计划、编码、测试或评审' : '',
-  }
-}
+export { inspectTaskBoundary }
 
 export function resolveNextAction({ stateText = '', artifacts = {}, dirty = false, allowStateGate = true, changedFiles = [], independentEvidence = null, currentHead = '', executionGate = null } = {}) {
   if (!stateText) {
@@ -314,8 +294,10 @@ export function stageLabel(stage = '') {
   return ({ understand: '项目了解', define: '需求确认', plan: '开发计划', implement: '编码实现', test: '测试验证', review: '代码评审', release: '交付收口', done: '完成退场' })[stage] || '项目了解'
 }
 
-export async function inspectCapStatus({ repoRoot = '.', homeDir = homedir(), fetchImpl = fetch, offline = false, environment = {}, mcpRuntime = 'unknown', allowLocalFallback = false, sessionRootRegistry = '' } = {}) {
-  const repo = resolve(repoRoot)
+export async function inspectCapStatus({ repoRoot = '.', homeDir = homedir(), fetchImpl = fetch, offline = false, environment = {}, mcpRuntime = 'unknown', allowLocalFallback = false, sessionRootRegistry = '', verifyRootOnly = false } = {}) {
+  const requested = resolve(repoRoot)
+  const gitRoot = git(requested, ['rev-parse', '--show-toplevel'])
+  const repo = gitRoot ? await realpath(gitRoot) : requested
   const configPath = join(homeDir, '.config/capital-agent/env')
   const configText = await readFile(configPath, 'utf8').catch(() => '')
   const config = Object.fromEntries(configText.split(/\r?\n/).map(line => line.match(/^([A-Z0-9_]+)=(.*)$/)).filter(Boolean).map(match => [match[1], match[2]]))
@@ -340,9 +322,9 @@ export async function inspectCapStatus({ repoRoot = '.', homeDir = homedir(), fe
   try { serverUrl = normalizeServerUrl(config.CAPITAL_AGENT_SERVER_URL || '') } catch {}
   const userKey = text(config.CAPITAL_AGENT_USER_KEY)
   const teamConfigured = !explicitLocal && Boolean(serverUrl && userKey)
-  const gitRoot = git(repo, ['rev-parse', '--show-toplevel'])
+  // Retirement still reconciles its task. It must never enroll a new root.
   const sessionRoot = gitRoot
-    ? await inspectSessionRoot({ repoRoot: gitRoot, environment, registryRoot: sessionRootRegistry })
+    ? await inspectSessionRoot({ repoRoot: repo, environment, registryRoot: sessionRootRegistry, capture: !verifyRootOnly, register: !verifyRootOnly, requireExisting: verifyRootOnly })
     : { enforced: false, blocked: false, code: '', reason: 'not_git_repository', currentRoot: repo }
   const branch = git(repo, ['branch', '--show-current'])
   const head = git(repo, ['rev-parse', 'HEAD'])
@@ -354,8 +336,8 @@ export async function inspectCapStatus({ repoRoot = '.', homeDir = homedir(), fe
       mismatches: ['session-root'],
       state: { taskId: '', sessionId: '', branch: '', worktree: sessionRoot.expectedRoot },
       current: { branch, worktree: sessionRoot.currentRoot },
-      detail: `本会话当前主仓为 ${sessionRoot.expectedRoot}，当前目标为 ${sessionRoot.currentRoot}`,
-      remediation: '回到本会话当前主仓继续；只读参考按 cross-project-handoff 处理；如需在另一独立项目开发，先显式执行 cap-session-root.mjs switch 并重建 Task/Session；同一项目的 sibling worktree 请新建会话',
+      detail: `请核对本次任务的工作目录：${sessionRoot.currentRoot}（${sessionRoot.reason}）`,
+      remediation: '由 Agent 从当前任务的实际工作目录运行 cap-status。若同一项目有多个副本，请核对目标工作目录，勿沿用其他副本的任务。',
       sessionRoot,
     }
     return {
@@ -367,8 +349,8 @@ export async function inspectCapStatus({ repoRoot = '.', homeDir = homedir(), fe
       reconciliation: { recordedHead: '', headPushed: false, pushRequired: false, initialDeliveryNeeded: false, localUnrecorded: false, remoteUnrecorded: false, needsDeliveryReconciliation: false, unrecordedCommits: [] },
       boundary,
       correction: { required: false, reason: '' },
-      workflow: { currentStage: '', status: 'blocked', stage: 'understand', action: '回到本会话最初打开的仓库', reason: boundary.detail, gated: true },
-      reasons: ['session_root_mismatch'],
+      workflow: { currentStage: '', status: 'blocked', stage: 'understand', action: '核对当前任务的工作目录', reason: boundary.detail, gated: true },
+      reasons: [sessionRoot.code],
     }
   }
   const upstream = git(repo, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}'])
@@ -473,12 +455,12 @@ export async function inspectCapStatus({ repoRoot = '.', homeDir = homedir(), fe
   if (correction.required && !boundary.blocked) await persistCanonicalCursor(statePath, stateText, remoteTask, remoteWorkflowStage).catch(() => false)
   const historyHints = await inspectLocalHistoryHints(gitRoot || repo, [field(stateText, 'task-title'), field(stateText, 'intent'), branch].filter(Boolean).join(' '))
   return {
-    mode: explicitLocal
-      ? 'local_explicit'
-      : restartRequired
+    mode: restartRequired
       ? 'restart_required'
       : boundary.blocked
       ? 'boundary_blocked'
+      : explicitLocal
+      ? 'local_explicit'
       : explicitLocalFallback
       ? 'local_fallback_explicit'
       : !gitRoot || !serverUrl || !userKey
@@ -1020,7 +1002,7 @@ function render(result) {
     restartRequired ? '现有分支和工作区改动不会丢失' : '',
     restartRequired ? '选项 1（推荐）：完全退出并重新打开客户端，新建任务后使用团队模式' : '',
     restartRequired ? '选项 2：回复“本次本地继续”，本任务不创建平台 Task、不回写经验或 Server Gate' : '',
-    sessionRootBlocked ? `会话仓库阻断：已锁定 ${result.boundary.state.worktree}，拒绝目标 ${result.boundary.current.worktree}` : result.boundary?.blocked ? `边界阻断：${result.boundary.code}；STATE 分支 ${result.boundary.state.branch || '-'} / 当前分支 ${result.boundary.current.branch || '-'}` : '',
+    sessionRootBlocked ? `会话仓库阻断：${result.boundary.detail}` : result.boundary?.blocked ? `边界阻断：${result.boundary.code}；STATE 分支 ${result.boundary.state.branch || '-'} / 当前分支 ${result.boundary.current.branch || '-'}` : '',
     result.task.requiresNewSession ? `任务接续：${result.task.previousId} → ${result.task.id}（必须新建 Session）` : '',
     result.task.remoteStatus ? `平台 Task：${result.task.remoteStatus}${result.task.gatesReady ? ' · Gate 已通过' : ''}` : '',
     result.task.currentCommit ? `当前候选 Commit：${result.task.currentCommit.slice(0, 12)}` : '',
@@ -1058,6 +1040,6 @@ if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
     if (argv[index] === '--mcp-runtime') { index += 1; continue }
     if (!argv[index].startsWith('-')) { repoArg = argv[index]; break }
   }
-  const result = await inspectCapStatus({ repoRoot: repoArg, offline, mcpRuntime, allowLocalFallback, environment: process.env })
+  const result = await inspectCapStatus({ repoRoot: repoArg, offline, mcpRuntime, allowLocalFallback, verifyRootOnly: argv.includes('--verify-root-only'), environment: process.env })
   process.stdout.write(json || compact ? `${JSON.stringify(compact ? compactCapStatus(result) : result, null, 2)}\n` : `${render(result)}\n`)
 }

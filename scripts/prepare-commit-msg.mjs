@@ -2,6 +2,7 @@
 import { readFile, appendFile } from 'fs/promises'
 import { resolve } from 'path'
 import { execFileSync } from 'child_process'
+import { inspectTaskBoundary } from './client-delivery.mjs'
 import { inspectSessionRoot } from './cap-session-root.mjs'
 
 const messageFile = process.argv[2]
@@ -9,24 +10,32 @@ const source = String(process.argv[3] || '')
 if (!messageFile) process.exit(0)
 let repoRoot = ''
 try { repoRoot = execFileSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim() } catch { process.exit(0) }
+let sessionRoot
 try {
-  const sessionRoot = await inspectSessionRoot({ repoRoot, environment: process.env, capture: false, requireExisting: true })
+  sessionRoot = await inspectSessionRoot({ repoRoot, environment: process.env, capture: false, requireExisting: true })
   if (sessionRoot.blocked) {
     if (sessionRoot.code === 'session_root_uninitialized') {
       process.stderr.write('✗ cap: 本会话尚未从用户当前打开的仓库运行 cap-status，拒绝提交。先完成 Cap 入口握手。\n')
       process.exit(1)
     }
-    process.stderr.write(`✗ cap: 本会话当前主仓为 ${sessionRoot.expectedRoot}，拒绝在 ${sessionRoot.currentRoot} 提交。只读参考请按 cross-project-handoff；如需在另一独立项目开发，先显式执行 cap-session-root.mjs switch；同一项目 worktree 请新建会话。\n`)
+    process.stderr.write(`✗ cap: 本会话未登记当前工作目录，拒绝在 ${sessionRoot.currentRoot} 提交。请由 Agent 核对目标并运行 cap-status。\n`)
     process.exit(1)
   }
 } catch (error) {
   process.stderr.write(`✗ cap: 无法验证会话仓库边界：${error?.message || error}\n`)
   process.exit(1)
 }
-if (['merge', 'squash', 'commit'].includes(source)) process.exit(0)
 const state = await readFile(resolve(repoRoot, '.cap/STATE.md'), 'utf8').catch(() => '')
 if (!state) process.exit(0)
 const git = args => execFileSync('git', args, { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+const boundary = inspectTaskBoundary({ stateText: state, branch: git(['branch', '--show-current']), worktree: repoRoot })
+if (boundary.blocked) {
+  // An ordinary Git client should neither inherit stale trailers nor be blocked by them.
+  if (!sessionRoot.enforced) process.exit(0)
+  process.stderr.write(`✗ cap: ${boundary.code}，请先核对本仓的任务归属。\n`)
+  process.exit(1)
+}
+if (['merge', 'squash', 'commit'].includes(source)) process.exit(0)
 const stagedFiles = git(['diff', '--cached', '--name-only', '--diff-filter=ACMR'])
   .split(/\r?\n/).map(item => item.trim()).filter(Boolean)
 const stagedCode = stagedFiles.some(item => !item.startsWith('.cap/'))

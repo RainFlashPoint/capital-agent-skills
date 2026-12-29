@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { link, lstat, mkdir, open, readFile, realpath, rename, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
+import { setTimeout as delay } from 'node:timers/promises'
 import { basename, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { handoffRepositoryIdentity, parseIncomingHandoff } from './cap-history-recon.mjs'
@@ -118,6 +119,9 @@ async function readLock(path) {
   if (info.isSymbolicLink() || !info.isFile()) throw new Error('session_root_lock_unsafe_type')
   const parsed = JSON.parse(await readFile(path, 'utf8'))
   if (![1, 2].includes(parsed?.schema) || typeof parsed?.root !== 'string' || !parsed.root) throw new Error('session_root_lock_invalid')
+  if (parsed.targets !== undefined && (!Array.isArray(parsed.targets) || parsed.targets.some(item =>
+    typeof item?.root !== 'string' || !item.root || typeof item.project !== 'string' || !item.project
+  ))) throw new Error('session_root_lock_invalid')
   return parsed
 }
 
@@ -190,7 +194,67 @@ export async function prepareHandoff({ fromRoot, targetRoot, sourcePath, incomin
   }
 }
 
-export async function inspectSessionRoot({ repoRoot = '.', environment = {}, registryRoot = '', capture = true, requireExisting = false } = {}) {
+function sessionRoots(lock) {
+  return [lock, ...(lock.targets || [])]
+}
+
+function registered(lock, root) {
+  return sessionRoots(lock).find(item => comparablePath(item.root) === comparablePath(root))
+}
+
+function recordedProject(item) {
+  return /^(local|remote):/.test(item?.project) ? item.project : ''
+}
+
+function canBindFirstRemote(item, project) {
+  return recordedProject(item).startsWith('local:') && project.startsWith('remote:')
+}
+
+// Share the exclusive handoff guard. Re-read after acquiring it so parallel
+// status calls never overwrite each other's registrations.
+async function registerProject(lockPath, currentRoot, project) {
+  const guard = `${lockPath}.switch`
+  let handle
+  for (let attempt = 0; !handle; attempt++) {
+    try {
+      handle = await open(guard, 'wx', 0o600)
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err
+      if (attempt >= 40) throw new Error('session_root_switch_in_progress')
+      await delay(25)
+    }
+  }
+  try {
+    const lock = await readLock(lockPath)
+    const prior = registered(lock, currentRoot)
+    if (prior && !canBindFirstRemote(prior, project)) return lock
+    for (const item of sessionRoots(lock)) {
+      if (item === prior) continue
+      // A normal registration remains usable even if an older checkout was
+      // removed. Only pre-normalization locks need a lookup in the old tree.
+      const known = recordedProject(item)
+      if (known === project) return lock
+      if (!known) {
+        const gitDir = await lstat(join(item.root, '.git')).catch(error => {
+          if (error.code !== 'ENOENT') throw error
+          return null
+        })
+        if (!gitDir) return lock
+        item.project = await projectIdentity(item.root)
+        if (item.project === project) return lock
+      }
+    }
+    if (prior) prior.project = project
+    else lock.targets = [...(lock.targets || []), { root: currentRoot, project }]
+    await replaceLock(lockPath, lock)
+    return lock
+  } finally {
+    await handle.close().catch(() => {})
+    await rm(guard, { force: true }).catch(() => {})
+  }
+}
+
+export async function inspectSessionRoot({ repoRoot = '.', environment = {}, registryRoot = '', capture = true, requireExisting = false, register = false } = {}) {
   const currentRoot = await canonicalGitRoot(repoRoot)
   const identity = sessionIdentity(environment)
   if (!identity) {
@@ -200,6 +264,7 @@ export async function inspectSessionRoot({ repoRoot = '.', environment = {}, reg
   const registry = await ensureSafeRegistry(resolve(registryRoot || defaultRegistryRoot(environment)))
   const identityHash = createHash('sha256').update(`${identity.kind}:${identity.value}`).digest('hex')
   const lockPath = join(registry, `${identityHash}.json`)
+  const project = await projectIdentity(currentRoot)
   let created = false
   try {
     await lstat(lockPath)
@@ -214,17 +279,24 @@ export async function inspectSessionRoot({ repoRoot = '.', environment = {}, reg
         currentRoot,
       }
     }
-    created = await writeLockOnce(lockPath, { schema: 2, kind: identity.kind, root: currentRoot, project: await projectIdentity(currentRoot) })
+    created = await writeLockOnce(lockPath, { schema: 2, kind: identity.kind, root: currentRoot, project })
   }
 
-  const lock = await readLock(lockPath)
-  const expectedRoot = await realpath(lock.root).catch(() => resolve(lock.root))
-  const blocked = expectedRoot !== currentRoot
+  let lock = await readLock(lockPath)
+  const prior = registered(lock, currentRoot)
+  if (capture && register && (!prior || canBindFirstRemote(prior, project))) {
+    lock = await registerProject(lockPath, currentRoot, project)
+  }
+  const binding = registered(lock, currentRoot)
+  const drift = Boolean(recordedProject(binding) && binding.project !== project)
+  const duplicate = sessionRoots(lock).find(item => item !== binding && item.project === project)
+  const expectedRoot = duplicate?.root || binding?.root || lock.root
+  const blocked = !binding || drift || Boolean(duplicate)
   return {
     enforced: true,
     blocked,
     code: blocked ? 'session_root_mismatch' : '',
-    reason: blocked ? '当前命令目标仓库与本会话当前主仓不一致' : 'session_root_verified',
+    reason: drift ? '工作目录的项目身份已变更，请核对当前副本' : blocked ? '当前工作目录未登记，或同一项目存在多个工作目录' : 'session_root_verified',
     expectedRoot,
     currentRoot,
     created,
@@ -232,9 +304,8 @@ export async function inspectSessionRoot({ repoRoot = '.', environment = {}, reg
 }
 
 /**
- * Explicitly switch the single writable root of a session to another project.
- * Same-project worktrees/clones remain blocked; callers must carry business
- * context through a reviewed handoff and create a fresh Task/Session.
+ * Legacy explicit switch / formal handoff. A successful switch replaces
+ * the whole registration set. Ordinary work uses cap-status instead.
  */
 export async function switchSessionRoot({ fromRepoRoot = '.', targetRepoRoot, handoffSourcePath = '', handoffIncomingName = '', quick = false, environment = {}, registryRoot = '' } = {}) {
   if (!targetRepoRoot) throw new Error('targetRepoRoot is required')
@@ -256,10 +327,12 @@ export async function switchSessionRoot({ fromRepoRoot = '.', targetRepoRoot, ha
     throw error
   }
   try {
-    const previousLock = await readLock(lockPath).catch(() => null)
-    if (previousLock && !quick) {
-      const expectedRoot = await realpath(previousLock.root).catch(() => resolve(previousLock.root))
-      if (expectedRoot !== fromRoot) throw new Error(`session_root_mismatch: expected ${expectedRoot}, received ${fromRoot}`)
+    const previousLock = await readLock(lockPath).catch(error => {
+      if (error.code === 'ENOENT') return null
+      throw error
+    })
+    if (previousLock && !quick && !registered(previousLock, fromRoot)) {
+      throw new Error(`session_root_mismatch: expected ${previousLock.root}, received ${fromRoot}`)
     }
     if (fromRoot === targetRoot) {
       if (quick) {
@@ -290,8 +363,8 @@ export async function switchSessionRoot({ fromRepoRoot = '.', targetRepoRoot, ha
     }
     if (previousLock) {
       await replaceLock(lockPath, nextLockPayload)
-    } else {
-      await writeLockOnce(lockPath, nextLockPayload)
+    } else if (!await writeLockOnce(lockPath, nextLockPayload)) {
+      throw new Error('session_root_registration_changed')
     }
     return {
       switched: true,
@@ -315,8 +388,8 @@ export async function switchSessionRoot({ fromRepoRoot = '.', targetRepoRoot, ha
 function render(result) {
   if (!result.enforced) return 'cap-session-root: SKIP — 当前宿主没有稳定会话 ID，沿用仓库 STATE 边界守卫'
   if (result.blocked) {
-    if (result.code === 'session_root_uninitialized') return 'cap-session-root: BLOCKED — 本会话尚未锁定启动仓库；先从用户当前打开的仓库运行 cap-status'
-    return `cap-session-root: BLOCKED — 本会话锁定 ${result.expectedRoot}，拒绝切换到 ${result.currentRoot}`
+    if (result.code === 'session_root_uninitialized') return 'cap-session-root: BLOCKED — 本会话尚未登记工作目录，请先由 Agent 在任务目标运行 cap-status'
+    return `cap-session-root: BLOCKED — 目录 ${result.currentRoot} 未登记，请先核对任务目标并运行 cap-status`
   }
   return `cap-session-root: PASS — ${result.currentRoot}`
 }
