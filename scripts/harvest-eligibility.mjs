@@ -23,14 +23,19 @@ const RAW_CLI_OR_DB_OP_RE = /(?:\b(?:pytest|mvn\s+\w+|npm\s+(?:test|run)|node\s+
 const RAW_TASK_OR_JIRA_RE = /\b(?:YFGDZZ-\d+|TASK-[A-Z0-9_-]{3,}|PR\s*#\d+)\b/
 
 // Concrete enterprise system / service / business-domain signals
-const ENTERPRISE_SYSTEM_SIGNAL_RE = /(?:排查|报错|异常|堆栈|根因|修复|上线|发版|回滚|回归|单测|接口|回调|校验|幂等|并发|死锁|加锁|状态机|重试|超时|网关|路由|签名|证书|配置|同步|账户|数据库|表结构|索引|字段|事务|\b(?:SQL|UPDATE|INSERT|DELETE|SELECT)\b|内存溢出|OOM|限流|熔断|日志巡查|告警|去重|快照|向量|召回|注入|工单|自动关单|对账|销账|入账|代扣|放款|授信|额度恢复|占用额度|备用金|绑卡|解绑|预绑卡|联登|注销|资方|宝付|新网|智度|陕国投|分账|代付|退款|账期|风控|签章|人脸|脱敏|审计|Outbox|Harvester|Reconciler|MCP|PostgreSQL|MySQL|Redis|SLS|Jira|GitLab|vcc-talos|vcc-quota|vcc-trade|acs-service|acs-batch|gu-bei|black-hole|xyqb|capital-agent)/i
+// Note: avoid overly generic consumer words ("同步", "账户") that match "同步手机账户家庭相册"
+const ENTERPRISE_SYSTEM_SIGNAL_RE = /(?:排查|报错|异常|堆栈|根因|修复|上线|发版|回滚|回归|单测|测试通过|接口|回调|校验|幂等|并发|死锁|加锁|状态机|重试|超时|网关|路由|签名|证书|配置|数据同步|主从同步|异步|账号表|资金账户|虚拟账户|开户|数据库|表结构|索引|字段|事务|\b(?:SQL|UPDATE|INSERT|DELETE|SELECT)\b|内存溢出|OOM|限流|熔断|日志巡查|告警|去重|快照|向量|召回|注入|工单|自动关单|对账|销账|入账|代扣|放款|授信|额度恢复|占用额度|备用金|绑卡|解绑|预绑卡|联登|注销|资方|宝付|新网|智度|陕国投|分账|代付|退款|账期|风控|签章|人脸|脱敏|审计|布局|按钮|组件|样式|兼容|前端|页面|表单|构建|打包|Outbox|Harvester|Reconciler|MCP|PostgreSQL|MySQL|Redis|SLS|Jira|GitLab|vcc-talos|vcc-quota|vcc-trade|acs-service|acs-batch|gu-bei|black-hole|xyqb|capital-agent)/i
 
 // Structural non-work / personal / presentation signals (used as an explicit red-flag layer,
 // NOT as the sole defense — positive R&D topic association handles unknown personal topics too!)
-const NON_RD_PERSONAL_OR_PRESENTATION_RE = /(?:年度述职|述职报告|述职\s*PPT|汇报\s*PPT|PPT\s*(?:页数|模板|排版|大纲|第[一二三四五六七八九十\d]+页)|三页模板|绩效自评|晋升答辩|年终总结|周末(?:行程|旅游|出游|去哪|安排)|旅游(?:攻略|行程|路线)|机票|酒店预订|景点|美食推荐|Blender|Mixamo|骨骼绑定|蒙皮|关键帧|动画制作|渲染农场|视频剪辑|自媒体|小红书|公众号文章|写一篇(?:散文|小说|游记|情书|演讲稿)|菜谱|做饭|健身计划|减肥|相亲|买车|装修|租房|生日(?:贺信|祝福|快乐|礼物))/i
+const NON_RD_PERSONAL_OR_PRESENTATION_RE = /(?:年度述职|述职报告|述职\s*PPT|汇报\s*PPT|PPT\s*(?:页数|模板|排版|大纲|第[一二三四五六七八九十\d]+页)|三页模板|绩效自评|晋升答辩|年终总结|周末(?:行程|旅游|出游|去哪|安排)|旅游(?:攻略|行程|路线)|机票|酒店预订|景点|美食推荐|Blender|Mixamo|骨骼绑定|蒙皮|关键帧|动画制作|渲染农场|视频剪辑|自媒体|小红书|公众号文章|写一篇(?:散文|小说|游记|情书|演讲稿)|菜谱|做饭|健身计划|减肥|相亲|买车|装修|租房|生日(?:贺信|祝福|快乐|礼物)|家庭相册|手机相册|相册同步)/i
 
 // Explicit short contextual follow-ups that legitimately continue an active R&D topic
 const SHORT_RD_CONTINUATION_RE = /^(?:继续|好的|可以|行|认可|同意|通过|没问题|上线|合并|发版|再看看|再试试|验证一下|跑一下|改一下|处理一下|修一下|不对[，,。!！\s]*(?:先别改|再看看|换个思路|不是这样|你漏了|重新看)?|先别改|先别动|这个不对|还有问题吗|没有别的问题了)[？?。!！\s]*$/i
+
+// Human correction / verification pushback continuing an active R&D cluster
+// (MUST stay attached to active R&D cluster so human corrections & L0_unverified downgrades are NEVER dropped!)
+const HUMAN_CORRECTION_OR_VERIFICATION_RE = /(?:你搞错了|搞错了|不对|错了|不是这样|不要发|先不要发|先别发|别发|先别改|先别动|别上线|暂停上线|生产(?:没有|没|未|不)|线上(?:没有|没|未|不)|验证(?:没有|没|未|不)|没有通过|没通过|未通过|回滚|不要关单|误关|漏查|漏了|重新查|不认可|不能直接)/i
 
 // New-topic pivot markers ("另外帮我...", "顺便帮我...")
 const TOPIC_PIVOT_RE = /(?:^|[，,。\s])(?:另外|顺便|换个话题|对了|帮我(?:给|写一封|写篇|安排|规划|推荐))/
@@ -101,7 +106,7 @@ function classifyExchange(userRaw, assistantRaw, activeRdAnchors = null) {
     || (userSig.systemHits >= 2 && combSig.systemHits >= 2)
     || (userSig.systemHits >= 1 && combSig.strongOps >= 1)
     || (userSig.systemHits >= 1 && combSig.systemHits >= 2 && cleanUser.length <= 24)
-    || (!TOPIC_PIVOT_RE.test(cleanUser) && combSig.strongOps >= 1 && combSig.systemHits >= 1)
+    || (!TOPIC_PIVOT_RE.test(cleanUser) && combSig.strongOps >= 1 && (combSig.systemHits >= 1 || combSig.hasCodeFile))
   )
 
   if (userPersonal && hasConcreteRd) {
@@ -112,6 +117,12 @@ function classifyExchange(userRaw, assistantRaw, activeRdAnchors = null) {
   }
   if (hasConcreteRd) {
     return 'rd'
+  }
+
+  // Human correction / verification pushback ("你搞错了，生产没有通过，先不要发") MUST remain
+  // attached to an active R&D cluster so corrections & L0_unverified downgrades are NEVER dropped!
+  if (activeRdAnchors && activeRdAnchors.size > 0 && !TOPIC_PIVOT_RE.test(cleanUser) && HUMAN_CORRECTION_OR_VERIFICATION_RE.test(cleanUser)) {
+    return 'continuation'
   }
 
   // Positive-association check: only attach a non-R&D-signaling turn if it is a genuine short
@@ -143,8 +154,22 @@ function classifyExchange(userRaw, assistantRaw, activeRdAnchors = null) {
  */
 export function segmentEpisodeByTopic(ep) {
   const turns = Array.isArray(ep?.turns) ? ep.turns : []
-  if (turns.length < 2) {
-    return { segments: [ep], droppedSegments: [] }
+  if (turns.length === 0) {
+    return { segments: [], droppedSegments: [], lastExchangeLabel: 'unknown' }
+  }
+  if (turns.length === 1) {
+    const t = turns[0]
+    const label = t.role === 'user'
+      ? classifyExchange(t.text || '', '', null)
+      : classifyExchange('', t.text || '', null)
+    if (label === 'non_rd' || label === 'mixed_inseparable') {
+      return {
+        segments: [],
+        droppedSegments: [{ reason: label === 'mixed_inseparable' ? 'mixed_inseparable_local_only' : 'non_rd_or_unrelated_topic', turnCount: 1 }],
+        lastExchangeLabel: label,
+      }
+    }
+    return { segments: [ep], droppedSegments: [], lastExchangeLabel: label }
   }
 
   const exchanges = []
@@ -162,6 +187,8 @@ export function segmentEpisodeByTopic(ep) {
     const aText = group.filter(t => t.role !== 'user').map(t => t.text || '').join('\n')
     const label = classifyExchange(uText, aText, activeAnchors)
     if (label === 'rd') {
+      // Ensure activeAnchors is non-empty whenever an R&D exchange is active (even for Chinese-only R&D turns!)
+      activeAnchors.add('__active_rd__')
       for (const tok of extractAnchorTokens(stripInjectedAndTemplateNoise(`${uText}\n${aText}`))) {
         activeAnchors.add(tok)
       }
@@ -171,9 +198,10 @@ export function segmentEpisodeByTopic(ep) {
     exchanges.push({ startIdx, turns: group, label })
   }
 
+  const lastExchangeLabel = exchanges.length > 0 ? exchanges[exchanges.length - 1].label : 'unknown'
   const hasAnyNonRd = exchanges.some(ex => ex.label === 'non_rd' || ex.label === 'mixed_inseparable')
   if (!hasAnyNonRd) {
-    return { segments: [ep], droppedSegments: [] }
+    return { segments: [ep], droppedSegments: [], lastExchangeLabel }
   }
 
   const segments = []
@@ -237,7 +265,7 @@ export function segmentEpisodeByTopic(ep) {
   }
   flushRdSegment()
 
-  return { segments, droppedSegments }
+  return { segments, droppedSegments, lastExchangeLabel }
 }
 
 /**

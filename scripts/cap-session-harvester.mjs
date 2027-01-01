@@ -759,9 +759,38 @@ export async function runHarvesterOnce({
   }
 
   // ── Stage A: Stream ONLY new bytes since readOffset -> aggregate Episodes -> append to durable Outbox ──
+  const personalMemoryEnabled = process.env.CAP_HARVEST_PERSONAL_MEMORY !== '0'
+  const teamExperienceEnabled = process.env.CAP_HARVEST_TEAM_UPLOAD !== '0'
+  const bothTogglesDisabled = !personalMemoryEnabled && !teamExperienceEnabled
   const sessionEpisodeHashesByPath = new Map()
   let currentOutboxCount = countUnconfirmedOutbox(outboxFile, v2State.receipts, { serverUrl: resolvedServer, scopeKey })
   for (const src of sources) {
+    // When BOTH personal memory and team upload are disabled, advance read offsets WITHOUT
+    // enqueuing into Outbox so disabled-period conversations are NEVER retroactively uploaded!
+    if (bothTogglesDisabled) {
+      let idInfoOff
+      try {
+        idInfoOff = computeFileIdentity(src.path)
+      } catch {
+        continue
+      }
+      const prevOff = v2State.sessions[idInfoOff.identity] || null
+      v2State.sessions[idInfoOff.identity] = {
+        filePath: src.path,
+        readOffset: idInfoOff.size,
+        size: idInfoOff.size,
+        mtimeMs: idInfoOff.mtimeMs,
+        meta: prevOff?.meta || null,
+        pendingEpisode: null,
+        lastTurnTopicState: 'unknown',
+        episodeHashes: Array.isArray(prevOff?.episodeHashes) ? prevOff.episodeHashes : [],
+        version: HARVESTER_V2_VERSION,
+        updatedAt: Date.now(),
+      }
+      summary.skippedByToggle = (summary.skippedByToggle || 0) + 1
+      continue
+    }
+
     // Clean backpressure: if unconfirmed outbox already holds >= MAX_OUTBOX_BACKPRESSURE items,
     // pause scanning further files WITHOUT advancing their readOffset — zero silent drops!
     if (!forceRescan && currentOutboxCount >= MAX_OUTBOX_BACKPRESSURE) {
@@ -813,6 +842,7 @@ export async function runHarvesterOnce({
     let curOffset = startOffset
     let curMeta = wasTruncated ? null : (sessionState?.meta || null)
     let curPendingEpisode = (forceRescan || wasTruncated) ? null : (sessionState?.pendingEpisode || null)
+    let curLastTurnTopicState = (forceRescan || wasTruncated) ? 'unknown' : (sessionState?.lastTurnTopicState || 'unknown')
     let fileExtracted = 0
     let fileOutsideWhitelist = 0
     const fileHashes = []
@@ -883,13 +913,27 @@ export async function runHarvesterOnce({
       // seamlessly merge into one complete Episode instead of being silently dropped!
       // When paused mid-file (batchPaused && !eofReached), hold trailing unfinished episode ONLY in
       // pendingEpisode (with modifiedLocalPaths/inspectedLocalPaths preserved) instead of emitting twice!
+      // If the previous incremental pass ended on a non-R&D / private user turn, drop all leading
+      // non-user events (e.g. delayed AI reply to that private question) until a new user turn arrives!
+      let filteredDeltaEvents = delta.events
+      if (curLastTurnTopicState === 'non_rd' && Array.isArray(delta.events) && delta.events.length > 0) {
+        const nextUserIdx = delta.events.findIndex(ev => ev?.type === 'user')
+        if (nextUserIdx === -1) {
+          filteredDeltaEvents = []
+        } else {
+          filteredDeltaEvents = delta.events.slice(nextUserIdx)
+          curLastTurnTopicState = 'unknown'
+        }
+      }
+
       const isIntermediateBatch = Boolean(!delta.eofReached && delta.stats?.batchPaused)
-      const agg = aggregateEventsIncremental(delta.events, {
+      const agg = aggregateEventsIncremental(filteredDeltaEvents, {
         initialCwd: delta.meta.currentCwd || delta.meta.cwd,
         initialPendingEpisode: curPendingEpisode,
         isIntermediateBatch,
       })
       const rawEpisodes = agg.episodes
+      let lastRawEpLabel = ''
       const cwdGit = !isBareProtectedMacDir(delta.meta.cwd, homeDir)
         ? inspectGitRepo(delta.meta.cwd, gitCache)
         : null
@@ -900,7 +944,8 @@ export async function runHarvesterOnce({
       const subEntries = wsInfo.subrepos.map(s => ({ dirName: s.dirName, origin: s?.gitInfo?.origin || '' })).filter(x => x.origin)
 
       for (const rawEp of rawEpisodes) {
-        const { segments, droppedSegments } = segmentEpisodeByTopic(rawEp)
+        const { segments, droppedSegments, lastExchangeLabel } = segmentEpisodeByTopic(rawEp)
+        if (lastExchangeLabel) lastRawEpLabel = lastExchangeLabel
         for (const drop of droppedSegments) {
           summary.localRejectedReasons = summary.localRejectedReasons || {}
           summary.localRejectedReasons[drop.reason] = (summary.localRejectedReasons[drop.reason] || 0) + 1
@@ -1000,13 +1045,27 @@ export async function runHarvesterOnce({
 
       curMeta = delta.meta
       // Scrub non-R&D / unrelated topic turns from pendingEpisode before persisting incremental state!
-      if (agg.pendingEpisode && Array.isArray(agg.pendingEpisode.turns) && agg.pendingEpisode.turns.length >= 2) {
+      // CRITICAL: if the latest turn in pendingEpisode (or rawEpisodes) switched to non_rd/mixed_inseparable,
+      // clear pendingEpisode and mark curLastTurnTopicState = 'non_rd' so a delayed private assistant reply
+      // arriving on the NEXT incremental poll can NEVER attach to a prior R&D episode!
+      if (agg.pendingEpisode && Array.isArray(agg.pendingEpisode.turns) && agg.pendingEpisode.turns.length >= 1) {
         const pendingSeg = segmentEpisodeByTopic(agg.pendingEpisode)
-        curPendingEpisode = pendingSeg.segments.length > 0
-          ? pendingSeg.segments[pendingSeg.segments.length - 1]
-          : null
+        if (pendingSeg.lastExchangeLabel === 'non_rd' || pendingSeg.lastExchangeLabel === 'mixed_inseparable') {
+          curLastTurnTopicState = 'non_rd'
+          curPendingEpisode = null
+        } else if (pendingSeg.segments.length > 0) {
+          curLastTurnTopicState = 'rd'
+          curPendingEpisode = pendingSeg.segments[pendingSeg.segments.length - 1]
+        } else {
+          curPendingEpisode = null
+        }
       } else {
         curPendingEpisode = agg.pendingEpisode
+        if (!curPendingEpisode && (lastRawEpLabel === 'non_rd' || lastRawEpLabel === 'mixed_inseparable')) {
+          curLastTurnTopicState = 'non_rd'
+        } else if (!curPendingEpisode && lastRawEpLabel === 'rd') {
+          curLastTurnTopicState = 'rd'
+        }
       }
       const advanced = delta.nextReadOffset > curOffset
       curOffset = delta.nextReadOffset
@@ -1033,6 +1092,7 @@ export async function runHarvesterOnce({
       mtimeMs: idInfo.mtimeMs,
       meta: curMeta,
       pendingEpisode: curPendingEpisode,
+      lastTurnTopicState: curLastTurnTopicState,
       episodeHashes: [...new Set([...(wasTruncated ? [] : (sessionState?.episodeHashes || [])), ...fileHashes])].slice(-200),
       version: HARVESTER_V2_VERSION,
       updatedAt: Date.now(),
@@ -1083,12 +1143,10 @@ export async function runHarvesterOnce({
   summary.quarantinedSensitiveRisk = 0
   summary.quarantinedNonRd = 0
 
-  const personalMemoryEnabled = process.env.CAP_HARVEST_PERSONAL_MEMORY !== '0'
-  const teamExperienceEnabled = process.env.CAP_HARVEST_TEAM_UPLOAD !== '0'
   const partialToggleDisabled = (personalMemoryEnabled !== teamExperienceEnabled)
   const serverSupportsPrefs = whitelist?.supports_harvest_preferences === true
   if (!personalMemoryEnabled && !teamExperienceEnabled) {
-    summary.skippedByToggle = pendingOutbox.length
+    summary.skippedByToggle = (summary.skippedByToggle || 0) + pendingOutbox.length
   } else if (partialToggleDisabled && !serverSupportsPrefs) {
     // Mixed old-Server + new-Skills safety: NEVER send when one side is explicitly disabled
     // and the Server has not confirmed it honors harvest_preferences!

@@ -1,15 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { execSync } from 'node:child_process'
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
-import { tmpdir } from 'node:os'
+import path, { join } from 'node:path'
+import os, { tmpdir } from 'node:os'
 
 import {
+  aggregateEventsIntoEpisodes,
   appendOutboxEpisode,
   computeOutboxScopeKey,
   resolveEpisodeRepositories,
   scoreAndFormatEpisode,
   segmentEpisodeByTopic,
+  streamParseSessionDelta,
 } from './harvester-stream-v2.mjs'
 import {
   isRepoAllowed,
@@ -541,5 +544,275 @@ test('Rework A partial toggle pauses outbound send when Server config does not a
     assert.ok(res.pausedToggleUnsupportedByServer >= 1)
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+
+// ---------------------------------------------------------------------------
+// Round 3 Rework Adversarial Tests (Cross-turn private leakage, Human Correction,
+// UI Button.tsx edit, Single-patch 8+8 / 8+9 files, Both-off toggle no retroactive enqueue)
+// ---------------------------------------------------------------------------
+
+test('Rework R3 #1: generic consumer words ("同步手机账户家庭相册") are NOT treated as R&D', () => {
+  const ep = {
+    turns: [
+      { role: 'user', text: '排查 src/services/log-patrol.mjs 巡查超时根因，修复分页 offset 边界。' },
+      { role: 'assistant', text: '已修复 src/services/log-patrol.mjs 分页偏移问题并通过 node --test 验证。' },
+      { role: 'user', text: '另外问一下，怎么同步手机账户里的家庭相册到新手机？' },
+      { role: 'assistant', text: '打开手机系统设置里的云同步，登录家庭账户后开启相册自动同步即可。' },
+    ],
+    changedFiles: ['src/services/log-patrol.mjs'],
+    allChangedFiles: ['src/services/log-patrol.mjs'],
+  }
+  const { segments, droppedSegments } = segmentEpisodeByTopic(ep)
+  assert.equal(segments.length, 1)
+  assert.equal(droppedSegments.length, 1)
+  const joined = segments[0].turns.map(t => t.text).join('\n')
+  assert.doesNotMatch(joined, /家庭相册|手机账户/)
+  assert.match(joined, /log-patrol\.mjs/)
+})
+
+test('Rework R3 #2: cross-poll private reply (Poll 1 private user -> Poll 2 private assistant) NEVER leaks into prior R&D episode', async () => {
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'cap-r3-cross-poll-'))
+  try {
+    const repoDir = path.join(tmpRoot, 'capital-agent-server')
+    mkdirSync(repoDir, { recursive: true })
+    execSync('git init && git remote add origin https://git.corp.example/fin/capital-agent-server.git', { cwd: repoDir, stdio: 'ignore' })
+
+    const sessDir = join(tmpRoot, '.codex', 'sessions', '2027', '01', '01')
+    mkdirSync(sessDir, { recursive: true })
+    const sessionFile = join(sessDir, 'codex-cross-poll.jsonl')
+    const outboxFile = join(tmpRoot, 'outbox.jsonl')
+    const stateFile = join(tmpRoot, 'state.json')
+    const v2StateFile = join(tmpRoot, 'state-v2.json')
+
+    const poll1Lines = [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'sess-cross-poll', cwd: repoDir, git: { repository_url: 'https://git.corp.example/fin/capital-agent-server.git' } } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T10:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '排查 src/services/log-patrol.mjs 巡查超时根因并修复分页边界，运行 node --test 确认通过。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T10:01:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已定位 src/services/log-patrol.mjs 分页偏移死循环并修复，node --test 全量通过。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T10:02:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '另外帮我给妹妹写封生日贺信，提一句小时候一起去海边玩。' }] } }),
+    ]
+    writeFileSync(sessionFile, poll1Lines.join('\n') + '\n', 'utf8')
+
+    const sentBodies = []
+    const mockFetch = async (url, init) => {
+      if (String(url).includes('/harvester/config')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            allowed_hosts: ['git.corp.example'],
+            allowed_repo_paths: ['git.corp.example/fin/capital-agent-server'],
+            supports_harvest_preferences: true,
+          }),
+        }
+      }
+      sentBodies.push(String(init?.body || ''))
+      return { ok: true, status: 200, json: async () => ({ ok: true, status: 'recorded', doc_id: 'kn_r3_1' }) }
+    }
+
+    const commonOpts = {
+      homeDir: tmpRoot,
+      serverUrl: 'http://127.0.0.1:9999',
+      apiKey: 'test-key',
+      stateFile,
+      v2StateFile,
+      outboxFile,
+      debounceActiveMs: 0,
+      fetchImpl: mockFetch,
+    }
+
+    await runHarvesterOnce(commonOpts)
+
+    // Poll 2: delayed AI reply to the private birthday letter arrives!
+    const poll2Line = JSON.stringify({
+      type: 'response_item',
+      timestamp: '2027-01-01T10:03:00Z',
+      payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '亲爱的妹妹，祝你生日快乐！还记得小时候我们一起去海边捡贝壳玩沙子的开心时光。' }] },
+    })
+    writeFileSync(sessionFile, poll1Lines.join('\n') + '\n' + poll2Line + '\n', 'utf8')
+    await runHarvesterOnce(commonOpts)
+
+    const allSent = sentBodies.join('\n')
+    assert.doesNotMatch(allSent, /生日快乐|海边捡贝壳|妹妹/, 'delayed private assistant reply MUST NEVER leak across polls')
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+test('Rework R3 #3: human correction ("你搞错了，生产没有通过，先不要发") stays attached and downgrades verification to L0_unverified', () => {
+  const ep = {
+    turns: [
+      { role: 'user', text: '排查 src/services/log-patrol.mjs 巡查超时根因并修复分页边界。' },
+      { role: 'assistant', text: '已经修复 src/services/log-patrol.mjs，线上验证通过，问题已解决。' },
+      { role: 'user', text: '你搞错了，生产没有通过，先不要发。' },
+      { role: 'assistant', text: '收到，立刻撤回上线结论，重新核查生产日志。' },
+    ],
+    changedFiles: ['src/services/log-patrol.mjs'],
+    allChangedFiles: ['src/services/log-patrol.mjs'],
+  }
+  const { segments, droppedSegments } = segmentEpisodeByTopic(ep)
+  assert.equal(droppedSegments.length, 0, 'human correction MUST NOT be dropped as unrelated topic')
+  assert.equal(segments.length, 1)
+  const formatted = scoreAndFormatEpisode(segments[0], {
+    sourceRepo: 'git.corp.example/fin/capital-agent-server',
+    primaryRepo: 'git.corp.example/fin/capital-agent-server',
+    repoRes: { allowed: true, modifiedRepositories: ['git.corp.example/fin/capital-agent-server'] },
+  })
+  assert.ok(formatted, 'R&D episode with human correction MUST be harvested')
+  assert.equal(formatted.verificationLevel, 'L0_unverified', 'human negation MUST downgrade L3_prod_verified to L0_unverified')
+  assert.ok((formatted.humanCorrections || []).length >= 1, 'humanCorrections MUST retain the correction')
+})
+
+test('Rework R3 #4: concise frontend UI edit ("调整导出按钮的布局，注意兼容上个版本" + Button.tsx) is harvested', () => {
+  const ep = {
+    turns: [
+      { role: 'user', text: '调整导出按钮的布局，注意兼容上个版本' },
+      { role: 'assistant', text: '已修改 src/components/Button.tsx 导出按钮布局并兼容旧版样式，单测全部通过。' },
+    ],
+    changedFiles: ['src/components/Button.tsx'],
+    allChangedFiles: ['src/components/Button.tsx'],
+  }
+  const { segments, droppedSegments } = segmentEpisodeByTopic(ep)
+  assert.equal(droppedSegments.length, 0)
+  assert.equal(segments.length, 1)
+  const formatted = scoreAndFormatEpisode(segments[0], {
+    sourceRepo: 'git.corp.example/fin/ftbm-viewer',
+    primaryRepo: 'git.corp.example/fin/ftbm-viewer',
+    repoRes: { allowed: true, modifiedRepositories: ['git.corp.example/fin/ftbm-viewer'] },
+  })
+  assert.ok(formatted, 'real Button.tsx UI edit MUST NOT be falsely dropped')
+})
+
+test('Rework R3 #5: single apply_patch touching 8+9 files across 2 repos is strictly order-independent (no 10/12 truncation)', async () => {
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'cap-r3-single-patch-'))
+  try {
+    const repoA = path.join(tmpRoot, 'capital-agent-server')
+    const repoB = path.join(tmpRoot, 'vcc-talos')
+    mkdirSync(path.join(repoA, 'src'), { recursive: true })
+    mkdirSync(path.join(repoB, 'src'), { recursive: true })
+    execSync('git init && git remote add origin https://git.corp.example/fin/capital-agent-server.git', { cwd: repoA, stdio: 'ignore' })
+    execSync('git init && git remote add origin https://git.corp.example/fin/vcc-talos.git', { cwd: repoB, stdio: 'ignore' })
+
+    const filesA = Array.from({ length: 8 }, (_, i) => path.join(repoA, `src/s${i}.mjs`))
+    const filesB = Array.from({ length: 9 }, (_, i) => path.join(repoB, `src/t${i}.java`))
+    for (const f of [...filesA, ...filesB]) writeFileSync(f, '// test\n', 'utf8')
+
+    const runOrder = async (orderedFiles) => {
+      const patchBody = orderedFiles.map(f => `*** Update File: ${f}\n@@\n-// test\n+// updated`).join('\n')
+      const f = path.join(tmpRoot, `sess-${orderedFiles[0].includes('talos') ? 'BA' : 'AB'}.jsonl`)
+      const lines = [
+        JSON.stringify({ type: 'session_meta', payload: { id: 'sess-patch', cwd: tmpRoot } }),
+        JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T10:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '批量修复 capital-agent-server 与 vcc-talos 两个仓库的接口字段校验逻辑并补充单测回归验证' }] } }),
+        JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T10:00:30Z', payload: { type: 'function_call', name: 'apply_patch', arguments: patchBody } }),
+        JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T10:01:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已完成两个仓库全部 17 个文件的单次补丁修改，执行单元测试全部通过，未发现回退问题。' }] } }),
+      ]
+      writeFileSync(f, lines.join('\n') + '\n', 'utf8')
+      const delta = await streamParseSessionDelta({ filePath: f, kind: 'codex', startOffset: 0 })
+      const eps = aggregateEventsIntoEpisodes(delta.events, { initialCwd: tmpRoot })
+      assert.equal(eps.length, 1)
+      assert.equal(eps[0].modifiedLocalPaths.length, 17, 'all 17 patched file paths MUST be preserved without 10/12 truncation')
+      const modUrls = eps[0].modifiedLocalPaths.map(p => (
+        p.includes('vcc-talos')
+          ? 'https://git.corp.example/fin/vcc-talos.git'
+          : 'https://git.corp.example/fin/capital-agent-server.git'
+      ))
+      return resolveEpisodeRepositories({
+        isMultiRepoParent: true,
+        modifiedRepoUrls: modUrls,
+        changedFiles: eps[0].allChangedFiles,
+        whitelist: { allowed_hosts: ['git.corp.example'], allowed_repo_paths: [] },
+        parseGitRemoteLocator,
+        isRepoAllowed,
+      })
+    }
+
+    const resAB = await runOrder([...filesA, ...filesB])
+    const resBA = await runOrder([...filesB, ...filesA])
+    assert.equal(resAB.primaryRepository, 'https://git.corp.example/fin/vcc-talos')
+    assert.equal(resBA.primaryRepository, 'https://git.corp.example/fin/vcc-talos')
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+test('Rework R3 #6: conversations during both-toggles-off are NEVER enqueued or retroactively uploaded when re-enabled', async () => {
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'cap-r3-both-off-'))
+  try {
+    const repoDir = path.join(tmpRoot, 'capital-agent-server')
+    mkdirSync(repoDir, { recursive: true })
+    execSync('git init && git remote add origin https://git.corp.example/fin/capital-agent-server.git', { cwd: repoDir, stdio: 'ignore' })
+
+    const sessDir = join(tmpRoot, '.codex', 'sessions', '2027', '01', '01')
+    mkdirSync(sessDir, { recursive: true })
+    const sessionFile = join(sessDir, 'codex-off.jsonl')
+    const outboxFile = join(tmpRoot, 'outbox.jsonl')
+    const stateFile = join(tmpRoot, 'state.json')
+    const v2StateFile = join(tmpRoot, 'state-v2.json')
+
+    const lines = [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'sess-off', cwd: repoDir, git: { repository_url: 'https://git.corp.example/fin/capital-agent-server.git' } } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T10:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '排查 src/services/log-patrol.mjs 巡查超时根因并修复分页边界，运行 node --test 确认通过。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T10:01:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/log-patrol.mjs 分页边界，测试通过。' }] } }),
+    ]
+    writeFileSync(sessionFile, lines.join('\n') + '\n', 'utf8')
+
+    const sentBodies = []
+    const mockFetch = async (url, init) => {
+      if (String(url).includes('/harvester/config')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            allowed_hosts: ['git.corp.example'],
+            allowed_repo_paths: ['git.corp.example/fin/capital-agent-server'],
+            supports_harvest_preferences: true,
+          }),
+        }
+      }
+      sentBodies.push(String(init?.body || ''))
+      return { ok: true, status: 200, json: async () => ({ ok: true, status: 'recorded', doc_id: 'kn_retro' }) }
+    }
+
+    const prevP = process.env.CAP_HARVEST_PERSONAL_MEMORY
+    const prevT = process.env.CAP_HARVEST_TEAM_UPLOAD
+    try {
+      // Pass 1: BOTH toggles OFF -> must advance offset & enqueue 0 items
+      process.env.CAP_HARVEST_PERSONAL_MEMORY = '0'
+      process.env.CAP_HARVEST_TEAM_UPLOAD = '0'
+      await runHarvesterOnce({
+        homeDir: tmpRoot,
+        serverUrl: 'http://127.0.0.1:9999',
+        apiKey: 'test-key',
+        stateFile,
+        v2StateFile,
+        outboxFile,
+        debounceActiveMs: 0,
+        fetchImpl: mockFetch,
+      })
+      assert.equal(sentBodies.length, 0)
+
+      // Pass 2: Re-enable BOTH toggles -> disabled-period session MUST NOT be retroactively uploaded!
+      process.env.CAP_HARVEST_PERSONAL_MEMORY = '1'
+      process.env.CAP_HARVEST_TEAM_UPLOAD = '1'
+      await runHarvesterOnce({
+        homeDir: tmpRoot,
+        serverUrl: 'http://127.0.0.1:9999',
+        apiKey: 'test-key',
+        stateFile,
+        v2StateFile,
+        outboxFile,
+        debounceActiveMs: 0,
+        fetchImpl: mockFetch,
+      })
+      assert.equal(sentBodies.length, 0, 'disabled-period conversation MUST NOT be retroactively uploaded after re-enabling toggles')
+    } finally {
+      if (prevP === undefined) delete process.env.CAP_HARVEST_PERSONAL_MEMORY
+      else process.env.CAP_HARVEST_PERSONAL_MEMORY = prevP
+      if (prevT === undefined) delete process.env.CAP_HARVEST_TEAM_UPLOAD
+      else process.env.CAP_HARVEST_TEAM_UPLOAD = prevT
+    }
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true })
   }
 })
