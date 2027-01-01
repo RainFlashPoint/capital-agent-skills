@@ -16,6 +16,19 @@ import {
 } from 'node:fs'
 import { basename, dirname } from 'node:path'
 import * as zlib from 'node:zlib'
+import {
+  assessEnterpriseRdEligibility,
+  assessOutboxItemEligibility,
+  segmentEpisodeByTopic,
+  stripInjectedAndTemplateNoise,
+} from './harvest-eligibility.mjs'
+
+export {
+  assessEnterpriseRdEligibility,
+  assessOutboxItemEligibility,
+  segmentEpisodeByTopic,
+  stripInjectedAndTemplateNoise,
+}
 
 const nativeZstdDecompress = typeof zlib.createZstdDecompress === 'function' ? zlib.createZstdDecompress : null
 
@@ -1079,6 +1092,7 @@ export function scoreAndFormatEpisode(ep, {
   sessionOriginRepo = '',
   modifiedRepos = [],
   relatedRepos = [],
+  repoRes = null,
 } = {}) {
   const turns = Array.isArray(ep?.turns) ? ep.turns : []
   if (turns.length < 2) return null
@@ -1086,6 +1100,11 @@ export function scoreAndFormatEpisode(ep, {
   const userTurns = turns.filter(t => t.role === 'user')
   const assistantTurns = turns.filter(t => t.role === 'assistant')
   if (userTurns.length === 0 || assistantTurns.length === 0) return null
+
+  // P0-1: Enterprise R&D eligibility MUST be evaluated on RAW session content & real engineering
+  // operations BEFORE value scoring or template formatting!
+  const eligibility = assessEnterpriseRdEligibility(ep, repoRes || { modifiedRepositories: modifiedRepos })
+  if (!eligibility.eligible) return null
 
   const effectivePrimarySlug = String(primaryRepo || sourceRepo || '').replace(/\.git$/i, '').split('/').pop() || ''
   const otherRepoSlugs = [
@@ -1248,7 +1267,7 @@ export function scoreAndFormatEpisode(ep, {
 
   const rawExcerpt = sections.join('\n\n')
   const excerpt = redactText(rawExcerpt)
-  if (excerpt.length < 120 || !ENGINEERING_SIGNAL_RE.test(excerpt)) {
+  if (excerpt.length < 120) {
     return null
   }
   if (valueScore < 20) return null
@@ -1301,6 +1320,8 @@ export function scoreAndFormatEpisode(ep, {
     sessionOriginRepository: sessionOriginRepo || effectivePrimary,
     modifiedRepositories: modifiedRepos,
     relatedRepositories: relatedRepos,
+    eligibilityReason: eligibility.reason,
+    eligibilityEvidence: eligibility.evidenceBasis,
     jiraKeys: ep.jiraKeys || [],
     changedFiles: (ep.changedFiles?.length ? ep.changedFiles : ep.referencedFiles) || [],
     humanCorrections: redactedCorrections,
@@ -1311,6 +1332,7 @@ export function scoreAndFormatEpisode(ep, {
 
 // ── Strict four-dimensional repository attribution (primary / modified / session-origin / related) ──
 export function resolveEpisodeRepositories({
+  boundTaskRepoUrl = '',
   explicitRepoUrl = '',
   cwdRepoUrl = '',
   cwdChangedFromSession = false,
@@ -1347,10 +1369,38 @@ export function resolveEpisodeRepositories({
   const cwdUrl = String(cwdRepoUrl || '').trim()
   const sessionOriginCanon = parseGitRemoteLocator(explicit || cwdUrl)?.canonical || ''
 
-  const buildResult = (primaryCanon, reason) => {
+  const rankCandidatesOrderIndependent = (candidates) => {
+    const sorted = [...candidates].sort((a, b) => norm(a).localeCompare(norm(b)))
+    if (sorted.length <= 1) {
+      return { winner: sorted[0] || '', tied: false, sorted }
+    }
+    const cleanFiles = (changedFiles || []).map(f => String(f || '').replace(/^\/+/, '').toLowerCase()).filter(Boolean)
+    const cleanText = stripInjectedAndTemplateNoise(excerptText).toLowerCase()
+    const scored = sorted.map(canon => {
+      const slug = norm(canon).split('/').pop() || ''
+      const dirHits = cleanFiles.filter(f => slug && (f.startsWith(`${slug}/`) || f.includes(`/${slug}/`))).length
+      const esc = slug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const textHits = slug.length >= 3 ? (cleanText.match(new RegExp(`(?:^|[^a-z0-9_-])${esc}(?:$|[^a-z0-9_-])`, 'g')) || []).length : 0
+      return { canon, dirHits, textHits }
+    })
+    scored.sort((a, b) => (b.dirHits - a.dirHits) || (b.textHits - a.textHits) || norm(a.canon).localeCompare(norm(b.canon)))
+    const top = scored[0]
+    const second = scored[1]
+    if (top.dirHits > second.dirHits) {
+      return { winner: top.canon, tied: false, sorted }
+    }
+    if (top.dirHits === 0 && second.dirHits === 0 && top.textHits > second.textHits && top.textHits >= 2) {
+      return { winner: top.canon, tied: false, sorted }
+    }
+    return { winner: '', tied: true, sorted }
+  }
+
+  const buildResult = (primaryCanon, reason, confidence = 'high') => {
     const primaryNorm = norm(primaryCanon)
     const primarySlug = primaryNorm.split('/').pop() || ''
-    const extraRelated = [...allowedModified, ...allowedTouched].filter(u => norm(u) !== primaryNorm)
+    const extraRelated = [...allowedModified, ...allowedTouched]
+      .filter(u => norm(u) !== primaryNorm)
+      .sort((a, b) => norm(a).localeCompare(norm(b)))
     const textRelated = findRelatedWhitelistedRepos(excerptText, primaryCanon, whitelist, [...cwdSubrepoUrls, ...extraRelated], parseGitRemoteLocator, isRepoAllowed)
     const mergedRel = []
     const seenRel = new Set([primaryNorm])
@@ -1366,42 +1416,68 @@ export function resolveEpisodeRepositories({
     return {
       allowed: true,
       reason,
+      attributionBasis: reason,
+      attributionConfidence: confidence,
       sourceRepository: primaryCanon,
       primaryRepository: primaryCanon,
+      sessionSourceRepository: sessionOriginCanon || primaryCanon,
       sessionOriginRepository: sessionOriginCanon || primaryCanon,
-      modifiedRepositories: allowedModified,
+      modifiedRepositories: [...allowedModified].sort((a, b) => norm(a).localeCompare(norm(b))),
+      investigatedRepositories: [...allowedTouched].sort((a, b) => norm(a).localeCompare(norm(b))),
       rawModifiedRepositories: rawModified,
       relatedRepositories: mergedRel.slice(0, 8),
     }
   }
 
-  // 1) Disk-verified modified whitelisted Git repositories ALWAYS win primary business attribution!
-  //    (Requires real on-disk .git verified via `git remote get-url origin` — NEVER text laundering!)
-  if (allowedModified.length > 0) {
-    return buildResult(allowedModified[0], 'verified_modified_git_repo')
-  }
+  const buildBlocked = (reason, { confidence = 'unattributed', candidates = [] } = {}) => ({
+    allowed: false,
+    reason,
+    attributionBasis: reason,
+    attributionConfidence: confidence,
+    candidates,
+    sourceRepository: '',
+    primaryRepository: '',
+    sessionSourceRepository: sessionOriginCanon,
+    sessionOriginRepository: sessionOriginCanon,
+    modifiedRepositories: [...allowedModified].sort((a, b) => norm(a).localeCompare(norm(b))),
+    investigatedRepositories: [...allowedTouched].sort((a, b) => norm(a).localeCompare(norm(b))),
+    rawModifiedRepositories: rawModified,
+    relatedRepositories: candidates.map(norm),
+  })
 
-  // 1b) Hard cross-repo boundary: if this episode explicitly modified code and ALL modified repos
-  //     are outside the enterprise whitelist, NEVER fall back to a read-only reference/touched repo!
-  if (rawModified.length > 0 && allowedModified.length === 0) {
-    return {
-      allowed: false,
-      reason: 'modified_repos_outside_whitelist',
-      sourceRepository: '',
-      primaryRepository: '',
-      modifiedRepositories: [],
-      rawModifiedRepositories: rawModified,
-      relatedRepositories: [],
+  if (boundTaskRepoUrl) {
+    const chk = isRepoAllowed(boundTaskRepoUrl, whitelist)
+    if (chk.allowed && chk.locator?.canonical) {
+      return buildResult(chk.locator.canonical, 'bound_task_repository', 'high')
     }
   }
 
-  // 2) Multi-repo parent workspace (e.g. ~/Desktop/lzsk1 with >=3 child .git repos, even if root has an
-  //    accidental .git): prioritize real touched subrepos -> file-prefix matched subrepos -> excerpt-matched child .git!
+  if (allowedModified.length > 0) {
+    const ranked = rankCandidatesOrderIndependent(allowedModified)
+    if (!ranked.tied && ranked.winner) {
+      return buildResult(ranked.winner, 'verified_modified_git_repo', 'high')
+    }
+    return buildBlocked('multi_modified_repos_pending_confirmation', {
+      confidence: 'pending_confirmation',
+      candidates: ranked.sorted,
+    })
+  }
+
+  if (rawModified.length > 0 && allowedModified.length === 0) {
+    return buildBlocked('modified_repos_outside_whitelist', { confidence: 'unattributed' })
+  }
+
   if (isMultiRepoParent) {
     if (allowedTouched.length > 0) {
-      return buildResult(allowedTouched[0], 'parent_workspace_touched_git_repo')
+      const rankedTouched = rankCandidatesOrderIndependent(allowedTouched)
+      if (!rankedTouched.tied && rankedTouched.winner) {
+        return buildResult(rankedTouched.winner, 'parent_workspace_touched_git_repo', 'high')
+      }
+      return buildBlocked('multi_touched_repos_pending_confirmation', {
+        confidence: 'pending_confirmation',
+        candidates: rankedTouched.sorted,
+      })
     }
-    // Match exact subrepo directory prefixes in changedFiles (e.g. `acs-service/src/...`)
     const subEntries = (Array.isArray(cwdSubrepoEntries) && cwdSubrepoEntries.length > 0
       ? [...cwdSubrepoEntries]
       : (cwdSubrepoUrls || []).map(u => {
@@ -1434,10 +1510,8 @@ export function resolveEpisodeRepositories({
       }
     }
 
-    // Prevent misattribution (#188): if changedFiles overwhelmingly live under a non-whitelisted top-level dir
-    // (e.g. `capital-agent-migration-2026/...`), do NOT launder via a whitelisted slug deeper in the path!
     if (nonWhitelistedPrefixHits >= 2 && whitelistedPrefixHits === 0) {
-      return { allowed: false, reason: 'parent_workspace_non_whitelisted_subdir', sourceRepository: '', primaryRepository: '', modifiedRepositories: [], relatedRepositories: [] }
+      return buildBlocked('parent_workspace_non_whitelisted_subdir', { confidence: 'unattributed' })
     }
 
     let bestFileSubs = []
@@ -1456,36 +1530,49 @@ export function resolveEpisodeRepositories({
       }
     }
     if (bestFileSubs.length === 1) {
-      return buildResult(bestFileSubs[0], 'parent_workspace_file_prefix_subrepo')
+      return buildResult(bestFileSubs[0], 'parent_workspace_file_prefix_subrepo', 'high')
     }
     if (bestFileSubs.length > 1) {
-      // Deterministic ambiguity guard: two different hosts share the exact same slug with no local path disambiguating them
-      return { allowed: false, reason: 'ambiguous_same_slug_subrepos', candidates: bestFileSubs, sourceRepository: '', primaryRepository: '', modifiedRepositories: [], relatedRepositories: [] }
+      return buildBlocked('ambiguous_same_slug_subrepos', { confidence: 'pending_confirmation', candidates: bestFileSubs })
     }
 
-    const lower = String(excerptText || '').toLowerCase()
-    let bestSub = null
-    let bestHits = 0
-    for (const ent of subEntries) {
-      const chk = isRepoAllowed(ent.origin, whitelist)
-      if (!chk.allowed) continue
-      const slug = chk.locator.path.split('/').pop() || ''
-      if (slug.length < 3) continue
-      const esc = slug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-      const hits = (lower.match(new RegExp(`(?:^|[^a-z0-9_-])${esc}(?:$|[^a-z0-9_-])`, 'g')) || []).length
-      if (hits > bestHits) {
-        bestHits = hits
-        bestSub = chk.locator.canonical
+    const cleanForText = stripInjectedAndTemplateNoise(excerptText)
+    const lower = cleanForText.toLowerCase()
+    if (ENGINEERING_SIGNAL_RE.test(cleanForText)) {
+      let bestSubs = []
+      let bestHits = 0
+      for (const ent of subEntries) {
+        const chk = isRepoAllowed(ent.origin, whitelist)
+        if (!chk.allowed) continue
+        const slug = chk.locator.path.split('/').pop() || ''
+        if (slug.length < 3) continue
+        const esc = slug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        const hits = (lower.match(new RegExp(`(?:^|[^a-z0-9_-])${esc}(?:$|[^a-z0-9_-])`, 'g')) || []).length
+        if (hits > bestHits) {
+          bestHits = hits
+          bestSubs = [chk.locator.canonical]
+        } else if (hits > 0 && hits === bestHits && !bestSubs.includes(chk.locator.canonical)) {
+          bestSubs.push(chk.locator.canonical)
+        }
+      }
+      if (bestSubs.length === 1 && bestHits >= 1) {
+        return buildResult(bestSubs[0], 'parent_workspace_subrepo', 'medium')
       }
     }
-    if (bestSub) {
-      return buildResult(bestSub, 'parent_workspace_subrepo')
-    }
+
+    // P0-2 HARD INVARIANT: multi-repo parent workspace NEVER falls back to root .git!
+    return buildBlocked('multi_repo_parent_unattributed', { confidence: 'unattributed' })
   }
 
-  // 3) Disk-verified inspected/queried whitelisted Git repositories (cross-repo investigation from another cwd)
   if (allowedTouched.length > 0) {
-    return buildResult(allowedTouched[0], 'verified_touched_git_repo')
+    const rankedTouched = rankCandidatesOrderIndependent(allowedTouched)
+    if (!rankedTouched.tied && rankedTouched.winner) {
+      return buildResult(rankedTouched.winner, 'verified_touched_git_repo', 'high')
+    }
+    return buildBlocked('multi_touched_repos_pending_confirmation', {
+      confidence: 'pending_confirmation',
+      candidates: rankedTouched.sorted,
+    })
   }
 
   // 4) Hard identity rule: if BOTH historical session_meta repo AND current disk cwd git origin exist
