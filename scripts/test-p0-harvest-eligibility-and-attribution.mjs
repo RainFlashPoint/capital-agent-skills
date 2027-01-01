@@ -1489,3 +1489,370 @@ test('Rework R6 #3 & #4: 12KB session_meta + copied .jsonl.zst stays blocked, AN
     rmSync(tmpRoot, { recursive: true, force: true })
   }
 })
+
+
+// ---------------------------------------------------------------------------
+// Round 7 Rework Adversarial Tests (v5->v7 upgrade migration, forceRescan-before-append <45m,
+// >12,000 events multi-batch disabled scan, Claude sessionId + numeric ms ts,
+// Private "签证审核没通过" vs real "生产还没验证")
+// ---------------------------------------------------------------------------
+
+test('Rework R7 #1: upgrading from legacy v5 state (disabledSessions & 1:0 without sessionAuthzTimeline) preserves historical restrictions across .jsonl.zst archival', async (t) => {
+  const hasZstd = execSync('which zstd || true', { encoding: 'utf8' }).trim()
+  if (!hasZstd) {
+    t.skip('zstd binary not installed')
+    return
+  }
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'cap-r7-upgrade-'))
+  try {
+    const repoDir = path.join(tmpRoot, 'capital-agent-server')
+    mkdirSync(repoDir, { recursive: true })
+    execSync('git init && git remote add origin https://git.corp.example/fin/capital-agent-server.git', { cwd: repoDir, stdio: 'ignore' })
+
+    const archDir = join(tmpRoot, '.codex', 'archived_sessions')
+    mkdirSync(archDir, { recursive: true })
+    const capDir = join(tmpRoot, '.capital-agent')
+    mkdirSync(capDir, { recursive: true })
+
+    // Create compressed archive of Session A (which was disabled in v5!)
+    const tmpPlainA = join(tmpRoot, 'legacy-disabled-a.jsonl')
+    writeFileSync(tmpPlainA, [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'sess-v5-disabled-a', cwd: repoDir, git: { repository_url: 'https://git.corp.example/fin/capital-agent-server.git' } } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T01:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'V5_DISABLED_A: 排查 src/services/log-patrol.mjs 巡查超时并修复分页边界。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T01:01:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/log-patrol.mjs 分页偏移死循环，node --test 70 passed, 0 failed。' }] } }),
+    ].join('\n') + '\n', 'utf8')
+    execSync(`zstd -q -f "${tmpPlainA}" -o "${join(archDir, 'legacy-disabled-a.jsonl.zst')}"`)
+    rmSync(tmpPlainA)
+
+    // Plant realistic v5 state JSON (NO sessionAuthzTimeline key — only legacy disabledSessions!)
+    const scopeKey = computeOutboxScopeKey('http://127.0.0.1:9999', 'u_r7_upg')
+    writeFileSync(join(capDir, `harvester-state-v2-${scopeKey}.json`), JSON.stringify({
+      version: 12,
+      sessions: {},
+      receipts: {},
+      disabledSessions: {
+        'sess-v5-disabled-a': {
+          disabledUntilMs: Date.parse('2027-01-01T01:05:00Z'),
+          disabledFileSize: 600,
+          updatedAt: Date.parse('2027-01-01T01:05:00Z'),
+        },
+      },
+    }, null, 2), 'utf8')
+
+    const sentPayloads = []
+    const mockFetch = async (url, init) => {
+      if (String(url).includes('/harvester/config')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: {
+              allowed_hosts: ['git.corp.example'],
+              allowed_repo_paths: ['git.corp.example/fin/capital-agent-server'],
+              supports_harvest_preferences: true,
+            },
+          }),
+        }
+      }
+      if (String(url).includes('/distill-and-record')) sentPayloads.push(JSON.parse(String(init?.body || '{}')))
+      return { ok: true, status: 200, json: async () => ({ code: 0, ok: true, data: { ok: true, status: 'recorded', docId: 'kn_upg' } }) }
+    }
+
+    const r = await runHarvesterOnce({
+      homeDir: tmpRoot,
+      serverUrl: 'http://127.0.0.1:9999',
+      userKey: 'u_r7_upg',
+      debounceActiveMs: 0,
+      fetchImpl: mockFetch,
+    })
+    assert.notEqual(r.skipped, true)
+    assert.equal(sentPayloads.length, 0, 'legacy v5 disabledSessions MUST block archived .jsonl.zst after upgrading')
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+test('Rework R7 #2: switching 1:0 -> 1:1, running forceRescan BEFORE appending Stage B (<10m gap), NEVER merges Stage A into Stage B', async () => {
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'cap-r7-rescan-first-'))
+  try {
+    const repoDir = path.join(tmpRoot, 'capital-agent-server')
+    mkdirSync(repoDir, { recursive: true })
+    execSync('git init && git remote add origin https://git.corp.example/fin/capital-agent-server.git', { cwd: repoDir, stdio: 'ignore' })
+
+    const sessDir = join(tmpRoot, '.codex', 'sessions', '2027', '01', '01')
+    mkdirSync(sessDir, { recursive: true })
+    const sessionFile = join(sessDir, 'codex-rescan-first.jsonl')
+
+    const lines = [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'sess-r7-rescan-first', cwd: repoDir, git: { repository_url: 'https://git.corp.example/fin/capital-agent-server.git' } } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T01:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'STAGE_A_NARROW: 排查 src/services/log-patrol.mjs 巡查超时并修复分页边界。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T01:01:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/log-patrol.mjs 分页偏移死循环，node --test 70 passed, 0 failed。' }] } }),
+    ]
+    writeFileSync(sessionFile, lines.join('\n') + '\n', 'utf8')
+
+    const sentPayloads = []
+    const mockFetch = async (url, init) => {
+      if (String(url).includes('/harvester/config')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: {
+              allowed_hosts: ['git.corp.example'],
+              allowed_repo_paths: ['git.corp.example/fin/capital-agent-server'],
+              supports_harvest_preferences: true,
+            },
+          }),
+        }
+      }
+      if (String(url).includes('/distill-and-record')) sentPayloads.push(JSON.parse(String(init?.body || '{}')))
+      return { ok: true, status: 200, json: async () => ({ code: 0, ok: true, data: { ok: true, status: 'recorded', docId: `kn_rf_${sentPayloads.length}` } }) }
+    }
+
+    const prevP = process.env.CAP_HARVEST_PERSONAL_MEMORY
+    const prevT = process.env.CAP_HARVEST_TEAM_UPLOAD
+    try {
+      // Pass 1: 1:0 captures Stage A
+      process.env.CAP_HARVEST_PERSONAL_MEMORY = '1'
+      process.env.CAP_HARVEST_TEAM_UPLOAD = '0'
+      await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r7_rf', debounceActiveMs: 0, fetchImpl: mockFetch })
+      assert.equal(sentPayloads.length, 1)
+
+      // Pass 2: Switch to 1:1 and run forceRescan BEFORE appending Stage B!
+      process.env.CAP_HARVEST_PERSONAL_MEMORY = '1'
+      process.env.CAP_HARVEST_TEAM_UPLOAD = '1'
+      await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r7_rf', forceRescan: true, debounceActiveMs: 0, fetchImpl: mockFetch })
+      assert.equal(sentPayloads.length, 1)
+
+      // Pass 3: Append Stage B only 9 minutes later (<45m natural split!) and run normal scan
+      lines.push(
+        JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T01:10:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'STAGE_B_WIDE: 排查 src/services/bind-card-import.mjs 绑卡协议导入失败与幂等校验。' }] } }),
+        JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T01:11:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/bind-card-import.mjs 幂等校验，node --test 35 passed, 0 failed。' }] } }),
+      )
+      writeFileSync(sessionFile, lines.join('\n') + '\n', 'utf8')
+      await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r7_rf', debounceActiveMs: 0, fetchImpl: mockFetch })
+      assert.equal(sentPayloads.length, 2)
+      assert.match(sentPayloads[1].excerpt, /STAGE_B_WIDE/)
+      assert.doesNotMatch(sentPayloads[1].excerpt, /STAGE_A_NARROW/, 'Stage A MUST NOT leak into Stage B after forceRescan-before-append')
+    } finally {
+      if (prevP === undefined) delete process.env.CAP_HARVEST_PERSONAL_MEMORY
+      else process.env.CAP_HARVEST_PERSONAL_MEMORY = prevP
+      if (prevT === undefined) delete process.env.CAP_HARVEST_TEAM_UPLOAD
+      else process.env.CAP_HARVEST_TEAM_UPLOAD = prevT
+    }
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+test('Rework R7 #3: both-off scan reads all batches to EOF (>12,000 events) so trailing events never leak after .jsonl.zst archival', async (t) => {
+  const hasZstd = execSync('which zstd || true', { encoding: 'utf8' }).trim()
+  if (!hasZstd) {
+    t.skip('zstd binary not installed')
+    return
+  }
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'cap-r7-12k-'))
+  try {
+    const repoDir = path.join(tmpRoot, 'capital-agent-server')
+    mkdirSync(repoDir, { recursive: true })
+    execSync('git init && git remote add origin https://git.corp.example/fin/capital-agent-server.git', { cwd: repoDir, stdio: 'ignore' })
+
+    const sessDir = join(tmpRoot, '.codex', 'sessions', '2027', '01', '01')
+    const archDir = join(tmpRoot, '.codex', 'archived_sessions')
+    mkdirSync(sessDir, { recursive: true })
+    mkdirSync(archDir, { recursive: true })
+    const plainFile = join(sessDir, 'mega-12002.jsonl')
+
+    const lines = [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'sess-r7-12002', cwd: repoDir, git: { repository_url: 'https://git.corp.example/fin/capital-agent-server.git' } } }),
+    ]
+    const baseMs = Date.parse('2027-01-01T01:00:00Z')
+    for (let i = 0; i < 12000; i += 1) {
+      lines.push(JSON.stringify({
+        type: 'response_item',
+        timestamp: new Date(baseMs + i * 100).toISOString(),
+        payload: { type: 'message', role: i % 2 === 0 ? 'user' : 'assistant', content: [{ type: i % 2 === 0 ? 'input_text' : 'output_text', text: `pad turn ${i}` }] },
+      }))
+    }
+    // Events #12,001 & #12,002 are valid R&D turns AFTER the 12,000 batch boundary!
+    lines.push(
+      JSON.stringify({ type: 'response_item', timestamp: new Date(baseMs + 1_300_000).toISOString(), payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'TAIL_12002_DISABLED: 排查 src/services/log-patrol.mjs 巡查超时并修复分页边界。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: new Date(baseMs + 1_305_000).toISOString(), payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/log-patrol.mjs 分页偏移死循环，node --test 70 passed, 0 failed。' }] } }),
+    )
+    writeFileSync(plainFile, lines.join('\n') + '\n', 'utf8')
+
+    const sentPayloads = []
+    const mockFetch = async (url, init) => {
+      if (String(url).includes('/harvester/config')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: {
+              allowed_hosts: ['git.corp.example'],
+              allowed_repo_paths: ['git.corp.example/fin/capital-agent-server'],
+              supports_harvest_preferences: true,
+            },
+          }),
+        }
+      }
+      if (String(url).includes('/distill-and-record')) sentPayloads.push(JSON.parse(String(init?.body || '{}')))
+      return { ok: true, status: 200, json: async () => ({ code: 0, ok: true, data: { ok: true, status: 'recorded', docId: 'kn_12k' } }) }
+    }
+
+    const prevP = process.env.CAP_HARVEST_PERSONAL_MEMORY
+    const prevT = process.env.CAP_HARVEST_TEAM_UPLOAD
+    try {
+      process.env.CAP_HARVEST_PERSONAL_MEMORY = '0'
+      process.env.CAP_HARVEST_TEAM_UPLOAD = '0'
+      await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r7_12k', debounceActiveMs: 0, fetchImpl: mockFetch })
+
+      execSync(`zstd -q -f "${plainFile}" -o "${join(archDir, 'mega-12002.jsonl.zst')}"`)
+      rmSync(plainFile)
+
+      process.env.CAP_HARVEST_PERSONAL_MEMORY = '1'
+      process.env.CAP_HARVEST_TEAM_UPLOAD = '1'
+      await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r7_12k', debounceActiveMs: 0, fetchImpl: mockFetch })
+      assert.equal(sentPayloads.length, 0, 'events #12,001-#12,002 in disabled >12k session MUST NOT leak after archival')
+    } finally {
+      if (prevP === undefined) delete process.env.CAP_HARVEST_PERSONAL_MEMORY
+      else process.env.CAP_HARVEST_PERSONAL_MEMORY = prevP
+      if (prevT === undefined) delete process.env.CAP_HARVEST_TEAM_UPLOAD
+      else process.env.CAP_HARVEST_TEAM_UPLOAD = prevT
+    }
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+test('Rework R7 #4: Claude sessionId & Codex numeric ms timestamps build sessionAuthzTimeline and prevent Stage A+B merge on forceRescan', async () => {
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'cap-r7-claude-num-'))
+  try {
+    const repoDir = path.join(tmpRoot, 'capital-agent-server')
+    mkdirSync(repoDir, { recursive: true })
+    execSync('git init && git remote add origin https://git.corp.example/fin/capital-agent-server.git && git config user.email test@corp.example && git config user.name test && git commit --allow-empty -m init', { cwd: repoDir, stdio: 'ignore' })
+
+    const claudeDir = join(tmpRoot, '.claude', 'projects', 'p1')
+    const codexDir = join(tmpRoot, '.codex', 'sessions', '2027', '01', '01')
+    mkdirSync(claudeDir, { recursive: true })
+    mkdirSync(codexDir, { recursive: true })
+
+    const claudeFile = join(claudeDir, 'claude-sess.jsonl')
+    const codexNumFile = join(codexDir, 'codex-num-ts.jsonl')
+
+    const claudeLines = [
+      JSON.stringify({ type: 'user', sessionId: 'claude-sid-r7', cwd: repoDir, timestamp: '2027-01-01T01:00:00Z', message: { content: 'CLAUDE_STAGE_A: 排查 src/services/log-patrol.mjs 巡查超时并修复分页边界。' } }),
+      JSON.stringify({ type: 'assistant', sessionId: 'claude-sid-r7', cwd: repoDir, timestamp: '2027-01-01T01:01:00Z', message: { content: '已修复 src/services/log-patrol.mjs 分页偏移死循环，node --test 70 passed, 0 failed。' } }),
+    ]
+    const baseMs = Date.parse('2027-01-01T01:00:00Z')
+    const codexLines = [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'codex-num-sid-r7', cwd: repoDir, git: { repository_url: 'https://git.corp.example/fin/capital-agent-server.git' } } }),
+      JSON.stringify({ type: 'response_item', timestamp: baseMs, payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'CODEX_NUM_STAGE_A: 排查 src/services/log-patrol.mjs 巡查超时并修复分页边界。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: baseMs + 60_000, payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/log-patrol.mjs 分页偏移死循环，node --test 70 passed, 0 failed。' }] } }),
+    ]
+    writeFileSync(claudeFile, claudeLines.join('\n') + '\n', 'utf8')
+    writeFileSync(codexNumFile, codexLines.join('\n') + '\n', 'utf8')
+
+    const sentPayloads = []
+    const mockFetch = async (url, init) => {
+      if (String(url).includes('/harvester/config')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: {
+              allowed_hosts: ['git.corp.example'],
+              allowed_repo_paths: ['git.corp.example/fin/capital-agent-server'],
+              supports_harvest_preferences: true,
+            },
+          }),
+        }
+      }
+      if (String(url).includes('/distill-and-record')) sentPayloads.push(JSON.parse(String(init?.body || '{}')))
+      return { ok: true, status: 200, json: async () => ({ code: 0, ok: true, data: { ok: true, status: 'recorded', docId: `kn_cn_${sentPayloads.length}` } }) }
+    }
+
+    const prevP = process.env.CAP_HARVEST_PERSONAL_MEMORY
+    const prevT = process.env.CAP_HARVEST_TEAM_UPLOAD
+    try {
+      // Pass 1: 1:0 captures Stage A for both Claude & numeric-ts Codex
+      process.env.CAP_HARVEST_PERSONAL_MEMORY = '1'
+      process.env.CAP_HARVEST_TEAM_UPLOAD = '0'
+      await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r7_cn', debounceActiveMs: 0, fetchImpl: mockFetch })
+      assert.equal(sentPayloads.length, 2)
+
+      // Pass 2: 1:1 + append Stage B (only 10m later!) + forceRescan -> MUST NOT merge A into B!
+      process.env.CAP_HARVEST_PERSONAL_MEMORY = '1'
+      process.env.CAP_HARVEST_TEAM_UPLOAD = '1'
+      claudeLines.push(
+        JSON.stringify({ type: 'user', sessionId: 'claude-sid-r7', cwd: repoDir, timestamp: '2027-01-01T01:10:00Z', message: { content: 'CLAUDE_STAGE_B: 排查 src/services/bind-card-import.mjs 绑卡协议导入失败与幂等校验。' } }),
+        JSON.stringify({ type: 'assistant', sessionId: 'claude-sid-r7', cwd: repoDir, timestamp: '2027-01-01T01:11:00Z', message: { content: '已修复 src/services/bind-card-import.mjs 幂等校验，node --test 35 passed, 0 failed。' } }),
+      )
+      codexLines.push(
+        JSON.stringify({ type: 'response_item', timestamp: baseMs + 600_000, payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'CODEX_NUM_STAGE_B: 排查 src/services/bind-card-import.mjs 绑卡协议导入失败与幂等校验。' }] } }),
+        JSON.stringify({ type: 'response_item', timestamp: baseMs + 660_000, payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/bind-card-import.mjs 幂等校验，node --test 35 passed, 0 failed。' }] } }),
+      )
+      writeFileSync(claudeFile, claudeLines.join('\n') + '\n', 'utf8')
+      writeFileSync(codexNumFile, codexLines.join('\n') + '\n', 'utf8')
+
+      await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r7_cn', forceRescan: true, debounceActiveMs: 0, fetchImpl: mockFetch })
+      const widePayloads = sentPayloads.filter(p => p.harvest_preferences?.team_experience_enabled === true)
+      assert.equal(widePayloads.length, 2, 'both Claude & numeric-ts Codex MUST send ONLY Stage B to team channel')
+      for (const wp of widePayloads) {
+        assert.doesNotMatch(wp.excerpt, /CLAUDE_STAGE_A|CODEX_NUM_STAGE_A/, 'Stage A MUST NOT merge into Stage B on forceRescan')
+      }
+    } finally {
+      if (prevP === undefined) delete process.env.CAP_HARVEST_PERSONAL_MEMORY
+      else process.env.CAP_HARVEST_PERSONAL_MEMORY = prevP
+      if (prevT === undefined) delete process.env.CAP_HARVEST_TEAM_UPLOAD
+      else process.env.CAP_HARVEST_TEAM_UPLOAD = prevT
+    }
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+test('Rework R7 #5: private "不对，我的签证审核没通过..." is blocked without downgrading R&D, while "不对，生产还没验证，先不要发" downgrades to L0_unverified', () => {
+  const epVisa = {
+    turns: [
+      { role: 'user', text: '排查 src/services/log-patrol.mjs 巡查超时根因并修复分页边界，上线验证一下。' },
+      { role: 'assistant', text: '已修复 src/services/log-patrol.mjs 分页偏移问题，node --test 70 passed, 0 failed，线上验证通过。' },
+      { role: 'user', text: '不对，我的签证审核没通过，什么时候能重新申请？' },
+      { role: 'assistant', text: '签证拒签后可以核对材料清单后重新递交申请。' },
+    ],
+    changedFiles: ['src/services/log-patrol.mjs'],
+    allChangedFiles: ['src/services/log-patrol.mjs'],
+  }
+  const segVisa = segmentEpisodeByTopic(epVisa)
+  assert.equal(segVisa.segments.length, 1)
+  assert.equal(segVisa.droppedSegments.length, 1)
+  const fmtVisa = scoreAndFormatEpisode(segVisa.segments[0], {
+    sourceRepo: 'git.corp.example/fin/capital-agent-server',
+    primaryRepo: 'git.corp.example/fin/capital-agent-server',
+    repoRes: { allowed: true, modifiedRepositories: ['git.corp.example/fin/capital-agent-server'] },
+  })
+  assert.ok(fmtVisa)
+  assert.doesNotMatch(JSON.stringify(fmtVisa), /签证|拒签|重新申请/)
+  assert.notEqual(fmtVisa.verificationLevel, 'L0_unverified', 'private visa rejection MUST NOT downgrade prior R&D verification')
+
+  const epUnverified = {
+    turns: [
+      { role: 'user', text: '排查 src/services/log-patrol.mjs 巡查超时根因并修复分页边界，上线验证一下。' },
+      { role: 'assistant', text: '已修复 src/services/log-patrol.mjs 分页偏移问题，node --test 70 passed, 0 failed，线上验证通过。' },
+      { role: 'user', text: '不对，生产还没验证，先不要发。' },
+      { role: 'assistant', text: '收到，立刻撤回上线结论，等待生产验证。' },
+    ],
+    changedFiles: ['src/services/log-patrol.mjs'],
+    allChangedFiles: ['src/services/log-patrol.mjs'],
+  }
+  const segUnv = segmentEpisodeByTopic(epUnverified)
+  assert.equal(segUnv.droppedSegments.length, 0)
+  const fmtUnv = scoreAndFormatEpisode(segUnv.segments[0], {
+    sourceRepo: 'git.corp.example/fin/capital-agent-server',
+    primaryRepo: 'git.corp.example/fin/capital-agent-server',
+    repoRes: { allowed: true, modifiedRepositories: ['git.corp.example/fin/capital-agent-server'] },
+  })
+  assert.ok(fmtUnv)
+  assert.equal(fmtUnv.verificationLevel, 'L0_unverified', '"不对，生产还没验证，先不要发" MUST downgrade to L0_unverified')
+  assert.ok((fmtUnv.humanCorrections || []).length >= 1)
+})

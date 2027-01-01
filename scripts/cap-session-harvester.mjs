@@ -728,23 +728,31 @@ export async function runHarvesterOnce({
       }
       const isZstOff = String(src.path || '').toLowerCase().endsWith('.jsonl.zst')
       const prevOff = v2State.sessions[idInfoOff.identity] || null
-      // Use streaming parser to extract exact sessionId, non-content meta, and maxEventTsMs
-      // even for >8KB session_meta lines and compressed .jsonl.zst archives (zero body text stored!).
+      // Use bounded streaming batches all the way to EOF (handles >12,000 events without OOM!)
+      // to extract exact sessionId, non-content meta, and maxEventTsMs (zero body text stored!).
       let headerMeta = prevOff?.meta || null
       let maxEventTsMs = 0
       try {
-        const offDelta = await streamParseSessionDelta({
-          filePath: src.path,
-          kind: src.kind,
-          startOffset: 0,
-          existingMeta: prevOff?.meta || null,
-        })
-        if (offDelta?.meta && (offDelta.meta.sessionId || offDelta.meta.cwd || offDelta.meta.repoUrl)) {
-          headerMeta = offDelta.meta
-        }
-        for (const ev of (offDelta?.events || [])) {
-          const ts = parseEventTsMs(ev)
-          if (Number.isFinite(ts) && ts > maxEventTsMs) maxEventTsMs = ts
+        let offOffset = 0
+        let offGuard = 0
+        while (offGuard < 200) {
+          offGuard += 1
+          const offDelta = await streamParseSessionDelta({
+            filePath: src.path,
+            kind: src.kind,
+            startOffset: offOffset,
+            existingMeta: headerMeta,
+          })
+          if (offDelta?.meta && (offDelta.meta.sessionId || offDelta.meta.cwd || offDelta.meta.repoUrl)) {
+            headerMeta = offDelta.meta
+          }
+          for (const ev of (offDelta?.events || [])) {
+            const ts = parseEventTsMs(ev)
+            if (Number.isFinite(ts) && ts > maxEventTsMs) maxEventTsMs = ts
+          }
+          const advanced = Number(offDelta?.nextReadOffset || 0) > offOffset
+          offOffset = Number(offDelta?.nextReadOffset || offOffset)
+          if (offDelta?.eofReached || !offDelta?.stats?.batchPaused || !advanced) break
         }
       } catch {
         headerMeta = headerMeta || readSessionHeaderMetaOnly(src.path, src.kind)
@@ -1051,9 +1059,20 @@ export async function runHarvesterOnce({
 
       for (let sIdx = 0; sIdx < authzSlices.length; sIdx += 1) {
         const slice = authzSlices[sIdx]
-        const canReusePending = sIdx === 0 && authzSlices.length === 1
-          && slice.authz.personal_memory_enabled === personalMemoryEnabled
+        const sliceMatchesCurrentToggle = (
+          slice.authz.personal_memory_enabled === personalMemoryEnabled
           && slice.authz.team_experience_enabled === teamExperienceEnabled
+        )
+        const pendingAuthz = curPendingEpisode?.__authz && typeof curPendingEpisode.__authz === 'object'
+          ? curPendingEpisode.__authz
+          : null
+        // Strictly require pendingEpisode's OWN saved __authz to match BOTH slice.authz AND current toggle!
+        // Prevents a narrower historical slice left in pendingEpisode after forceRescan from ever merging into a wider future slice!
+        const pendingMatchesSlice = !pendingAuthz || (
+          pendingAuthz.personal_memory_enabled === slice.authz.personal_memory_enabled
+          && pendingAuthz.team_experience_enabled === slice.authz.team_experience_enabled
+        )
+        const canReusePending = sIdx === 0 && authzSlices.length === 1 && sliceMatchesCurrentToggle && pendingMatchesSlice
         const agg = aggregateEventsIncremental(slice.events, {
           initialCwd: delta.meta.currentCwd || delta.meta.cwd,
           initialPendingEpisode: canReusePending ? curPendingEpisode : null,
@@ -1077,8 +1096,9 @@ export async function runHarvesterOnce({
             }
             if (sIdx === authzSlices.length - 1) nextPendingEpisode = null
           } else if (pendingSeg.segments.length > 0) {
-            if (sIdx < authzSlices.length - 1) {
-              // Historical slice followed by a newer-authz slice: flush completed R&D segment under its OWN authz!
+            if (sIdx < authzSlices.length - 1 || !sliceMatchesCurrentToggle) {
+              // Historical slice (narrower than current toggle or followed by a newer slice):
+              // flush completed R&D segment under its OWN authz and NEVER persist it into nextPendingEpisode!
               for (const seg of pendingSeg.segments) {
                 const hasU = seg.turns?.some(t => t.role === 'user')
                 const hasA = seg.turns?.some(t => t.role === 'assistant')
@@ -1087,14 +1107,18 @@ export async function runHarvesterOnce({
                   rawEpisodes.push(seg)
                 }
               }
+              if (sIdx === authzSlices.length - 1) nextPendingEpisode = null
             } else {
-              nextPendingEpisode = pendingSeg.segments[pendingSeg.segments.length - 1]
+              const tail = pendingSeg.segments[pendingSeg.segments.length - 1]
+              nextPendingEpisode = { ...tail, __authz: { ...slice.authz } }
             }
           } else if (sIdx === authzSlices.length - 1) {
             nextPendingEpisode = null
           }
         } else if (sIdx === authzSlices.length - 1) {
-          nextPendingEpisode = agg.pendingEpisode
+          nextPendingEpisode = (agg.pendingEpisode && sliceMatchesCurrentToggle)
+            ? { ...agg.pendingEpisode, __authz: { ...slice.authz } }
+            : null
         }
       }
 
