@@ -641,9 +641,11 @@ export async function streamParseSessionDelta({
       return
     }
     stats.parsedLines += 1
-    const ts = obj.timestamp ? (Date.parse(obj.timestamp) || 0) : 0
+    const rawTs = parseEventTsMs({ timestamp: obj.timestamp })
+    const ts = Number.isFinite(rawTs) ? rawTs : 0
 
     if (kind === 'claude') {
+      if (obj.sessionId && !meta.sessionId) meta.sessionId = String(obj.sessionId)
       if (obj.cwd) {
         if (!meta.cwd) meta.cwd = String(obj.cwd)
         liveCwd = String(obj.cwd)
@@ -1850,16 +1852,71 @@ export function loadV2State(statePath) {
   try {
     const parsed = JSON.parse(readFileSync(statePath, 'utf8'))
     if (parsed && typeof parsed === 'object') {
+      const sessions = parsed.sessions && typeof parsed.sessions === 'object' ? parsed.sessions : {}
+      const receipts = parsed.receipts && typeof parsed.receipts === 'object' ? parsed.receipts : {}
+      const disabledFloors = parsed.disabledFloors && typeof parsed.disabledFloors === 'object' ? parsed.disabledFloors : {}
+      const disabledFloorsByPath = parsed.disabledFloorsByPath && typeof parsed.disabledFloorsByPath === 'object' ? parsed.disabledFloorsByPath : {}
+      const disabledSessions = parsed.disabledSessions && typeof parsed.disabledSessions === 'object' ? parsed.disabledSessions : {}
+      const disabledZstIdentities = parsed.disabledZstIdentities && typeof parsed.disabledZstIdentities === 'object' ? parsed.disabledZstIdentities : {}
+      const episodeScopeAuthz = parsed.episodeScopeAuthz && typeof parsed.episodeScopeAuthz === 'object' ? parsed.episodeScopeAuthz : {}
+      const sessionAuthzTimeline = parsed.sessionAuthzTimeline && typeof parsed.sessionAuthzTimeline === 'object' ? parsed.sessionAuthzTimeline : {}
+
+      // Upgrade migration (v5 -> v6/v7): hydrate sessionAuthzTimeline from legacy disabledSessions
+      // and legacy single-side session records so upgrading users NEVER lose historical restrictions!
+      for (const [sid, rec] of Object.entries(disabledSessions)) {
+        const untilMs = Number(rec?.disabledUntilMs || 0)
+        if (sid && untilMs > 0) {
+          const existing = Array.isArray(sessionAuthzTimeline[sid]) ? sessionAuthzTimeline[sid] : []
+          const alreadyCovered = existing.some(s => !s.personal && !s.team && Number(s.untilEventTsMs || 0) >= untilMs)
+          if (!alreadyCovered) {
+            recordSessionAuthzRange(sessionAuthzTimeline, sid, { untilEventTsMs: untilMs, personal: false, team: false })
+          }
+        }
+      }
+      for (const sess of Object.values(sessions)) {
+        const sid = String(sess?.meta?.sessionId || '').trim()
+        if (!sid || (Array.isArray(sessionAuthzTimeline[sid]) && sessionAuthzTimeline[sid].length > 0)) continue
+        const sig = String(sess?.lastToggleSignature || '').trim()
+        const boundaryMs = Math.max(Number(sess?.mtimeMs || 0), Number(sess?.updatedAt || 0))
+        if (!boundaryMs) continue
+        if (/^[01]:[01]$/.test(sig) && sig !== '1:1') {
+          recordSessionAuthzRange(sessionAuthzTimeline, sid, {
+            untilEventTsMs: boundaryMs,
+            personal: sig[0] === '1',
+            team: sig[2] === '1',
+          })
+        } else if (Array.isArray(sess?.episodeHashes) && sess.episodeHashes.length > 0) {
+          let anyNarrow = false
+          let p = true
+          let t = true
+          for (const h of sess.episodeHashes) {
+            const a = episodeScopeAuthz[h]
+            if (a && typeof a === 'object') {
+              if (a.personal_memory_enabled === false || a.team_experience_enabled === false) anyNarrow = true
+              p = p && (a.personal_memory_enabled === true)
+              t = t && (a.team_experience_enabled === true)
+            }
+          }
+          if (anyNarrow) {
+            recordSessionAuthzRange(sessionAuthzTimeline, sid, {
+              untilEventTsMs: boundaryMs,
+              personal: p,
+              team: t,
+            })
+          }
+        }
+      }
+
       return {
         version: HARVESTER_V2_VERSION,
-        sessions: parsed.sessions && typeof parsed.sessions === 'object' ? parsed.sessions : {},
-        receipts: parsed.receipts && typeof parsed.receipts === 'object' ? parsed.receipts : {},
-        disabledFloors: parsed.disabledFloors && typeof parsed.disabledFloors === 'object' ? parsed.disabledFloors : {},
-        disabledFloorsByPath: parsed.disabledFloorsByPath && typeof parsed.disabledFloorsByPath === 'object' ? parsed.disabledFloorsByPath : {},
-        disabledSessions: parsed.disabledSessions && typeof parsed.disabledSessions === 'object' ? parsed.disabledSessions : {},
-        disabledZstIdentities: parsed.disabledZstIdentities && typeof parsed.disabledZstIdentities === 'object' ? parsed.disabledZstIdentities : {},
-        episodeScopeAuthz: parsed.episodeScopeAuthz && typeof parsed.episodeScopeAuthz === 'object' ? parsed.episodeScopeAuthz : {},
-        sessionAuthzTimeline: parsed.sessionAuthzTimeline && typeof parsed.sessionAuthzTimeline === 'object' ? parsed.sessionAuthzTimeline : {},
+        sessions,
+        receipts,
+        disabledFloors,
+        disabledFloorsByPath,
+        disabledSessions,
+        disabledZstIdentities,
+        episodeScopeAuthz,
+        sessionAuthzTimeline,
         lastRunAt: parsed.lastRunAt || '',
       }
     }
