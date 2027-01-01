@@ -30,6 +30,7 @@ import {
   aggregateEventsIncremental,
   aggregateEventsIntoEpisodes,
   appendOutboxEpisode,
+  assessOutboxItemEligibility,
   assessRedactionRisk,
   compactOutboxWithReceipts,
   computeFileIdentity,
@@ -41,6 +42,7 @@ import {
   sanitizeEpisodePayload,
   saveV2StateAtomic,
   scoreAndFormatEpisode,
+  segmentEpisodeByTopic,
   streamParseSessionDelta,
 } from './harvester-stream-v2.mjs'
 
@@ -897,78 +899,97 @@ export async function runHarvesterOnce({
       const subUrls = wsInfo.subrepos.map(s => s?.gitInfo?.origin).filter(Boolean)
       const subEntries = wsInfo.subrepos.map(s => ({ dirName: s.dirName, origin: s?.gitInfo?.origin || '' })).filter(x => x.origin)
 
-      for (const ep of rawEpisodes) {
-        const epCwdChanged = Boolean(ep.cwd && delta.meta.cwd && ep.cwd !== delta.meta.cwd)
-        const epCwdGit = ep.cwd && ep.cwd !== delta.meta.cwd && !isBareProtectedMacDir(ep.cwd, homeDir)
-          ? inspectGitRepo(ep.cwd, gitCache)
-          : (epCwdChanged ? null : cwdGit)
-        const epWsInfo = epCwdChanged && ep.cwd && !isBareProtectedMacDir(ep.cwd, homeDir)
-          ? inspectWorkspaceSubrepos(ep.cwd, whitelist, gitCache, workspaceCache)
-          : (epCwdChanged ? { subrepos: [], childGitCount: 0, isMultiRepoParent: false } : wsInfo)
-        const modifiedRepoUrls = resolveLocalPathsToGitOrigins(ep.modifiedLocalPaths, gitCache, workspaceCache, homeDir)
-        const touchedRepoUrls = resolveLocalPathsToGitOrigins(ep.inspectedLocalPaths, gitCache, workspaceCache, homeDir)
-        const rawTextForRepo = ep.turns.map(t => t.text).join('\n').slice(0, 6000)
-        const repoRes = resolveEpisodeRepositories({
-          explicitRepoUrl: delta.meta.repoUrl,
-          cwdRepoUrl: epCwdGit?.origin || '',
-          cwdChangedFromSession: epCwdChanged,
-          isMultiRepoParent: epWsInfo.isMultiRepoParent,
-          cwdSubrepoUrls: epCwdChanged ? epWsInfo.subrepos.map(s => s?.gitInfo?.origin).filter(Boolean) : subUrls,
-          cwdSubrepoEntries: epCwdChanged ? epWsInfo.subrepos.map(s => ({ dirName: s.dirName, origin: s?.gitInfo?.origin || '' })).filter(x => x.origin) : subEntries,
-          modifiedRepoUrls,
-          touchedRepoUrls,
-          changedFiles: [...(ep.changedFiles || []), ...(ep.referencedFiles || [])],
-          excerptText: rawTextForRepo,
-          whitelist,
-          parseGitRemoteLocator,
-          isRepoAllowed,
-        })
-        if (!repoRes.allowed) {
-          fileOutsideWhitelist += 1
-          continue
+      for (const rawEp of rawEpisodes) {
+        const { segments, droppedSegments } = segmentEpisodeByTopic(rawEp)
+        for (const drop of droppedSegments) {
+          summary.localRejectedReasons = summary.localRejectedReasons || {}
+          summary.localRejectedReasons[drop.reason] = (summary.localRejectedReasons[drop.reason] || 0) + 1
         }
-        const formatted = scoreAndFormatEpisode(ep, {
-          maxChars: maxExcerptChars,
-          sourceRepo: repoRes.sourceRepository,
-          primaryRepo: repoRes.primaryRepository,
-          sessionOriginRepo: repoRes.sessionOriginRepository,
-          modifiedRepos: repoRes.modifiedRepositories,
-          relatedRepos: repoRes.relatedRepositories,
-        })
-        if (!formatted) continue
+        for (const ep of segments) {
+          const epCwdChanged = Boolean(ep.cwd && delta.meta.cwd && ep.cwd !== delta.meta.cwd)
+          const epCwdGit = ep.cwd && ep.cwd !== delta.meta.cwd && !isBareProtectedMacDir(ep.cwd, homeDir)
+            ? inspectGitRepo(ep.cwd, gitCache)
+            : (epCwdChanged ? null : cwdGit)
+          const epWsInfo = epCwdChanged && ep.cwd && !isBareProtectedMacDir(ep.cwd, homeDir)
+            ? inspectWorkspaceSubrepos(ep.cwd, whitelist, gitCache, workspaceCache)
+            : (epCwdChanged ? { subrepos: [], childGitCount: 0, isMultiRepoParent: false } : wsInfo)
+          const modifiedRepoUrls = resolveLocalPathsToGitOrigins(ep.modifiedLocalPaths, gitCache, workspaceCache, homeDir)
+          const touchedRepoUrls = resolveLocalPathsToGitOrigins(ep.inspectedLocalPaths, gitCache, workspaceCache, homeDir)
+          const rawTextForRepo = ep.turns.map(t => t.text).join('\n').slice(0, 6000)
+          const repoRes = resolveEpisodeRepositories({
+            boundTaskRepoUrl: ep.boundTaskRepoUrl || '',
+            explicitRepoUrl: delta.meta.repoUrl,
+            cwdRepoUrl: epCwdGit?.origin || '',
+            cwdChangedFromSession: epCwdChanged,
+            isMultiRepoParent: epWsInfo.isMultiRepoParent,
+            cwdSubrepoUrls: epCwdChanged ? epWsInfo.subrepos.map(s => s?.gitInfo?.origin).filter(Boolean) : subUrls,
+            cwdSubrepoEntries: epCwdChanged ? epWsInfo.subrepos.map(s => ({ dirName: s.dirName, origin: s?.gitInfo?.origin || '' })).filter(x => x.origin) : subEntries,
+            modifiedRepoUrls,
+            touchedRepoUrls,
+            changedFiles: [...(ep.changedFiles || []), ...(ep.referencedFiles || [])],
+            excerptText: rawTextForRepo,
+            whitelist,
+            parseGitRemoteLocator,
+            isRepoAllowed,
+          })
+          if (!repoRes.allowed) {
+            fileOutsideWhitelist += 1
+            summary.localRejectedReasons = summary.localRejectedReasons || {}
+            summary.localRejectedReasons[repoRes.reason || 'repo_unattributed'] = (summary.localRejectedReasons[repoRes.reason || 'repo_unattributed'] || 0) + 1
+            continue
+          }
+          const formatted = scoreAndFormatEpisode(ep, {
+            maxChars: maxExcerptChars,
+            sourceRepo: repoRes.sourceRepository,
+            primaryRepo: repoRes.primaryRepository,
+            sessionOriginRepo: repoRes.sessionOriginRepository,
+            modifiedRepos: repoRes.modifiedRepositories,
+            relatedRepos: repoRes.relatedRepositories,
+            repoRes,
+          })
+          if (!formatted) {
+            summary.localRejectedReasons = summary.localRejectedReasons || {}
+            summary.localRejectedReasons.non_rd_or_low_value = (summary.localRejectedReasons.non_rd_or_low_value || 0) + 1
+            continue
+          }
 
-        const projectSlug = formatted.sourceRepository.split('/').pop() || ''
-        const epOccurredMs = Date.parse(String(formatted.occurredAt || ''))
-        const isHistoricalEpisode = Number.isFinite(epOccurredMs) && (Date.now() - epOccurredMs) > 24 * 3600_000
-        const commitSha = (
-          (!epCwdChanged && !epWsInfo.isMultiRepoParent && delta.meta.repoUrl && parseGitRemoteLocator(delta.meta.repoUrl)?.canonical === formatted.sourceRepository && delta.meta.commitSha)
-          || (!isHistoricalEpisode && epCwdGit?.origin && parseGitRemoteLocator(epCwdGit.origin)?.canonical === formatted.sourceRepository && epCwdGit.head)
-          || ''
-        )
-        const branch = (
-          (!epCwdChanged && !epWsInfo.isMultiRepoParent && delta.meta.repoUrl && parseGitRemoteLocator(delta.meta.repoUrl)?.canonical === formatted.sourceRepository && delta.meta.branch)
-          || (!isHistoricalEpisode && epCwdGit?.origin && parseGitRemoteLocator(epCwdGit.origin)?.canonical === formatted.sourceRepository && epCwdGit.branch)
-          || ''
-        )
-        const stableSessionId = String(ep.sessionId || delta.meta?.sessionId || '').trim().slice(0, 120)
-        appendOutboxEpisode(outboxFile, sanitizeEpisodePayload({
-          ...formatted,
-          sessionId: stableSessionId,
-          rawModifiedRepositories: repoRes.rawModifiedRepositories || [],
-          serverUrl: resolvedServer,
-          scopeKey,
-          sourcePath: src.path,
-          fileIdentity: idInfo.identity,
-          clientType: src.kind,
-          projectKey: projectSlug,
-          commitSha,
-          branch,
-          enqueuedAt: Date.now(),
-        }))
-        fileExtracted += 1
-        currentOutboxCount += 1
-        summary.episodesExtracted += 1
-        fileHashes.push(formatted.episodeHash)
+          const projectSlug = formatted.sourceRepository.split('/').pop() || ''
+          const epOccurredMs = Date.parse(String(formatted.occurredAt || ''))
+          const isHistoricalEpisode = Number.isFinite(epOccurredMs) && (Date.now() - epOccurredMs) > 24 * 3600_000
+          const commitSha = (
+            (!epCwdChanged && !epWsInfo.isMultiRepoParent && delta.meta.repoUrl && parseGitRemoteLocator(delta.meta.repoUrl)?.canonical === formatted.sourceRepository && delta.meta.commitSha)
+            || (!isHistoricalEpisode && epCwdGit?.origin && parseGitRemoteLocator(epCwdGit.origin)?.canonical === formatted.sourceRepository && epCwdGit.head)
+            || ''
+          )
+          const branch = (
+            (!epCwdChanged && !epWsInfo.isMultiRepoParent && delta.meta.repoUrl && parseGitRemoteLocator(delta.meta.repoUrl)?.canonical === formatted.sourceRepository && delta.meta.branch)
+            || (!isHistoricalEpisode && epCwdGit?.origin && parseGitRemoteLocator(epCwdGit.origin)?.canonical === formatted.sourceRepository && epCwdGit.branch)
+            || ''
+          )
+          const stableSessionId = String(ep.sessionId || delta.meta?.sessionId || '').trim().slice(0, 120)
+          appendOutboxEpisode(outboxFile, sanitizeEpisodePayload({
+            ...formatted,
+            sessionId: stableSessionId,
+            sessionSourceRepository: repoRes.sessionSourceRepository || repoRes.sessionOriginRepository || '',
+            investigatedRepositories: repoRes.investigatedRepositories || [],
+            attributionBasis: repoRes.attributionBasis || repoRes.reason || '',
+            attributionConfidence: repoRes.attributionConfidence || 'high',
+            rawModifiedRepositories: repoRes.rawModifiedRepositories || [],
+            serverUrl: resolvedServer,
+            scopeKey,
+            sourcePath: src.path,
+            fileIdentity: idInfo.identity,
+            clientType: src.kind,
+            projectKey: projectSlug,
+            commitSha,
+            branch,
+            enqueuedAt: Date.now(),
+          }))
+          fileExtracted += 1
+          currentOutboxCount += 1
+          summary.episodesExtracted += 1
+          fileHashes.push(formatted.episodeHash)
+        }
       }
 
       curMeta = delta.meta
@@ -1046,8 +1067,15 @@ export async function runHarvesterOnce({
   summary.outboxPending = pendingOutbox.length
   summary.quarantinedWhitelistRevoked = 0
   summary.quarantinedSensitiveRisk = 0
+  summary.quarantinedNonRd = 0
 
-  for (const rawItem of pendingOutbox) {
+  const personalMemoryEnabled = process.env.CAP_HARVEST_PERSONAL_MEMORY !== '0'
+  const teamExperienceEnabled = process.env.CAP_HARVEST_TEAM_UPLOAD !== '0'
+  if (!personalMemoryEnabled && !teamExperienceEnabled) {
+    summary.skippedByToggle = pendingOutbox.length
+  }
+
+  for (const rawItem of (!personalMemoryEnabled && !teamExperienceEnabled ? [] : pendingOutbox)) {
     if (summary.submitted >= maxPerPass) {
       continue
     }
@@ -1071,6 +1099,24 @@ export async function runHarvesterOnce({
 
     // Pre-send security gate #2: final unified redaction pass over ALL outbound fields
     const item = sanitizeEpisodePayload(rawItem)
+
+    // Pre-send security gate #2b (P0-1): re-verify enterprise R&D eligibility on cached/legacy outbox items!
+    // Stores ONLY reason code (never private raw text).
+    const outboxElig = assessOutboxItemEligibility(item)
+    if (!outboxElig.eligible) {
+      summary.quarantinedNonRd += 1
+      summary.skippedNonDev += 1
+      summary.localRejectedReasons = summary.localRejectedReasons || {}
+      summary.localRejectedReasons[outboxElig.reason] = (summary.localRejectedReasons[outboxElig.reason] || 0) + 1
+      v2State.receipts[rawItem.episodeHash] = {
+        status: 'quarantined_non_rd',
+        sourcePath: rawItem.sourcePath || '',
+        episodeId: rawItem.episodeId,
+        reason: outboxElig.reason,
+        updatedAt: Date.now(),
+      }
+      continue
+    }
 
     // Pre-send security gate #3: hard-block any Episode still carrying highRisk sensitive signals!
     const liveRisk = assessRedactionRisk([
@@ -1118,6 +1164,12 @@ export async function runHarvesterOnce({
           client_type: item.clientType || 'codex',
           repo_url: item.sourceRepository,
           source_repository: item.sourceRepository,
+          harvest_preferences: {
+            personal_memory_enabled: personalMemoryEnabled,
+            team_experience_enabled: teamExperienceEnabled,
+          },
+          attribution_basis: item.attributionBasis || '',
+          attribution_confidence: item.attributionConfidence || '',
           primary_repository: item.primaryRepository || item.sourceRepository,
           session_origin_repository: item.sessionOriginRepository || item.sourceRepository,
           modified_repositories: item.modifiedRepositories || [],
