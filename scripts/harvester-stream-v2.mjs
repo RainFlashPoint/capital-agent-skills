@@ -307,7 +307,8 @@ function extractToolFileHints(payload = {}) {
   const isShellOrReadTool = /exec|shell|bash|run_command|terminal|read|view|grep|find|search/.test(name)
   if (!isWriteTool && !isShellOrReadTool) return { files: [], modifiedLocalPaths: [], inspectedLocalPaths: [], commitHint: '' }
   // Decode both single- and double-escaped newlines inside tool JSON/JS inputs
-  const slice = raw.slice(0, 6000).replace(/\\+r?\\+n/g, '\n')
+  // Scan up to 200KB so multi-file single-patch edits (e.g. 8+9 files across 2 repos) are NEVER truncated!
+  const slice = raw.slice(0, 200_000).replace(/\\+r?\\+n/g, '\n')
   const cleanFilePath = (rawPath) => {
     let p = String(rawPath || '').trim().split(/[\\"'`\s]/)[0] || ''
     // Strip local machine home/worktree prefix to keep clean repo-relative paths (and no local username!)
@@ -352,16 +353,16 @@ function extractToolFileHints(payload = {}) {
 
   if (files.length === 0 && /git\s+(?:add|commit|diff)|edit_file|write_file/.test(slice)) {
     const refs = slice.match(FILE_REF_RE) || []
-    for (const r of refs.slice(0, 8)) {
+    for (const r of refs.slice(0, 500)) {
       const p = cleanFilePath(r)
       if (p) files.push(p)
     }
   }
   const commitMatch = slice.match(/git\s+commit\b[^"'\n]*-m\s+["']([^"'\n]{4,140})["']/)
   return {
-    files: [...new Set(files)].slice(0, 10),
-    modifiedLocalPaths: [...modifiedLocalPaths].slice(0, 12),
-    inspectedLocalPaths: [...inspectedLocalPaths].slice(0, 12),
+    files: [...new Set(files)].slice(0, 500),
+    modifiedLocalPaths: [...modifiedLocalPaths].slice(0, 500),
+    inspectedLocalPaths: [...inspectedLocalPaths].slice(0, 500),
     commitHint: commitMatch ? commitMatch[1].trim() : '',
   }
 }
