@@ -1,22 +1,22 @@
 {
   "schema": "cap-team-handoff/v1",
   "repository": "remote:github.com/RainFlashPoint/capital-agent-skills",
-  "branch": "fix/p0-governance-rework-r6",
-  "baseCommit": "cf93fbdaa29c5b84b46d1660714eca5ca928d21f",
-  "sourceCommit": "475ab720760955cb236e91b6c5925d68a079a55c",
-  "sourceTree": "790f2f8bcd601f9e204123c497c4964e4a0003ad",
+  "branch": "fix/p0-governance-rework-r7",
+  "baseCommit": "b06781d7677c2624fd892b1b7dc5329917e20427",
+  "sourceCommit": "c4d0faf6e0d4f595e62852a267c547e98d63c6fc",
+  "sourceTree": "55ac762c8e3b7040fd76801967f4bd97248f4ae5",
   "changedFiles": [
     "scripts/cap-session-harvester.mjs",
     "scripts/harvest-eligibility.mjs",
     "scripts/harvester-stream-v2.mjs",
     "scripts/test-p0-harvest-eligibility-and-attribution.mjs"
   ],
-  "intent": "Round-6 final Skills-only closure: require engineering/release subject in EXPLICIT_VERIFICATION_NEGATION_RE (blocks private driving-test 没通过 without blacklists), persist logical sessionAuthzTimeline per sessionId and partition events BEFORE aggregation so forceRescan and .jsonl.zst archives never merge/widen historical segments, and fix streaming session_meta (>8KB/zst) + numeric ms timestamp parsing.",
-  "decisions": "Pair verification negation with explicit R&D/release subjects or pure short stop-commands; import spawnSync and support up to 512KB/native zstd headers plus streamParseSessionDelta in bothTogglesDisabled; add parseEventTsMs handling 13-digit numeric ms; partition delta events by sessionAuthzTimeline before aggregateEventsIncremental.",
-  "nextActions": "Verify 100% green CI across all 7 checks and merge to main; Server remains untouched and 157 stays frozen until independent review passes.",
-  "verification": "Local node --test 68 passed, 0 failed across P0-1/P0-2/R3/R4/R5/R6 real end-to-end execution including 12KB session_meta and mixed .jsonl.zst tests.",
+  "intent": "Round-7 final Skills-only closure: migrate legacy v5 disabledSessions and single-side sessions into sessionAuthzTimeline on load, bind __authz to pendingEpisode so forceRescan-before-append never merges narrow into wide, loop bothTogglesDisabled batches to EOF (>12k events), extract Claude sessionId and numeric ms timestamps in streamParseSessionDelta, and tighten verification negation (block private 签证审核没通过 while preserving 生产还没验证).",
+  "decisions": "Hydrate sessionAuthzTimeline from legacy disabledSessions and lastToggleSignature/episodeScopeAuthz inside loadV2State; stamp __authz on pendingEpisode and flush narrower historical slices without persisting them into nextPendingEpisode; loop streamParseSessionDelta to EOF during bothTogglesDisabled; parse numeric ms timestamps via parseEventTsMs and capture Claude obj.sessionId; remove generic 审核 and add 还没验证/未验证 engineering negation.",
+  "nextActions": "Verify 7/7 green CI and merge to main; Server remains untouched at 7ccb445 and 157 stays frozen.",
+  "verification": "Local node --test 73 passed, 0 failed across all P0-1/P0-2/R3-R7 scenarios including v5 upgrade, <10m forceRescan-first, 12,002 events, Claude/numeric ts, and visa vs prod-unverified.",
   "invalidatesOn": "Any subsequent edit to scripts/harvest-eligibility.mjs, scripts/harvester-stream-v2.mjs, or scripts/cap-session-harvester.mjs.",
   "verificationStatus": "pending-verification",
   "nonTransferable": "Task / Session / authorization / Gate / Delivery / Outbox / PASS",
-  "summarySha256": "913e289ed66284b5fc0764966b6a99c32ecff1d2429e082569183a9a8c5c1684"
+  "summarySha256": "da90c6922b2d3532b159b7d95a12113d5889984f6728f7289cb1cde0ad219458"
 }
