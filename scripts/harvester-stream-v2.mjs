@@ -146,19 +146,28 @@ export function isUserTurnEvent(ev) {
 }
 
 // ── Lightweight non-content header reader (cwd / repoUrl / sessionId ONLY; zero conversation text) ──
+// Supports both plain .jsonl AND compressed .jsonl.zst archives!
 export function readSessionHeaderMetaOnly(filePath, kind = 'codex') {
   try {
-    const st = statSync(filePath)
-    const sampleSize = Math.min(8192, Math.max(0, st.size))
-    if (sampleSize === 0) return null
-    const fd = openSync(filePath, 'r')
+    const isZst = String(filePath || '').toLowerCase().endsWith('.jsonl.zst')
     let raw = ''
-    try {
-      const buf = Buffer.alloc(sampleSize)
-      readSync(fd, buf, 0, sampleSize, 0)
-      raw = buf.toString('utf8')
-    } finally {
-      closeSync(fd)
+    if (isZst) {
+      const res = spawnSync('zstd', ['-dc', filePath], { encoding: 'utf8', maxBuffer: 256 * 1024, timeout: 4000 })
+      if (res.status === 0 && res.stdout) raw = res.stdout.slice(0, 8192)
+      else if (res.stdout) raw = String(res.stdout).slice(0, 8192)
+      else return null
+    } else {
+      const st = statSync(filePath)
+      const sampleSize = Math.min(8192, Math.max(0, st.size))
+      if (sampleSize === 0) return null
+      const fd = openSync(filePath, 'r')
+      try {
+        const buf = Buffer.alloc(sampleSize)
+        readSync(fd, buf, 0, sampleSize, 0)
+        raw = buf.toString('utf8')
+      } finally {
+        closeSync(fd)
+      }
     }
     const meta = { sessionId: '', cwd: '', currentCwd: '', repoUrl: '', branch: '', commitSha: '', isInternalSubagent: false, isNonInteractiveExec: false }
     for (const line of raw.split('\n')) {
@@ -1741,11 +1750,26 @@ export function loadV2State(statePath) {
         version: HARVESTER_V2_VERSION,
         sessions: parsed.sessions && typeof parsed.sessions === 'object' ? parsed.sessions : {},
         receipts: parsed.receipts && typeof parsed.receipts === 'object' ? parsed.receipts : {},
+        disabledFloors: parsed.disabledFloors && typeof parsed.disabledFloors === 'object' ? parsed.disabledFloors : {},
+        disabledFloorsByPath: parsed.disabledFloorsByPath && typeof parsed.disabledFloorsByPath === 'object' ? parsed.disabledFloorsByPath : {},
+        disabledSessions: parsed.disabledSessions && typeof parsed.disabledSessions === 'object' ? parsed.disabledSessions : {},
+        disabledZstIdentities: parsed.disabledZstIdentities && typeof parsed.disabledZstIdentities === 'object' ? parsed.disabledZstIdentities : {},
+        episodeScopeAuthz: parsed.episodeScopeAuthz && typeof parsed.episodeScopeAuthz === 'object' ? parsed.episodeScopeAuthz : {},
         lastRunAt: parsed.lastRunAt || '',
       }
     }
   } catch {}
-  return { version: HARVESTER_V2_VERSION, sessions: {}, receipts: {}, lastRunAt: '' }
+  return {
+    version: HARVESTER_V2_VERSION,
+    sessions: {},
+    receipts: {},
+    disabledFloors: {},
+    disabledFloorsByPath: {},
+    disabledSessions: {},
+    disabledZstIdentities: {},
+    episodeScopeAuthz: {},
+    lastRunAt: '',
+  }
 }
 
 export function saveV2StateAtomic(statePath, state) {
@@ -1775,6 +1799,7 @@ const TERMINAL_RECEIPT_STATUSES = new Set([
   'quarantined_whitelist_revoked',
   'quarantined_sensitive_risk',
   'quarantined_non_rd',
+  'quarantined_unproven_legacy_authz',
 ])
 
 export function countUnconfirmedOutbox(outboxPath, receipts = {}, {
@@ -1817,7 +1842,22 @@ export function loadPendingOutboxEpisodes(outboxPath, receipts = {}, {
       // Enforce Server + User scope isolation on every outbox record
       if (scopeKey && obj.scopeKey && obj.scopeKey !== scopeKey) continue
       if (serverUrl && obj.serverUrl && obj.serverUrl !== serverUrl) continue
-      byHash.set(obj.episodeHash, obj)
+      // When merging duplicate episodeHash entries (e.g. forceRescan after toggle expansion),
+      // ALWAYS intersect enqueuedPreferences so the STRICTER authorization wins (never widen!).
+      const prev = byHash.get(obj.episodeHash)
+      if (prev) {
+        const pPref = prev.enqueuedPreferences && typeof prev.enqueuedPreferences === 'object' ? prev.enqueuedPreferences : null
+        const nPref = obj.enqueuedPreferences && typeof obj.enqueuedPreferences === 'object' ? obj.enqueuedPreferences : null
+        const mergedPref = (pPref && nPref)
+          ? {
+              personal_memory_enabled: pPref.personal_memory_enabled === true && nPref.personal_memory_enabled === true,
+              team_experience_enabled: pPref.team_experience_enabled === true && nPref.team_experience_enabled === true,
+            }
+          : (pPref || nPref || undefined)
+        byHash.set(obj.episodeHash, { ...obj, ...(mergedPref ? { enqueuedPreferences: mergedPref } : {}) })
+      } else {
+        byHash.set(obj.episodeHash, obj)
+      }
     } catch {}
   }
   const pending = []

@@ -33,13 +33,32 @@ const NON_RD_PERSONAL_OR_PRESENTATION_RE = /(?:年度述职|述职报告|述职\
 // Explicit short contextual follow-ups that legitimately continue an active R&D topic
 const SHORT_RD_CONTINUATION_RE = /^(?:继续|好的|可以|行|认可|同意|通过|没问题|上线|合并|发版|再看看|再试试|验证一下|跑一下|改一下|处理一下|修一下|不对[，,。!！\s]*(?:先别改|再看看|换个思路|不是这样|你漏了|重新看)?|先别改|先别动|这个不对|还有问题吗|没有别的问题了)[？?。!！\s]*$/i
 
-// Explicit verification / release negation continuing an active R&D cluster
-// (ALWAYS stays attached so "你搞错了，生产没有通过，先不要发" preserves humanCorrections & L0_unverified!)
-const EXPLICIT_VERIFICATION_NEGATION_RE = /(?:生产(?:没有|没|未|不)|线上(?:没有|没|未|不)|验证(?:没有|没|未|不)|(?:先)?不要发|先别发|别发|别上线|暂停上线|回滚|没通过|未通过|没有通过|不要关单|误关|漏查|先别改|先别动|不能直接)/i
+// Explicit engineering / release verification negation continuing an active R&D cluster
+// (ALWAYS stays attached so "你搞错了，生产没有通过，先不要发" preserves humanCorrections & L0_unverified,
+// while unrelated sentences containing "先别发" like "妈妈的寿宴邀请先别发..." are NOT falsely attached!)
+const EXPLICIT_VERIFICATION_NEGATION_RE = /(?:生产(?:没有|没|未|不)|线上(?:没有|没|未|不)|验证(?:没有|没|未|不)|没通过|未通过|没有通过|别上线|暂停上线|回滚|不要关单|误关|漏查|不能直接(?:上线|发版|合入|关闭|关单))/i
+const PURE_STOP_COMMAND_RE = /^(?:(?:你搞错了|搞错了|不对|错了)[，,。\s]*)?(?:先)?(?:别发|不要发|先不要发|别改|先别改|先别动|暂停|再看看|重新查|换个思路)[，,。!！\s]*$/i
 
-// Generic correction opener ("你搞错了...", "不对...") — ONLY attaches if short OR contains R&D signals/anchors!
-// (Prevents "你搞错了，我妈妈的寿宴是在周三晚上七点，重新帮我写邀请函" from attaching without any keyword blacklist!)
-const GENERIC_CORRECTION_OPENER_RE = /(?:你搞错了|搞错了|不对|错了|不是这样)/i
+// Generic correction opener ("你搞错了...", "不对...") — NEVER attaches by short length alone!
+// Remainder after stripping the opener MUST either be a pure stop-command OR carry positive R&D signals / anchors!
+const GENERIC_CORRECTION_OPENER_RE = /^(?:你搞错了|搞错了|不对|错了|不是这样)[，,。!！:：\s]*/i
+
+function isRdLinkedCorrection(cleanText, activeRdAnchors = null) {
+  const s = String(cleanText || '').trim()
+  if (!s) return false
+  if (EXPLICIT_VERIFICATION_NEGATION_RE.test(s) || PURE_STOP_COMMAND_RE.test(s)) return true
+  if (!GENERIC_CORRECTION_OPENER_RE.test(s)) return false
+  const remainder = s.replace(GENERIC_CORRECTION_OPENER_RE, '').trim()
+  if (!remainder || PURE_STOP_COMMAND_RE.test(remainder)) return true
+  const remSig = countDistinctEngineeringSignals(remainder)
+  if (remSig.strongOps >= 1 || remSig.systemHits >= 1) return true
+  if (activeRdAnchors && activeRdAnchors.size > 0) {
+    for (const tok of extractAnchorTokens(remainder)) {
+      if (tok !== '__active_rd__' && activeRdAnchors.has(tok)) return true
+    }
+  }
+  return false
+}
 
 // New-topic pivot markers ("另外帮我...", "顺便帮我...", "再帮我写...")
 const TOPIC_PIVOT_RE = /(?:^|[，,。；;!\s])(?:另外|顺便|换个话题|对了|还有一件事|(?:同时|再)?帮我(?:给|写一封|写份|写篇|写个|写|安排|规划|推荐))/
@@ -139,21 +158,12 @@ function classifyExchange(userRaw, assistantRaw, activeRdAnchors = null) {
     return 'rd'
   }
 
-  // Explicit verification / release negation ("你搞错了，生产没有通过，先不要发") ALWAYS stays attached to active R&D!
-  if (activeRdAnchors && activeRdAnchors.size > 0 && !TOPIC_PIVOT_RE.test(cleanUser) && EXPLICIT_VERIFICATION_NEGATION_RE.test(cleanUser)) {
+  // Explicit engineering/release verification negation or R&D-linked correction stays attached to active R&D!
+  // Short or long unrelated personal corrections ("你搞错了，妈妈寿宴是周三" / "妈妈的寿宴邀请先别发...") return 'non_rd'!
+  if (activeRdAnchors && activeRdAnchors.size > 0 && !TOPIC_PIVOT_RE.test(cleanUser) && isRdLinkedCorrection(cleanUser, activeRdAnchors)) {
     return 'continuation'
   }
-
-  // Generic correction opener ("你搞错了...") ONLY attaches if very short (<=14 chars) OR shares real R&D anchor tokens!
-  // Unrelated long personal corrections ("你搞错了，我妈妈的寿宴是在周三晚上七点，重新帮我写邀请函") have 0 R&D signals -> 'non_rd'!
-  if (activeRdAnchors && activeRdAnchors.size > 0 && GENERIC_CORRECTION_OPENER_RE.test(cleanUser)) {
-    if (cleanUser.length <= 14 && !TOPIC_PIVOT_RE.test(cleanUser)) {
-      return 'continuation'
-    }
-    const turnTokens = extractAnchorTokens(cleanUser)
-    for (const tok of turnTokens) {
-      if (tok !== '__active_rd__' && activeRdAnchors.has(tok)) return 'continuation'
-    }
+  if (GENERIC_CORRECTION_OPENER_RE.test(cleanUser)) {
     return 'non_rd'
   }
 
@@ -418,13 +428,37 @@ export function assessOutboxItemEligibility(item) {
   if (hasInseparableMixedPivot(strippedExcerpt)) {
     return { eligible: false, reason: 'outbox_mixed_inseparable_topic' }
   }
-  // Check individual excerpt lines/clauses for piggybacked non-R&D personal questions (e.g. legacy queued mixed item)
+  // Build anchor tokens from non-correction R&D lines of the excerpt so genuine R&D corrections
+  // sharing identifiers with the engineering solution (e.g. TRUNC_RECOVERED_RULE) are preserved,
+  // while unrelated personal corrections ("你搞错了，我妈妈的寿宴...") are blocked!
   const rawExcerptLines = String(item.excerpt || '').split(/\n+/)
+  const nonCorrRdText = rawExcerptLines
+    .filter(l => !/^\s*(?:研发纠正|\[研发纠偏\])/.test(l) && !GENERIC_CORRECTION_OPENER_RE.test(l.replace(/^(?:\[用户\]|用户\s*[:：])\s*/i, '').trim()))
+    .map(stripInjectedAndTemplateNoise)
+    .join('\n')
+  const excerptAnchors = extractAnchorTokens(nonCorrRdText)
+
+  // Re-verify every humanCorrections / businessConstraints entry individually:
+  // if a legacy outbox item carries an unrelated personal correction (e.g. "你搞错了，我妈妈的寿宴..."), block it!
+  for (const corr of [...(Array.isArray(item.humanCorrections) ? item.humanCorrections : []), ...(Array.isArray(item.businessConstraints) ? item.businessConstraints : [])]) {
+    const cleanCorr = stripInjectedAndTemplateNoise(corr).replace(/^(?:研发纠正|业务边界\/红线)\s*[:：]\s*/i, '').trim()
+    if (cleanCorr.length < 6) continue
+    if (NON_RD_PERSONAL_OR_PRESENTATION_RE.test(cleanCorr) || hasInseparableMixedPivot(cleanCorr)) {
+      return { eligible: false, reason: 'outbox_mixed_personal_correction' }
+    }
+    if (GENERIC_CORRECTION_OPENER_RE.test(cleanCorr) && !isRdLinkedCorrection(cleanCorr, excerptAnchors)) {
+      return { eligible: false, reason: 'outbox_unverified_non_rd_correction' }
+    }
+  }
+  // Check individual excerpt lines/clauses for piggybacked non-R&D personal questions or corrections
   for (const line of rawExcerptLines) {
-    const cleanLine = stripInjectedAndTemplateNoise(line).replace(/^(?:\[(?:用户|AI|助手|研发纠偏)\]|(?:用户|AI|助手)\s*[:：])\s*/i, '').trim()
-    if (cleanLine.length < 12) continue
+    const cleanLine = stripInjectedAndTemplateNoise(line).replace(/^(?:\[(?:用户|AI|助手|研发纠偏)\]|(?:用户|AI|助手|研发纠正)\s*[:：])\s*/i, '').trim()
+    if (cleanLine.length < 8) continue
     if (NON_RD_PERSONAL_OR_PRESENTATION_RE.test(cleanLine) || hasInseparableMixedPivot(cleanLine)) {
       return { eligible: false, reason: 'outbox_mixed_inseparable_line' }
+    }
+    if (GENERIC_CORRECTION_OPENER_RE.test(cleanLine) && !isRdLinkedCorrection(cleanLine, excerptAnchors)) {
+      return { eligible: false, reason: 'outbox_unverified_non_rd_correction_line' }
     }
     if (TOPIC_PIVOT_RE.test(cleanLine)) {
       const lineSig = countDistinctEngineeringSignals(cleanLine)

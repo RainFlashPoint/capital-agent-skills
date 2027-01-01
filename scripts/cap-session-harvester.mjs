@@ -687,6 +687,7 @@ export async function runHarvesterOnce({
   const personalMemoryEnabled = process.env.CAP_HARVEST_PERSONAL_MEMORY !== '0'
   const teamExperienceEnabled = process.env.CAP_HARVEST_TEAM_UPLOAD !== '0'
   const bothTogglesDisabled = !personalMemoryEnabled && !teamExperienceEnabled
+  const currentToggleSignature = `${personalMemoryEnabled ? 1 : 0}:${teamExperienceEnabled ? 1 : 0}`
 
   const stateFile = join(homeDir, '.capital-agent', 'harvester-state.json')
   const state = loadState(stateFile)
@@ -698,6 +699,9 @@ export async function runHarvesterOnce({
   const v2State = loadV2State(v2StateFile)
   if (!v2State.disabledFloors || typeof v2State.disabledFloors !== 'object') v2State.disabledFloors = {}
   if (!v2State.disabledFloorsByPath || typeof v2State.disabledFloorsByPath !== 'object') v2State.disabledFloorsByPath = {}
+  if (!v2State.disabledSessions || typeof v2State.disabledSessions !== 'object') v2State.disabledSessions = {}
+  if (!v2State.disabledZstIdentities || typeof v2State.disabledZstIdentities !== 'object') v2State.disabledZstIdentities = {}
+  if (!v2State.episodeScopeAuthz || typeof v2State.episodeScopeAuthz !== 'object') v2State.episodeScopeAuthz = {}
   const minMtimeMs = Date.now() - Math.max(1, lookbackDays) * 86_400_000
 
   const sources = [
@@ -706,9 +710,9 @@ export async function runHarvesterOnce({
     ...walkJsonlFiles(join(homeDir, '.claude', 'projects'), { maxFiles: 1000, minMtimeMs }).map(f => ({ ...f, kind: 'claude' })),
   ].sort((a, b) => b.mtimeMs - a.mtimeMs)
 
-  // CRITICAL (Blocker 3): When BOTH toggles are disabled, advance local no-retroactive floors
-  // BEFORE any network call (independent of 503/offline!), preserving ONLY non-content session_meta
-  // (cwd/repoUrl/sessionId) so later appends after re-enabling still work without ever uploading disabled-period text!
+  // CRITICAL (Blocker 3 & 4): When BOTH toggles are disabled, advance local physical AND logical
+  // session-level no-retroactive floors BEFORE any network call (survives 503, forceRescan, short-file growth,
+  // rename, and .jsonl -> .jsonl.zst compression/archival!). Zero conversation body text is stored.
   if (bothTogglesDisabled) {
     let skippedByToggle = 0
     for (const src of sources) {
@@ -718,8 +722,11 @@ export async function runHarvesterOnce({
       } catch {
         continue
       }
+      const isZstOff = String(src.path || '').toLowerCase().endsWith('.jsonl.zst')
       const prevOff = v2State.sessions[idInfoOff.identity] || null
-      const headerMeta = prevOff?.meta?.cwd ? prevOff.meta : (readSessionHeaderMetaOnly(src.path, src.kind) || prevOff?.meta || null)
+      const headerMeta = prevOff?.meta?.cwd && prevOff?.meta?.sessionId
+        ? prevOff.meta
+        : (readSessionHeaderMetaOnly(src.path, src.kind) || prevOff?.meta || null)
       const prevFloor = Math.max(
         Number(v2State.disabledFloors[idInfoOff.identity] || 0),
         Number(v2State.disabledFloorsByPath[src.path] || 0),
@@ -728,10 +735,23 @@ export async function runHarvesterOnce({
       const nextFloor = Math.max(prevFloor, idInfoOff.size)
       v2State.disabledFloors[idInfoOff.identity] = nextFloor
       v2State.disabledFloorsByPath[src.path] = nextFloor
+      if (isZstOff) {
+        v2State.disabledZstIdentities[idInfoOff.identity] = true
+      }
+      const sid = String(headerMeta?.sessionId || '').trim()
+      if (sid) {
+        const prevSessFloor = v2State.disabledSessions[sid] || {}
+        v2State.disabledSessions[sid] = {
+          disabledUntilMs: Math.max(Number(prevSessFloor.disabledUntilMs || 0), Number(idInfoOff.mtimeMs || 0), Date.now()),
+          disabledFileSize: Math.max(Number(prevSessFloor.disabledFileSize || 0), Number(idInfoOff.size || 0)),
+          updatedAt: Date.now(),
+        }
+      }
       v2State.sessions[idInfoOff.identity] = {
         filePath: src.path,
         readOffset: Math.max(Number(prevOff?.readOffset || 0), nextFloor),
         disabledFloorOffset: nextFloor,
+        lastToggleSignature: currentToggleSignature,
         size: idInfoOff.size,
         mtimeMs: idInfoOff.mtimeMs,
         meta: headerMeta,
@@ -851,6 +871,13 @@ export async function runHarvesterOnce({
       continue
     }
 
+    const isZstSrc = String(src.path || '').toLowerCase().endsWith('.jsonl.zst')
+    // Locked disabled .jsonl.zst archive MUST NEVER be re-scanned even on forceRescan!
+    if (isZstSrc && v2State.disabledZstIdentities?.[idInfo.identity] === true) {
+      summary.skippedByToggle = (summary.skippedByToggle || 0) + 1
+      continue
+    }
+
     const sessionState = v2State.sessions[idInfo.identity] || null
     const disabledFloor = Math.max(
       Number(v2State.disabledFloors?.[idInfo.identity] || 0),
@@ -881,7 +908,10 @@ export async function runHarvesterOnce({
     if (startOffset > 0 && !curMeta?.cwd) {
       curMeta = readSessionHeaderMetaOnly(src.path, src.kind) || curMeta
     }
-    let curPendingEpisode = (forceRescan || wasTruncated) ? null : (sessionState?.pendingEpisode || null)
+    // CRITICAL (Toggle boundary): If toggle scope changed since previous pass (e.g. 1:0 -> 1:1 or 0:1 -> 1:1),
+    // DO NOT carry over unfinished pendingEpisode from the narrower toggle regime!
+    const toggleScopeChanged = Boolean(sessionState?.lastToggleSignature && sessionState.lastToggleSignature !== currentToggleSignature)
+    let curPendingEpisode = (forceRescan || wasTruncated || toggleScopeChanged) ? null : (sessionState?.pendingEpisode || null)
     let curLastTurnTopicState = (forceRescan || wasTruncated) ? 'unknown' : (sessionState?.lastTurnTopicState || 'unknown')
     let fileExtracted = 0
     let fileOutsideWhitelist = 0
@@ -956,12 +986,26 @@ export async function runHarvesterOnce({
       // If the previous incremental pass ended on a non-R&D / private user turn, drop all leading
       // non-user events (e.g. delayed AI reply to that private question) until a new user turn arrives!
       let filteredDeltaEvents = delta.events
-      if (curLastTurnTopicState === 'non_rd' && Array.isArray(delta.events) && delta.events.length > 0) {
-        const nextUserIdx = delta.events.findIndex(isUserTurnEvent)
+      // Logical session-level disabled floor: blocks archived/compressed .jsonl.zst copies of sessions
+      // that were previously scanned while both toggles were off (even after rename/compression/forceRescan)!
+      const deltaSid = String(delta.meta?.sessionId || '').trim()
+      const sessDisabledRec = deltaSid ? v2State.disabledSessions?.[deltaSid] : null
+      if (sessDisabledRec && Array.isArray(filteredDeltaEvents) && filteredDeltaEvents.length > 0) {
+        const floorMs = Number(sessDisabledRec.disabledUntilMs || 0)
+        if (isZstSrc) {
+          // For compressed archives, filter out every event at or before disabledUntilMs (and untimed events)
+          filteredDeltaEvents = filteredDeltaEvents.filter(ev => {
+            const ts = Date.parse(String(ev?.ts || ev?.timestamp || ''))
+            return Number.isFinite(ts) && ts > floorMs
+          })
+        }
+      }
+      if (curLastTurnTopicState === 'non_rd' && Array.isArray(filteredDeltaEvents) && filteredDeltaEvents.length > 0) {
+        const nextUserIdx = filteredDeltaEvents.findIndex(isUserTurnEvent)
         if (nextUserIdx === -1) {
           filteredDeltaEvents = []
         } else {
-          filteredDeltaEvents = delta.events.slice(nextUserIdx)
+          filteredDeltaEvents = filteredDeltaEvents.slice(nextUserIdx)
           curLastTurnTopicState = 'unknown'
         }
       }
@@ -1079,6 +1123,13 @@ export async function runHarvesterOnce({
             || ''
           )
           const stableSessionId = String(ep.sessionId || delta.meta?.sessionId || '').trim().slice(0, 120)
+          // Intersect with any previously recorded authorization for this episodeHash (prevents forceRescan widening!)
+          const prevHashAuthz = v2State.episodeScopeAuthz?.[formatted.episodeHash] || null
+          const boundEnqueuedPrefs = {
+            personal_memory_enabled: prevHashAuthz ? (prevHashAuthz.personal_memory_enabled === true && personalMemoryEnabled) : personalMemoryEnabled,
+            team_experience_enabled: prevHashAuthz ? (prevHashAuthz.team_experience_enabled === true && teamExperienceEnabled) : teamExperienceEnabled,
+          }
+          v2State.episodeScopeAuthz[formatted.episodeHash] = boundEnqueuedPrefs
           appendOutboxEpisode(outboxFile, sanitizeEpisodePayload({
             ...formatted,
             sessionId: stableSessionId,
@@ -1095,10 +1146,7 @@ export async function runHarvesterOnce({
             projectKey: projectSlug,
             commitSha,
             branch,
-            enqueuedPreferences: {
-              personal_memory_enabled: personalMemoryEnabled,
-              team_experience_enabled: teamExperienceEnabled,
-            },
+            enqueuedPreferences: boundEnqueuedPrefs,
             enqueuedAt: Date.now(),
           }))
           fileExtracted += 1
@@ -1141,6 +1189,7 @@ export async function runHarvesterOnce({
       filePath: src.path,
       readOffset: curOffset,
       disabledFloorOffset: effectiveDisabledFloor,
+      lastToggleSignature: currentToggleSignature,
       size: idInfo.size,
       mtimeMs: idInfo.mtimeMs,
       meta: curMeta,
@@ -1211,13 +1260,34 @@ export async function runHarvesterOnce({
     if (summary.submitted >= maxPerPass) {
       continue
     }
-    // Effective authorization = intersection of enqueue-time preferences AND current preferences!
-    // Re-enabling a toggle later NEVER expands permissions for historically enqueued items!
+    // Effective authorization = intersection of enqueue-time preferences, persisted hash authz, AND current preferences!
+    // Re-enabling a toggle later NEVER expands permissions for historically enqueued items.
+    // Legacy items with missing enqueuedPreferences cannot prove historical authorization -> keep local!
     const enqPrefs = rawItem.enqueuedPreferences && typeof rawItem.enqueuedPreferences === 'object'
       ? rawItem.enqueuedPreferences
-      : {}
-    const effPersonal = (enqPrefs.personal_memory_enabled !== false) && personalMemoryEnabled
-    const effTeam = (enqPrefs.team_experience_enabled !== false) && teamExperienceEnabled
+      : null
+    const persistedHashAuthz = v2State.episodeScopeAuthz?.[rawItem.episodeHash] || null
+    const baseAuthz = (enqPrefs && persistedHashAuthz)
+      ? {
+          personal_memory_enabled: enqPrefs.personal_memory_enabled === true && persistedHashAuthz.personal_memory_enabled === true,
+          team_experience_enabled: enqPrefs.team_experience_enabled === true && persistedHashAuthz.team_experience_enabled === true,
+        }
+      : (enqPrefs || persistedHashAuthz)
+    if (!baseAuthz) {
+      summary.quarantinedNonRd += 1
+      summary.localRejectedReasons = summary.localRejectedReasons || {}
+      summary.localRejectedReasons.unproven_legacy_authz = (summary.localRejectedReasons.unproven_legacy_authz || 0) + 1
+      v2State.receipts[rawItem.episodeHash] = {
+        status: 'quarantined_unproven_legacy_authz',
+        sourcePath: rawItem.sourcePath || '',
+        episodeId: rawItem.episodeId,
+        reason: 'unproven_legacy_authz',
+        updatedAt: Date.now(),
+      }
+      continue
+    }
+    const effPersonal = (baseAuthz.personal_memory_enabled === true) && personalMemoryEnabled
+    const effTeam = (baseAuthz.team_experience_enabled === true) && teamExperienceEnabled
     if (!effPersonal && !effTeam) {
       summary.skippedByToggle = (summary.skippedByToggle || 0) + 1
       continue
