@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { createHash } from 'node:crypto'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import {
   appendFileSync,
   closeSync,
@@ -145,20 +145,124 @@ export function isUserTurnEvent(ev) {
   return Boolean(ev && (ev.kind === 'user_turn' || ev.role === 'user'))
 }
 
+// ── Unified numeric/ISO event timestamp parser (avoids Date.parse("1798765200000") === NaN!) ──
+export function parseEventTsMs(ev) {
+  const raw = ev?.ts ?? ev?.timestamp
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (/^\d{12,15}$/.test(trimmed)) return Number(trimmed)
+    const parsed = Date.parse(trimmed)
+    if (Number.isFinite(parsed)) return parsed
+  }
+  return NaN
+}
+
+// ── Session-level logical authorization timeline (zero conversation text stored) ──
+// Records non-overlapping historical toggle regimes [{ untilEventTsMs, personal, team }] so
+// forceRescan and .jsonl.zst archive replay ALWAYS split & intersect by the original segment authz!
+export function recordSessionAuthzRange(timelineMap, sessionId, { untilEventTsMs, personal, team }) {
+  const sid = String(sessionId || '').trim()
+  if (!sid || !Number.isFinite(untilEventTsMs) || untilEventTsMs <= 0) return
+  const list = Array.isArray(timelineMap[sid]) ? timelineMap[sid] : []
+  const p = Boolean(personal)
+  const t = Boolean(team)
+  const last = list[list.length - 1]
+  if (last && untilEventTsMs <= last.untilEventTsMs) {
+    // Never widen an already-recorded historical range; if same timestamp boundary, intersect!
+    if (untilEventTsMs === last.untilEventTsMs) {
+      last.personal = last.personal && p
+      last.team = last.team && t
+    }
+    timelineMap[sid] = list
+    return
+  }
+  if (last && last.personal === p && last.team === t) {
+    last.untilEventTsMs = untilEventTsMs
+  } else {
+    list.push({ untilEventTsMs, personal: p, team: t })
+  }
+  timelineMap[sid] = list
+}
+
+export function partitionEventsBySessionAuthz(events, timeline, currentAuthz) {
+  if (!Array.isArray(events) || events.length === 0) return []
+  const segments = Array.isArray(timeline) ? timeline : []
+  const curP = Boolean(currentAuthz?.personal)
+  const curT = Boolean(currentAuthz?.team)
+
+  const resolveEventAuthz = (ev) => {
+    const tsMs = parseEventTsMs(ev)
+    if (segments.length === 0) {
+      return { personal: curP, team: curT, fromHistory: false }
+    }
+    if (!Number.isFinite(tsMs)) {
+      // Unknown timestamp when historical restrictions exist -> fail-closed (do not auto-widen)
+      const hasAnyDisabled = segments.some(s => !s.personal && !s.team)
+      if (hasAnyDisabled) return { personal: false, team: false, fromHistory: true }
+      return { personal: curP, team: curT, fromHistory: false }
+    }
+    for (const seg of segments) {
+      if (tsMs <= seg.untilEventTsMs) {
+        // Historical event: strictly intersect original segment authz with current authz!
+        return {
+          personal: Boolean(seg.personal) && curP,
+          team: Boolean(seg.team) && curT,
+          fromHistory: true,
+          segBoundaryMs: seg.untilEventTsMs,
+        }
+      }
+    }
+    return { personal: curP, team: curT, fromHistory: false, segBoundaryMs: Infinity }
+  }
+
+  const slices = []
+  let curSlice = null
+  for (const ev of events) {
+    const authz = resolveEventAuthz(ev)
+    if (!authz.personal && !authz.team) {
+      // Disabled-period event -> drop & break continuity so adjacent slices never merge across it!
+      curSlice = null
+      continue
+    }
+    const key = `${authz.personal ? 1 : 0}:${authz.team ? 1 : 0}:${authz.segBoundaryMs}`
+    if (!curSlice || curSlice.key !== key) {
+      curSlice = {
+        key,
+        authz: { personal_memory_enabled: authz.personal, team_experience_enabled: authz.team },
+        events: [],
+      }
+      slices.push(curSlice)
+    }
+    curSlice.events.push(ev)
+  }
+  return slices
+}
+
 // ── Lightweight non-content header reader (cwd / repoUrl / sessionId ONLY; zero conversation text) ──
-// Supports both plain .jsonl AND compressed .jsonl.zst archives!
+// Supports long session_meta lines (up to 512 KiB) AND compressed .jsonl.zst archives!
 export function readSessionHeaderMetaOnly(filePath, kind = 'codex') {
   try {
     const isZst = String(filePath || '').toLowerCase().endsWith('.jsonl.zst')
+    const MAX_HEADER_BYTES = 512 * 1024
     let raw = ''
     if (isZst) {
-      const res = spawnSync('zstd', ['-dc', filePath], { encoding: 'utf8', maxBuffer: 256 * 1024, timeout: 4000 })
-      if (res.status === 0 && res.stdout) raw = res.stdout.slice(0, 8192)
-      else if (res.stdout) raw = String(res.stdout).slice(0, 8192)
-      else return null
+      if (typeof zlib.zstdDecompressSync === 'function') {
+        try {
+          const decompressed = zlib.zstdDecompressSync(readFileSync(filePath))
+          raw = decompressed.subarray(0, MAX_HEADER_BYTES).toString('utf8')
+        } catch {
+          raw = ''
+        }
+      }
+      if (!raw) {
+        const res = spawnSync('zstd', ['-dc', filePath], { encoding: 'utf8', maxBuffer: 2 * 1024 * 1024, timeout: 6000 })
+        if (res.stdout) raw = String(res.stdout).slice(0, MAX_HEADER_BYTES)
+        else return null
+      }
     } else {
       const st = statSync(filePath)
-      const sampleSize = Math.min(8192, Math.max(0, st.size))
+      const sampleSize = Math.min(MAX_HEADER_BYTES, Math.max(0, st.size))
       if (sampleSize === 0) return null
       const fd = openSync(filePath, 'r')
       try {
@@ -1755,6 +1859,7 @@ export function loadV2State(statePath) {
         disabledSessions: parsed.disabledSessions && typeof parsed.disabledSessions === 'object' ? parsed.disabledSessions : {},
         disabledZstIdentities: parsed.disabledZstIdentities && typeof parsed.disabledZstIdentities === 'object' ? parsed.disabledZstIdentities : {},
         episodeScopeAuthz: parsed.episodeScopeAuthz && typeof parsed.episodeScopeAuthz === 'object' ? parsed.episodeScopeAuthz : {},
+        sessionAuthzTimeline: parsed.sessionAuthzTimeline && typeof parsed.sessionAuthzTimeline === 'object' ? parsed.sessionAuthzTimeline : {},
         lastRunAt: parsed.lastRunAt || '',
       }
     }
@@ -1768,6 +1873,7 @@ export function loadV2State(statePath) {
     disabledSessions: {},
     disabledZstIdentities: {},
     episodeScopeAuthz: {},
+    sessionAuthzTimeline: {},
     lastRunAt: '',
   }
 }
