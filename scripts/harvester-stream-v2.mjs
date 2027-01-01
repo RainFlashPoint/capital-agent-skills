@@ -806,13 +806,13 @@ function hydratePendingEpisode(raw, { maxTurns = 128 } = {}) {
       text: String(t.text || '').slice(0, 2800),
       ts: Number(t.ts || 0),
     })),
-    changedFiles: new Set(Array.isArray(raw.changedFiles) ? raw.changedFiles.slice(0, 15) : []),
-    modifiedLocalPaths: new Set(Array.isArray(raw.modifiedLocalPaths) ? raw.modifiedLocalPaths.slice(0, 24) : []),
-    inspectedLocalPaths: new Set(Array.isArray(raw.inspectedLocalPaths) ? raw.inspectedLocalPaths.slice(0, 24) : []),
+    changedFiles: new Set(Array.isArray(raw.allChangedFiles || raw.changedFiles) ? (raw.allChangedFiles || raw.changedFiles).slice(0, 500) : []),
+    modifiedLocalPaths: new Set(Array.isArray(raw.modifiedLocalPaths) ? raw.modifiedLocalPaths.slice(0, 500) : []),
+    inspectedLocalPaths: new Set(Array.isArray(raw.inspectedLocalPaths) ? raw.inspectedLocalPaths.slice(0, 500) : []),
     commitHints: Array.isArray(raw.commitHints) ? raw.commitHints.slice(0, 5) : [],
     jiraKeys: new Set(Array.isArray(raw.jiraKeys) ? raw.jiraKeys.slice(0, 5) : []),
     exceptionNames: new Set(Array.isArray(raw.exceptionNames) ? raw.exceptionNames.slice(0, 5) : []),
-    referencedFiles: new Set(Array.isArray(raw.referencedFiles) ? raw.referencedFiles.slice(0, 15) : []),
+    referencedFiles: new Set(Array.isArray(raw.allReferencedFiles || raw.referencedFiles) ? (raw.allReferencedFiles || raw.referencedFiles).slice(0, 500) : []),
   }
 }
 
@@ -828,29 +828,35 @@ function serializePendingEpisode(ep, { redactTurns = true, maxTurns = 32 } = {})
       ts: Number(t.ts || 0),
     })),
     changedFiles: [...(ep.changedFiles || [])].slice(0, 15),
-    modifiedLocalPaths: [...(ep.modifiedLocalPaths || [])].slice(0, 24),
-    inspectedLocalPaths: [...(ep.inspectedLocalPaths || [])].slice(0, 24),
+    allChangedFiles: [...new Set(ep.allChangedFiles || ep.changedFiles || [])].slice(0, 500),
+    modifiedLocalPaths: [...new Set(ep.modifiedLocalPaths || [])].slice(0, 500),
+    inspectedLocalPaths: [...new Set(ep.inspectedLocalPaths || [])].slice(0, 500),
     commitHints: [...new Set(ep.commitHints || [])].slice(0, 5),
     jiraKeys: [...(ep.jiraKeys || [])].slice(0, 5),
     exceptionNames: [...(ep.exceptionNames || [])].slice(0, 5),
     referencedFiles: [...(ep.referencedFiles || [])].slice(0, 15),
+    allReferencedFiles: [...new Set(ep.allReferencedFiles || ep.referencedFiles || [])].slice(0, 500),
   }
 }
 
 function finalizeEpisodeShape(ep, idx) {
+  const fullChanged = [...new Set(ep.allChangedFiles || ep.changedFiles || [])].slice(0, 500)
+  const fullReferenced = [...new Set(ep.allReferencedFiles || ep.referencedFiles || [])].slice(0, 500)
   return {
     index: idx,
     cwd: ep.cwd,
     startTs: ep.startTs,
     endTs: ep.endTs,
     turns: ep.turns,
-    changedFiles: [...ep.changedFiles].slice(0, 15),
-    modifiedLocalPaths: [...(ep.modifiedLocalPaths || [])].slice(0, 24),
-    inspectedLocalPaths: [...(ep.inspectedLocalPaths || [])].slice(0, 24),
+    changedFiles: fullChanged.slice(0, 15),
+    allChangedFiles: fullChanged,
+    modifiedLocalPaths: [...new Set(ep.modifiedLocalPaths || [])].slice(0, 500),
+    inspectedLocalPaths: [...new Set(ep.inspectedLocalPaths || [])].slice(0, 500),
     commitHints: [...new Set(ep.commitHints)].slice(0, 5),
     jiraKeys: [...ep.jiraKeys].slice(0, 5),
     exceptionNames: [...ep.exceptionNames].slice(0, 5),
-    referencedFiles: [...ep.referencedFiles].slice(0, 15),
+    referencedFiles: fullReferenced.slice(0, 15),
+    allReferencedFiles: fullReferenced,
   }
 }
 
@@ -1712,6 +1718,7 @@ const TERMINAL_RECEIPT_STATUSES = new Set([
   'already_processed',
   'quarantined_whitelist_revoked',
   'quarantined_sensitive_risk',
+  'quarantined_non_rd',
 ])
 
 export function countUnconfirmedOutbox(outboxPath, receipts = {}, {

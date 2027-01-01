@@ -926,7 +926,13 @@ export async function runHarvesterOnce({
             cwdSubrepoEntries: epCwdChanged ? epWsInfo.subrepos.map(s => ({ dirName: s.dirName, origin: s?.gitInfo?.origin || '' })).filter(x => x.origin) : subEntries,
             modifiedRepoUrls,
             touchedRepoUrls,
-            changedFiles: [...(ep.changedFiles || []), ...(ep.referencedFiles || [])],
+            changedFiles: [
+              ...new Set([
+                ...(ep.allChangedFiles || ep.changedFiles || []),
+                ...(ep.allReferencedFiles || ep.referencedFiles || []),
+                ...(ep.modifiedLocalPaths || []),
+              ]),
+            ],
             excerptText: rawTextForRepo,
             whitelist,
             parseGitRemoteLocator,
@@ -993,7 +999,15 @@ export async function runHarvesterOnce({
       }
 
       curMeta = delta.meta
-      curPendingEpisode = agg.pendingEpisode
+      // Scrub non-R&D / unrelated topic turns from pendingEpisode before persisting incremental state!
+      if (agg.pendingEpisode && Array.isArray(agg.pendingEpisode.turns) && agg.pendingEpisode.turns.length >= 2) {
+        const pendingSeg = segmentEpisodeByTopic(agg.pendingEpisode)
+        curPendingEpisode = pendingSeg.segments.length > 0
+          ? pendingSeg.segments[pendingSeg.segments.length - 1]
+          : null
+      } else {
+        curPendingEpisode = agg.pendingEpisode
+      }
       const advanced = delta.nextReadOffset > curOffset
       curOffset = delta.nextReadOffset
 
@@ -1071,11 +1085,18 @@ export async function runHarvesterOnce({
 
   const personalMemoryEnabled = process.env.CAP_HARVEST_PERSONAL_MEMORY !== '0'
   const teamExperienceEnabled = process.env.CAP_HARVEST_TEAM_UPLOAD !== '0'
+  const partialToggleDisabled = (personalMemoryEnabled !== teamExperienceEnabled)
+  const serverSupportsPrefs = whitelist?.supports_harvest_preferences === true
   if (!personalMemoryEnabled && !teamExperienceEnabled) {
     summary.skippedByToggle = pendingOutbox.length
+  } else if (partialToggleDisabled && !serverSupportsPrefs) {
+    // Mixed old-Server + new-Skills safety: NEVER send when one side is explicitly disabled
+    // and the Server has not confirmed it honors harvest_preferences!
+    summary.pausedToggleUnsupportedByServer = pendingOutbox.length
   }
 
-  for (const rawItem of (!personalMemoryEnabled && !teamExperienceEnabled ? [] : pendingOutbox)) {
+  const shouldDrainOutbox = (personalMemoryEnabled || teamExperienceEnabled) && (!partialToggleDisabled || serverSupportsPrefs)
+  for (const rawItem of (shouldDrainOutbox ? pendingOutbox : [])) {
     if (summary.submitted >= maxPerPass) {
       continue
     }
