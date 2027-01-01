@@ -1,22 +1,22 @@
 {
   "schema": "cap-team-handoff/v1",
   "repository": "remote:github.com/RainFlashPoint/capital-agent-skills",
-  "branch": "fix/p0-governance-rework-r4",
-  "baseCommit": "ca70b43b53e3984b1720bd8d266941416a42217c",
-  "sourceCommit": "3b521c2867fcc3b6b796207a91e0007f7647185f",
-  "sourceTree": "f8e1085038d51758d4695e3957a9cab3b721c05b",
+  "branch": "fix/p0-governance-rework-r5",
+  "baseCommit": "ded2a19c29cb6321183a81e401e995e6d2914967",
+  "sourceCommit": "ba840dd604419e916c16444f3ce75b6747dcb824",
+  "sourceTree": "06c2eab542eef7538924828dccca4400aced6c76",
   "changedFiles": [
     "scripts/cap-session-harvester.mjs",
     "scripts/harvest-eligibility.mjs",
     "scripts/harvester-stream-v2.mjs",
     "scripts/test-p0-harvest-eligibility-and-attribution.mjs"
   ],
-  "intent": "Round-4 rework for P0/P1 knowledge harvest governance: fix user-turn event contract (isUserTurnEvent) and flush completed R&D segments on private pivot so post-private R&D recovers across polls, isolate private corrections/single-turn mixed pivots/legacy mixed outbox without blacklists, stabilize short-file identity and offline-safe disabledFloorOffset + Outbox authz intersection, and replace empty-run tests with real positive+negative assertions.",
-  "decisions": "Share isUserTurnEvent(ev) across parser and harvester; hash immutable first line in computeFileIdentity; persist disabledFloorOffset and non-content session_meta before network calls and honor floor on forceRescan; intersect enqueuedPreferences with current toggles; split explicit verification negation from generic correction openers and detect single-turn mixed pivots structurally.",
+  "intent": "Round-5 final edge-case closure for knowledge harvest governance: block short private corrections and private 先别发 without blacklists, segment pending episodes on toggle-scope change with stricter-wins Outbox merge and unproven-legacy quarantine, and enforce logical session-level disabled floors across .jsonl -> .jsonl.zst compression/archival and forceRescan.",
+  "decisions": "Require positive R&D signals/anchors or explicit engineering negation in isRdLinkedCorrection; verify individual humanCorrections in assessOutboxItemEligibility using non-correction excerpt anchors; clear pendingEpisode on toggle-signature change, persist episodeScopeAuthz and intersect on duplicate Outbox entries, quarantine unproven legacy Outbox items lacking enqueuedPreferences; persist disabledSessions and disabledZstIdentities in loadV2State and filter archived .jsonl.zst events against disabledUntilMs.",
   "nextActions": "Verify 100% green CI across all 7 checks and merge to main; keep 157 frozen until independent review passes.",
-  "verification": "Local node --test 62 passed, 0 failed across P0-1/P0-2/R3/R4 real end-to-end execution and all harvester regression suites.",
+  "verification": "Local node --test 65 passed, 0 failed across P0-1/P0-2/R3/R4/R5 real end-to-end execution including zstd archive test.",
   "invalidatesOn": "Any subsequent edit to scripts/harvest-eligibility.mjs, scripts/harvester-stream-v2.mjs, or scripts/cap-session-harvester.mjs.",
   "verificationStatus": "pending-verification",
   "nonTransferable": "Task / Session / authorization / Gate / Delivery / Outbox / PASS",
-  "summarySha256": "fa4ab4dfa76784d5c9c8c57063e31839888fb275208e44308093c7225e4287ef"
+  "summarySha256": "6a1282770466d5b8bd38026d7acaf0817734d854259f4f623e667161e6775897"
 }
