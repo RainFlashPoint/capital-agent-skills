@@ -1,16 +1,15 @@
 /**
- * Enterprise R&D Harvest Eligibility & Topic-Switch Segmentation (P0-1 / P0-2)
+ * Enterprise R&D Harvest Eligibility & Positive-Association Topic Segmentation (P0-1 / P0-2)
  *
  * Strictly separates:
  *   1. Raw-content enterprise R&D eligibility (evaluated BEFORE template formatting & value scoring)
- *   2. In-session topic-switch segmentation (R&D -> non-R&D/personal -> R&D)
- *   3. Outbox pre-send / retry eligibility re-verification
+ *   2. Positive-association topic-switch segmentation (unrelated topics NEVER merge into R&D clusters,
+ *      without relying on an endless private-topic keyword blacklist)
+ *   3. Outbox pre-send / retry eligibility re-verification (hard-blocks inseparable mixed legacy items)
  *
  * Zero LLM calls, zero client API keys, zero private-text retention on rejection.
  */
 
-// Strip injected system/rules/skill blocks and harvester template scaffolding so ONLY raw session
-// content can prove enterprise R&D eligibility.
 const INJECTED_BLOCK_RE = /<(?:system|instructions|user_rules|skills|CONTEXT_SUMMARY|SYSTEM_MESSAGE|RULE\[[^\]]*\])[^>]*>[\s\S]*?<\/(?:system|instructions|user_rules|skills|CONTEXT_SUMMARY|SYSTEM_MESSAGE|RULE)>/gi
 
 const TEMPLATE_LINE_RE = /^\s*(?:\[(?:研发问题元数据|人工纠正与业务规则|问题背景与根因证据|最终方案与验证|被否决\/失败路径)\]|(?:主仓库|实际改动仓库|会话启动仓库|关联仓库|验证等级|关联单号|变更文件|提交说明|研发纠正|业务边界\/红线|AI 确认调整|验证证据(?:\([^)]*\))?)\s*[:：]|https?:\/\/\S+\.git\b)/gim
@@ -23,13 +22,19 @@ const RAW_STACK_OR_HTTP_RE = /(?:\b(?:NullPointerException|BusinessException|Loc
 const RAW_CLI_OR_DB_OP_RE = /(?:\b(?:pytest|mvn\s+\w+|npm\s+(?:test|run)|node\s+--test|git\s+(?:diff|commit|status|log|revert|cherry-pick|worktree)|kubectl\s+\w+|systemctl\s+\w+|docker\s+(?:build|compose|ps|logs)|curl\s+https?:\/\/(?:127\.0\.0\.1|localhost|10\.)|EXPLAIN\s+SELECT|SHOW\s+CREATE\s+TABLE)\b|\b(?:SELECT|UPDATE|INSERT|DELETE)\b[\s\S]{1,120}\bFROM\s+[a-zA-Z0-9_`]+\.[a-zA-Z0-9_`]+|\bpro-zt-[a-z0-9-]+\b|\b(?:acsdb|xyqb_user|vcc_talos|vcc_quota|payment_center|risk_control)\.[a-z0-9_]+\b)/i
 const RAW_TASK_OR_JIRA_RE = /\b(?:YFGDZZ-\d+|TASK-[A-Z0-9_-]{3,}|PR\s*#\d+)\b/
 
-// Concrete enterprise system / service / business-domain signals (must appear in raw session text)
-const ENTERPRISE_SYSTEM_SIGNAL_RE = /(?:排查|报错|异常|堆栈|根因|修复|上线|发版|回滚|回归|单测|接口|回调|校验|幂等|并发|死锁|加锁|状态机|重试|超时|网关|路由|签名|证书|数据库|表结构|索引|字段|事务|内存溢出|OOM|限流|熔断|日志巡查|告警|去重|快照|向量|召回|注入|工单|自动关单|对账|销账|入账|代扣|放款|授信|额度恢复|占用额度|备用金|绑卡|解绑|预绑卡|联登|注销|资方|宝付|新网|智度|陕国投|分账|代付|退款|账期|风控|签章|人脸|脱敏|审计|Outbox|Harvester|Reconciler|MCP|PostgreSQL|MySQL|Redis|SLS|Jira|GitLab|vcc-talos|vcc-quota|vcc-trade|acs-service|acs-batch|gu-bei|black-hole|xyqb|capital-agent)/i
+// Concrete enterprise system / service / business-domain signals
+const ENTERPRISE_SYSTEM_SIGNAL_RE = /(?:排查|报错|异常|堆栈|根因|修复|上线|发版|回滚|回归|单测|接口|回调|校验|幂等|并发|死锁|加锁|状态机|重试|超时|网关|路由|签名|证书|配置|同步|账户|数据库|表结构|索引|字段|事务|\b(?:SQL|UPDATE|INSERT|DELETE|SELECT)\b|内存溢出|OOM|限流|熔断|日志巡查|告警|去重|快照|向量|召回|注入|工单|自动关单|对账|销账|入账|代扣|放款|授信|额度恢复|占用额度|备用金|绑卡|解绑|预绑卡|联登|注销|资方|宝付|新网|智度|陕国投|分账|代付|退款|账期|风控|签章|人脸|脱敏|审计|Outbox|Harvester|Reconciler|MCP|PostgreSQL|MySQL|Redis|SLS|Jira|GitLab|vcc-talos|vcc-quota|vcc-trade|acs-service|acs-batch|gu-bei|black-hole|xyqb|capital-agent)/i
 
-// Personal / non-R&D / presentation / creative workflow signals (structural intent, not a topic blacklist)
-const NON_RD_PERSONAL_OR_PRESENTATION_RE = /(?:年度述职|述职报告|述职\s*PPT|汇报\s*PPT|PPT\s*(?:页数|模板|排版|大纲|第[一二三四五六七八九十\d]+页)|三页模板|绩效自评|晋升答辩|年终总结|周末(?:行程|旅游|出游|去哪|安排)|旅游(?:攻略|行程|路线)|机票|酒店预订|景点|美食推荐|Blender|Mixamo|骨骼绑定|蒙皮|关键帧|动画制作|渲染农场|视频剪辑|自媒体|小红书|公众号文章|写一篇(?:散文|小说|游记|情书|演讲稿)|菜谱|做饭|健身计划|减肥|相亲|买车|装修|租房)/i
+// Structural non-work / personal / presentation signals (used as an explicit red-flag layer,
+// NOT as the sole defense — positive R&D topic association handles unknown personal topics too!)
+const NON_RD_PERSONAL_OR_PRESENTATION_RE = /(?:年度述职|述职报告|述职\s*PPT|汇报\s*PPT|PPT\s*(?:页数|模板|排版|大纲|第[一二三四五六七八九十\d]+页)|三页模板|绩效自评|晋升答辩|年终总结|周末(?:行程|旅游|出游|去哪|安排)|旅游(?:攻略|行程|路线)|机票|酒店预订|景点|美食推荐|Blender|Mixamo|骨骼绑定|蒙皮|关键帧|动画制作|渲染农场|视频剪辑|自媒体|小红书|公众号文章|写一篇(?:散文|小说|游记|情书|演讲稿)|菜谱|做饭|健身计划|减肥|相亲|买车|装修|租房|生日(?:贺信|祝福|快乐|礼物))/i
 
-// Generic tech buzzwords that people mention in casual/personal chat without actual enterprise R&D work
+// Explicit short contextual follow-ups that legitimately continue an active R&D topic
+const SHORT_RD_CONTINUATION_RE = /^(?:继续|好的|可以|行|认可|同意|通过|没问题|上线|合并|发版|再看看|再试试|验证一下|跑一下|改一下|处理一下|修一下|不对[，,。!！\s]*(?:先别改|再看看|换个思路|不是这样|你漏了|重新看)?|先别改|先别动|这个不对|还有问题吗|没有别的问题了)[？?。!！\s]*$/i
+
+// New-topic pivot markers ("另外帮我...", "顺便帮我...")
+const TOPIC_PIVOT_RE = /(?:^|[，,。\s])(?:另外|顺便|换个话题|对了|帮我(?:给|写一封|写篇|安排|规划|推荐))/
+
 const GENERIC_TECH_ONLY_RE = /\b(?:GitHub|API|AI|ChatGPT|LLM|GPT|Python|JSON|HTTP|URL|App|PPT)\b/i
 
 export function stripInjectedAndTemplateNoise(text) {
@@ -38,6 +43,18 @@ export function stripInjectedAndTemplateNoise(text) {
   s = s.replace(TEMPLATE_LINE_RE, ' ')
   s = s.replace(BARE_REPO_URL_RE, ' ')
   return s.replace(/\s+/g, ' ').trim()
+}
+
+function extractAnchorTokens(cleanText) {
+  const tokens = new Set()
+  const lower = String(cleanText || '').toLowerCase()
+  for (const m of lower.matchAll(/\b[a-z][a-z0-9_.-]{3,40}\b/g)) {
+    const t = m[0]
+    if (!['this', 'that', 'with', 'from', 'have', 'will', 'just', 'like', 'some', 'make', 'more'].includes(t)) {
+      tokens.add(t)
+    }
+  }
+  return tokens
 }
 
 function countDistinctEngineeringSignals(cleanText) {
@@ -63,9 +80,13 @@ function countDistinctEngineeringSignals(cleanText) {
 }
 
 /**
- * Classify a single user+assistant exchange pair for topic-switch segmentation.
+ * Positive-association exchange classifier:
+ * - 'rd': concrete enterprise R&D signals present
+ * - 'continuation': short contextual follow-up ("继续", "不对", "改一下", or shares active R&D anchor tokens)
+ * - 'non_rd': explicit non-work/personal/presentation OR unrelated substantive new topic lacking positive R&D link
+ * - 'mixed_inseparable': single exchange inseparably mixes personal/presentation and concrete R&D
  */
-function classifyExchange(userRaw, assistantRaw, epMeta = {}) {
+function classifyExchange(userRaw, assistantRaw, activeRdAnchors = null) {
   const cleanUser = stripInjectedAndTemplateNoise(userRaw)
   const cleanAssist = stripInjectedAndTemplateNoise(assistantRaw)
   const combined = `${cleanUser}\n${cleanAssist}`.trim()
@@ -79,10 +100,11 @@ function classifyExchange(userRaw, assistantRaw, epMeta = {}) {
     userSig.strongOps >= 1
     || (userSig.systemHits >= 2 && combSig.systemHits >= 2)
     || (userSig.systemHits >= 1 && combSig.strongOps >= 1)
+    || (userSig.systemHits >= 1 && combSig.systemHits >= 2 && cleanUser.length <= 24)
+    || (!TOPIC_PIVOT_RE.test(cleanUser) && combSig.strongOps >= 1 && combSig.systemHits >= 1)
   )
 
   if (userPersonal && hasConcreteRd) {
-    // Same single exchange mixes personal/presentation and concrete R&D — inseparable!
     return 'mixed_inseparable'
   }
   if (userPersonal || (combPersonal && !hasConcreteRd)) {
@@ -91,14 +113,33 @@ function classifyExchange(userRaw, assistantRaw, epMeta = {}) {
   if (hasConcreteRd) {
     return 'rd'
   }
-  return 'neutral'
+
+  // Positive-association check: only attach a non-R&D-signaling turn if it is a genuine short
+  // contextual continuation of the active R&D topic (NEVER attach an unrelated new request!).
+  if (SHORT_RD_CONTINUATION_RE.test(cleanUser)) {
+    return 'continuation'
+  }
+  if (cleanUser.length <= 24 && !TOPIC_PIVOT_RE.test(cleanUser)) {
+    // Check if assistant reply performs concrete R&D work (e.g. user said "把超时修一下" / "改一下" and AI edited Java)
+    if (combSig.strongOps >= 1 && combSig.systemHits >= 1) {
+      return 'rd'
+    }
+    if (activeRdAnchors && activeRdAnchors.size > 0) {
+      const turnTokens = extractAnchorTokens(combined)
+      for (const tok of turnTokens) {
+        if (activeRdAnchors.has(tok)) return 'continuation'
+      }
+    }
+  }
+
+  // Any other substantive turn with ZERO positive R&D signals and ZERO link to active R&D topic
+  // is treated as an unrelated/non-R&D topic and isolated locally (zero topic-keyword blacklist needed!).
+  return 'non_rd'
 }
 
 /**
- * Split a long episode on clear topic switches (e.g. R&D -> Annual Review/Personal -> R&D)
- * so non-R&D turns are isolated and NEVER inherit R&D repo/file/verification evidence.
- *
- * Returns { segments: Array<Episode>, droppedSegments: Array<{ reason: string, turnCount: number }> }
+ * Split a long episode on clear topic switches (e.g. R&D -> Birthday Letter / Annual Review -> R&D)
+ * so unrelated turns are isolated and NEVER inherit R&D repo/file/commitHints/verification evidence.
  */
 export function segmentEpisodeByTopic(ep) {
   const turns = Array.isArray(ep?.turns) ? ep.turns : []
@@ -106,8 +147,8 @@ export function segmentEpisodeByTopic(ep) {
     return { segments: [ep], droppedSegments: [] }
   }
 
-  // Group into user+assistant exchanges
   const exchanges = []
+  let activeAnchors = new Set()
   let i = 0
   while (i < turns.length) {
     const startIdx = i
@@ -119,8 +160,15 @@ export function segmentEpisodeByTopic(ep) {
     }
     const uText = group.filter(t => t.role === 'user').map(t => t.text || '').join('\n')
     const aText = group.filter(t => t.role !== 'user').map(t => t.text || '').join('\n')
-    const label = classifyExchange(uText, aText, ep)
-    exchanges.push({ startIdx, turns: group, label, rawText: `${uText}\n${aText}` })
+    const label = classifyExchange(uText, aText, activeAnchors)
+    if (label === 'rd') {
+      for (const tok of extractAnchorTokens(stripInjectedAndTemplateNoise(`${uText}\n${aText}`))) {
+        activeAnchors.add(tok)
+      }
+    } else if (label === 'non_rd' || label === 'mixed_inseparable') {
+      activeAnchors = new Set()
+    }
+    exchanges.push({ startIdx, turns: group, label })
   }
 
   const hasAnyNonRd = exchanges.some(ex => ex.label === 'non_rd' || ex.label === 'mixed_inseparable')
@@ -135,10 +183,9 @@ export function segmentEpisodeByTopic(ep) {
   const flushRdSegment = () => {
     if (currentRdExchanges.length === 0) return
     const segTurns = currentRdExchanges.flatMap(ex => ex.turns)
-    const segText = segTurns.map(t => String(t.text || '')).join('\n')
-    const segTextLower = segText.toLowerCase()
+    const segTextLower = segTurns.map(t => String(t.text || '')).join('\n').toLowerCase()
 
-    // Scope files/jira/exceptions strictly to evidence actually referenced in THIS segment!
+    // Scope files/jira/exceptions/commitHints strictly to evidence belonging to THIS segment!
     const filterMentioned = (arr) => (Array.isArray(arr) ? arr : []).filter(item => {
       const s = String(item || '').trim()
       if (!s) return false
@@ -146,22 +193,25 @@ export function segmentEpisodeByTopic(ep) {
       return segTextLower.includes(base) || segTextLower.includes(s.toLowerCase())
     })
 
-    const segChanged = filterMentioned(ep.changedFiles)
+    const segChanged = filterMentioned(ep.allChangedFiles || ep.changedFiles)
     const segReferenced = filterMentioned(ep.referencedFiles)
     const segJira = filterMentioned(ep.jiraKeys)
     const segExceptions = filterMentioned(ep.exceptionNames)
     const segModPaths = filterMentioned(ep.modifiedLocalPaths)
     const segInspPaths = filterMentioned(ep.inspectedLocalPaths)
+    const segCommits = filterMentioned(ep.commitHints)
 
     segments.push({
       ...ep,
       turns: segTurns,
-      changedFiles: segChanged,
+      changedFiles: segChanged.slice(0, 15),
+      allChangedFiles: segChanged,
       referencedFiles: segReferenced,
       jiraKeys: segJira,
       exceptionNames: segExceptions,
       modifiedLocalPaths: segModPaths,
       inspectedLocalPaths: segInspPaths,
+      commitHints: segCommits,
       topicSegmented: true,
     })
     currentRdExchanges = []
@@ -171,17 +221,17 @@ export function segmentEpisodeByTopic(ep) {
     if (ex.label === 'non_rd' || ex.label === 'mixed_inseparable') {
       flushRdSegment()
       droppedSegments.push({
-        reason: ex.label === 'mixed_inseparable' ? 'mixed_inseparable_local_only' : 'non_rd_topic_segment',
+        reason: ex.label === 'mixed_inseparable' ? 'mixed_inseparable_local_only' : 'non_rd_or_unrelated_topic',
         turnCount: ex.turns.length,
       })
     } else if (ex.label === 'rd') {
       currentRdExchanges.push(ex)
     } else {
-      // Neutral follow-up turn: attach ONLY if we are currently inside an active R&D cluster
+      // 'continuation': attach ONLY when continuing an active R&D cluster
       if (currentRdExchanges.length > 0) {
         currentRdExchanges.push(ex)
       } else {
-        droppedSegments.push({ reason: 'non_rd_neutral_turn', turnCount: ex.turns.length })
+        droppedSegments.push({ reason: 'orphan_short_turn', turnCount: ex.turns.length })
       }
     }
   }
@@ -192,8 +242,8 @@ export function segmentEpisodeByTopic(ep) {
 
 /**
  * Primary Enterprise R&D Eligibility Gate (runs BEFORE value scoring & template formatting).
- *
- * Returns { eligible: boolean, reason: string, evidenceBasis: string[] }
+ * Checks real engineering operations FIRST so valid short user directives ("修复回调超时")
+ * with verified code edits / files / tests are NEVER falsely rejected!
  */
 export function assessEnterpriseRdEligibility(ep, repoRes = null) {
   const turns = Array.isArray(ep?.turns) ? ep.turns : []
@@ -207,16 +257,17 @@ export function assessEnterpriseRdEligibility(ep, repoRes = null) {
   const cleanAssistText = assistantTurns.map(t => stripInjectedAndTemplateNoise(t.text || '')).join('\n').trim()
   const cleanAll = `${cleanUserText}\n${cleanAssistText}`.trim()
 
-  if (cleanUserText.length < 10) {
+  if (!cleanUserText) {
     return { eligible: false, reason: 'empty_raw_user_content', evidenceBasis: [] }
   }
 
   const evidenceBasis = []
 
-  // 1) Strong verified operational evidence (valid even with zero git diff!)
+  // 1) Strong verified operational evidence (valid even for short user prompts like "修复回调超时" or 0-diff reviews!)
   const hasBoundTask = Boolean(String(ep?.taskId || '').trim()) || (Array.isArray(ep?.jiraKeys) && ep.jiraKeys.length > 0)
   const hasVerifiedModifiedRepo = Array.isArray(repoRes?.modifiedRepositories) && repoRes.modifiedRepositories.length > 0
   const hasVerifiedCodeFiles = [
+    ...(Array.isArray(ep?.allChangedFiles) ? ep.allChangedFiles : []),
     ...(Array.isArray(ep?.changedFiles) ? ep.changedFiles : []),
     ...(Array.isArray(ep?.referencedFiles) ? ep.referencedFiles : []),
     ...(Array.isArray(ep?.modifiedLocalPaths) ? ep.modifiedLocalPaths : []),
@@ -230,7 +281,7 @@ export function assessEnterpriseRdEligibility(ep, repoRes = null) {
   const userSig = countDistinctEngineeringSignals(cleanUserText)
   const allSig = countDistinctEngineeringSignals(cleanAll)
   if (userSig.hasCliOrDb || allSig.hasCliOrDb) evidenceBasis.push('raw_cli_or_db_operation')
-  if (userSig.hasStackOrHttp || (allSig.hasStackOrHttp && userSig.systemHits >= 1)) evidenceBasis.push('raw_stack_or_http_error')
+  if (userSig.hasStackOrHttp || (allSig.hasStackOrHttp && (userSig.systemHits >= 1 || hasVerifiedCodeFiles))) evidenceBasis.push('raw_stack_or_http_error')
   if (userSig.hasCodeFile) evidenceBasis.push('user_referenced_code_file')
   if (userSig.hasTask) evidenceBasis.push('user_referenced_task_or_jira')
 
@@ -241,17 +292,20 @@ export function assessEnterpriseRdEligibility(ep, repoRes = null) {
   if (hasPersonalOrPresentation && !hasStrongOperationalProof) {
     return { eligible: false, reason: 'non_rd_personal_or_presentation', evidenceBasis: [] }
   }
-  // Even with strong ops proof, if user turns are predominantly personal/presentation and lack R&D signals, block!
   if (hasPersonalOrPresentation && userSig.strongOps === 0 && userSig.systemHits < 2) {
     return { eligible: false, reason: 'non_rd_personal_or_presentation', evidenceBasis: [] }
   }
 
-  // Qualify via strong operational evidence
+  // Qualify via strong operational evidence (allows concise R&D prompts like "修复回调超时"!)
   if (hasStrongOperationalProof) {
     return { eligible: true, reason: 'verified_engineering_operations', evidenceBasis }
   }
 
-  // Qualify via raw read-only engineering / business-system investigation (zero git diff allowed!)
+  // Only enforce minimum raw text length AFTER verifying there is no strong operational proof
+  if (cleanUserText.length < 4) {
+    return { eligible: false, reason: 'empty_raw_user_content', evidenceBasis: [] }
+  }
+
   if (userSig.strongOps >= 1 && (userSig.systemHits >= 1 || allSig.systemHits >= 2)) {
     evidenceBasis.push('raw_user_engineering_context')
     return { eligible: true, reason: 'raw_engineering_investigation', evidenceBasis }
@@ -265,7 +319,6 @@ export function assessEnterpriseRdEligibility(ep, repoRes = null) {
     return { eligible: true, reason: 'raw_enterprise_rd_discussion', evidenceBasis }
   }
 
-  // Reject casual conversations that merely mention generic tech buzzwords (GitHub/API/AI)
   if (GENERIC_TECH_ONLY_RE.test(cleanUserText)) {
     return { eligible: false, reason: 'generic_tech_without_enterprise_rd_evidence', evidenceBasis: [] }
   }
@@ -275,8 +328,9 @@ export function assessEnterpriseRdEligibility(ep, repoRes = null) {
 
 /**
  * Pre-send / Outbox-retry Eligibility Gate (runs on cached/legacy outbox items before HTTP POST).
- * Strips all harvester template scaffolding before evaluating raw content so old cached private
- * payloads cannot slip through on retry.
+ * Strips all harvester template scaffolding before evaluating raw content.
+ * HARD RULE: if a legacy outbox item contains mixed non-work/personal/presentation content
+ * that cannot be reliably separated (even if it also has engineering files), block outbound send!
  */
 export function assessOutboxItemEligibility(item) {
   if (!item || typeof item !== 'object') {
@@ -296,6 +350,12 @@ export function assessOutboxItemEligibility(item) {
     return { eligible: false, reason: 'empty_after_template_strip' }
   }
 
+  // Hard rule for legacy cached outbox items: if private/personal/presentation text is mixed in
+  // and cannot be reliably split at outbox stage, block outbound send!
+  if (NON_RD_PERSONAL_OR_PRESENTATION_RE.test(rawBody)) {
+    return { eligible: false, reason: 'outbox_mixed_or_non_rd_personal_or_presentation' }
+  }
+
   const hasStrongOp = (
     (Array.isArray(item.modifiedRepositories) && item.modifiedRepositories.length > 0)
     || (Array.isArray(item.jiraKeys) && item.jiraKeys.length > 0)
@@ -303,14 +363,6 @@ export function assessOutboxItemEligibility(item) {
   )
 
   const sig = countDistinctEngineeringSignals(rawBody)
-  const isPersonalOrPresentation = NON_RD_PERSONAL_OR_PRESENTATION_RE.test(rawBody)
-
-  if (isPersonalOrPresentation && !hasStrongOp) {
-    return { eligible: false, reason: 'outbox_non_rd_personal_or_presentation' }
-  }
-  if (isPersonalOrPresentation && sig.strongOps === 0 && sig.systemHits < 2) {
-    return { eligible: false, reason: 'outbox_non_rd_personal_or_presentation' }
-  }
   if (hasStrongOp) {
     return { eligible: true, reason: 'outbox_verified_engineering_operations' }
   }

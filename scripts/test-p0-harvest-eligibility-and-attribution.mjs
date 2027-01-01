@@ -374,3 +374,172 @@ test('P0-1 #6 independent harvest toggles stop outbound submission when both dis
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('Rework B #1 R&D -> natural personal birthday letter -> R&D drops birthday letter completely and never leaks it in HTTP or Outbox', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'r2-bday-'))
+  try {
+    writeCodexSession(dir, 'rd-bday-rd.jsonl', {
+      id: 'sess-rd-bday-rd',
+      cwd: '/work/capital-agent-server',
+      git: { repository_url: 'https://git.corp.example/fin/capital-agent-server.git' },
+    }, [
+      ['user', '排查日志巡查漏查根因，Ticket 重启期间导致 24 个服务未补查。'],
+      ['assistant', '根因是 src/services/log-patrol.mjs 未对失败窗口入队重试，修复后回归验证通过 passed。'],
+      ['user', '另外帮我给妹妹写封生日贺信，简单一点，提一句小时候一起去海边玩。'],
+      ['assistant', '亲爱的妹妹，祝你生日快乐！还记得小时候我们一起去海边玩沙子看海浪的日子，愿你一直开心健康！'],
+      ['user', '回到工作，检查 src/services/cross-repo-applicability.mjs 的反例过滤规则。'],
+      ['assistant', '根因是 matched_card_counterexample 仅按名词重合误杀，修复后 28 个任务回放验证通过 passed。'],
+    ])
+    const { posted, outboxText } = await runIsolatedHarvest(dir)
+    assert.equal(posted.length, 2, 'MUST send ONLY the 2 R&D segments')
+    const allSent = posted.map(p => p.excerpt).join('\n')
+    assert.doesNotMatch(allSent, /妹妹|生日贺信|海边玩/, 'Personal birthday letter MUST NOT appear in HTTP body')
+    assert.doesNotMatch(outboxText, /妹妹|生日贺信|海边玩/, 'Personal birthday letter MUST NOT appear in Outbox')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Rework B #2 legacy mixed R&D+AnnualReview Outbox is blocked AND compacted as terminal so pass #2 has 0 pending & 0 re-quarantine', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'r2-outbox-term-'))
+  try {
+    const scopeKey = computeOutboxScopeKey('https://agent.corp.example', 'u_test_p0')
+    const outboxFile = join(dir, '.capital-agent', `harvester-outbox-${scopeKey}.jsonl`)
+    appendOutboxEpisode(outboxFile, {
+      episodeId: 'ep_legacy_mixed_1',
+      episodeKey: 'ep_legacy_mixed',
+      episodeHash: 'b'.repeat(64),
+      contentHash: 'b'.repeat(64),
+      valueScore: 45,
+      sourceRepository: 'https://git.corp.example/fin/capital-agent-server',
+      primaryRepository: 'https://git.corp.example/fin/capital-agent-server',
+      modifiedRepositories: ['https://git.corp.example/fin/capital-agent-server'],
+      changedFiles: ['src/services/log-patrol.mjs'],
+      jiraKeys: [],
+      excerpt: '[研发问题元数据]\n主仓库: https://git.corp.example/fin/capital-agent-server\n\n[问题背景与根因证据]\n- 排查 log-patrol.mjs 日志巡查积压，另外年度述职 PPT 必须严格三页模板。',
+      humanCorrections: [],
+      businessConstraints: [],
+      serverUrl: 'https://agent.corp.example',
+      scopeKey,
+      enqueuedAt: Date.now() - 60_000,
+    })
+
+    const pass1 = await runIsolatedHarvest(dir)
+    assert.equal(pass1.posted.length, 0, 'legacy mixed R&D+AnnualReview outbox item MUST be blocked')
+    assert.equal(pass1.res.quarantinedNonRd, 1)
+    assert.equal(pass1.res.outboxPending, 0, 'quarantined_non_rd MUST be terminal and compacted out of pending count')
+    assert.equal(pass1.outboxText.trim(), '', 'quarantined_non_rd raw text MUST be removed from outbox file')
+
+    // Pass 2 must NOT re-quarantine or re-process it
+    const pass2 = await runIsolatedHarvest(dir)
+    assert.equal(pass2.posted.length, 0)
+    assert.equal(pass2.res.quarantinedNonRd, 0)
+    assert.equal(pass2.res.outboxPending, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Rework 3.2 short R&D directive ("修复回调超时") with concrete code file & verification is NOT falsely rejected', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'r2-short-rd-'))
+  try {
+    writeCodexSession(dir, 'short-rd.jsonl', {
+      id: 'sess-short-rd',
+      cwd: '/work/vcc-talos',
+      git: { repository_url: 'https://git.corp.example/fin/vcc-talos.git' },
+    }, [
+      ['user', '修复回调超时'],
+      ['assistant', '根因是 CallbackClient.java 读取超时默认 30s 阻塞线程池，已调整为 5s 并补充幂等重试，单元测试回归验证通过 passed。'],
+    ])
+    const { posted } = await runIsolatedHarvest(dir)
+    assert.equal(posted.length, 1, 'short R&D prompt with real Java file & verification MUST be harvested')
+    assert.match(posted[0].excerpt, /CallbackClient\.java|回调超时/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Rework D multi-repo 8+8 vs 8+9 files is strictly order-independent without premature 15-file truncation', async () => {
+  const { aggregateEventsIntoEpisodes } = await import('./harvester-stream-v2.mjs')
+  const mkFileEvents = (prefix, count, baseTs) => Array.from({ length: count }, (_, i) => ({
+    kind: 'code_change_hint',
+    ts: baseTs + i * 1000,
+    files: [`${prefix}/src/File${i}.java`],
+    modifiedLocalPaths: [`/work/${prefix}/src/File${i}.java`],
+  }))
+
+  const parentMeta = {
+    explicitRepoUrl: 'https://git.corp.example/fin/ftbm_viewer.git',
+    cwdRepoUrl: 'https://git.corp.example/fin/ftbm_viewer.git',
+    isMultiRepoParent: true,
+    cwdSubrepoEntries: [
+      { dirName: 'capital-agent-server', origin: 'https://git.corp.example/fin/capital-agent-server.git' },
+      { dirName: 'vcc-talos', origin: 'https://git.corp.example/fin/vcc-talos.git' },
+    ],
+    modifiedRepoUrls: [
+      'https://git.corp.example/fin/capital-agent-server.git',
+      'https://git.corp.example/fin/vcc-talos.git',
+    ],
+    whitelist: WHITELIST,
+    parseGitRemoteLocator,
+    isRepoAllowed,
+  }
+
+  // 8 Server + 8 Talos in BOTH orders -> MUST BOTH be tied (pending_confirmation), NEVER 8:7!
+  const eps1 = aggregateEventsIntoEpisodes([
+    { kind: 'user_turn', role: 'user', ts: 1000, text: '跨仓修改 server 和 talos' },
+    ...mkFileEvents('capital-agent-server', 8, 2000),
+    ...mkFileEvents('vcc-talos', 8, 12000),
+    { kind: 'assistant_turn', role: 'assistant', ts: 25000, text: '已完成修改并验证通过 passed' },
+  ])
+  const eps2 = aggregateEventsIntoEpisodes([
+    { kind: 'user_turn', role: 'user', ts: 1000, text: '跨仓修改 server 和 talos' },
+    ...mkFileEvents('vcc-talos', 8, 2000),
+    ...mkFileEvents('capital-agent-server', 8, 12000),
+    { kind: 'assistant_turn', role: 'assistant', ts: 25000, text: '已完成修改并验证通过 passed' },
+  ])
+
+  const r1 = resolveEpisodeRepositories({ ...parentMeta, changedFiles: eps1[0].allChangedFiles })
+  const r2 = resolveEpisodeRepositories({ ...parentMeta, changedFiles: eps2[0].allChangedFiles })
+  assert.equal(r1.attributionConfidence, 'pending_confirmation', '8+8 MUST be tied, not truncated to 8:7')
+  assert.equal(r2.attributionConfidence, 'pending_confirmation', 'reversed 8+8 MUST also be tied')
+
+  // 8 Server + 9 Talos in BOTH orders -> MUST BOTH pick vcc-talos!
+  const eps9a = aggregateEventsIntoEpisodes([
+    { kind: 'user_turn', role: 'user', ts: 1000, text: '跨仓修改' },
+    ...mkFileEvents('capital-agent-server', 8, 2000),
+    ...mkFileEvents('vcc-talos', 9, 12000),
+    { kind: 'assistant_turn', role: 'assistant', ts: 25000, text: '已完成修改并验证通过 passed' },
+  ])
+  const eps9b = aggregateEventsIntoEpisodes([
+    { kind: 'user_turn', role: 'user', ts: 1000, text: '跨仓修改' },
+    ...mkFileEvents('vcc-talos', 9, 2000),
+    ...mkFileEvents('capital-agent-server', 8, 12000),
+    { kind: 'assistant_turn', role: 'assistant', ts: 25000, text: '已完成修改并验证通过 passed' },
+  ])
+  const r9a = resolveEpisodeRepositories({ ...parentMeta, changedFiles: eps9a[0].allChangedFiles })
+  const r9b = resolveEpisodeRepositories({ ...parentMeta, changedFiles: eps9b[0].allChangedFiles })
+  assert.equal(r9a.primaryRepository, 'https://git.corp.example/fin/vcc-talos')
+  assert.equal(r9b.primaryRepository, 'https://git.corp.example/fin/vcc-talos')
+})
+
+test('Rework A partial toggle pauses outbound send when Server config does not advertise supports_harvest_preferences', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'r2-old-srv-toggle-'))
+  try {
+    writeCodexSession(dir, 'rd.jsonl', {
+      id: 'sess-rd-t',
+      cwd: '/work/vcc-talos',
+      git: { repository_url: 'https://git.corp.example/fin/vcc-talos.git' },
+    }, [
+      ['user', '排查 YFGDZZ-5650 线下还款 acsdb.acs_plan 未更新问题。'],
+      ['assistant', '根因已定位在 acsdb.acs_trans 入账状态 Failed，回归验证通过 passed。'],
+    ])
+    const { res, posted } = await runIsolatedHarvest(dir, {
+      env: { CAP_HARVEST_PERSONAL_MEMORY: '1', CAP_HARVEST_TEAM_UPLOAD: '0' },
+    })
+    assert.equal(posted.length, 0, 'MUST pause sending to an older Server that lacks supports_harvest_preferences')
+    assert.ok(res.pausedToggleUnsupportedByServer >= 1)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
