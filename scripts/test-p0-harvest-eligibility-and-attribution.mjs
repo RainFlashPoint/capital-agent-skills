@@ -572,8 +572,8 @@ test('Rework R3 #1: generic consumer words ("同步手机账户家庭相册") ar
   assert.match(joined, /log-patrol\.mjs/)
 })
 
-test('Rework R3 #2: cross-poll private reply (Poll 1 private user -> Poll 2 private assistant) NEVER leaks into prior R&D episode', async () => {
-  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'cap-r3-cross-poll-'))
+test('Rework R3 #2 (4-poll real execution): cross-poll private reply never leaks AND polls 3-4 recover normal R&D harvesting', async () => {
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'cap-r4-4poll-'))
   try {
     const repoDir = path.join(tmpRoot, 'capital-agent-server')
     mkdirSync(repoDir, { recursive: true })
@@ -581,60 +581,87 @@ test('Rework R3 #2: cross-poll private reply (Poll 1 private user -> Poll 2 priv
 
     const sessDir = join(tmpRoot, '.codex', 'sessions', '2027', '01', '01')
     mkdirSync(sessDir, { recursive: true })
-    const sessionFile = join(sessDir, 'codex-cross-poll.jsonl')
-    const outboxFile = join(tmpRoot, 'outbox.jsonl')
-    const stateFile = join(tmpRoot, 'state.json')
-    const v2StateFile = join(tmpRoot, 'state-v2.json')
+    const sessionFile = join(sessDir, 'codex-4poll.jsonl')
 
-    const poll1Lines = [
-      JSON.stringify({ type: 'session_meta', payload: { id: 'sess-cross-poll', cwd: repoDir, git: { repository_url: 'https://git.corp.example/fin/capital-agent-server.git' } } }),
+    const lines = [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'sess-4poll', cwd: repoDir, git: { repository_url: 'https://git.corp.example/fin/capital-agent-server.git' } } }),
       JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T10:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '排查 src/services/log-patrol.mjs 巡查超时根因并修复分页边界，运行 node --test 确认通过。' }] } }),
-      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T10:01:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已定位 src/services/log-patrol.mjs 分页偏移死循环并修复，node --test 全量通过。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T10:01:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已定位 src/services/log-patrol.mjs 分页偏移死循环并修复，node --test 70 passed, 0 failed。' }] } }),
       JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T10:02:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '另外帮我给妹妹写封生日贺信，提一句小时候一起去海边玩。' }] } }),
     ]
-    writeFileSync(sessionFile, poll1Lines.join('\n') + '\n', 'utf8')
+    writeFileSync(sessionFile, lines.join('\n') + '\n', 'utf8')
 
-    const sentBodies = []
+    const sentPayloads = []
     const mockFetch = async (url, init) => {
       if (String(url).includes('/harvester/config')) {
         return {
           ok: true,
           status: 200,
           json: async () => ({
-            allowed_hosts: ['git.corp.example'],
-            allowed_repo_paths: ['git.corp.example/fin/capital-agent-server'],
-            supports_harvest_preferences: true,
+            data: {
+              allowed_hosts: ['git.corp.example'],
+              allowed_repo_paths: ['git.corp.example/fin/capital-agent-server'],
+              supports_harvest_preferences: true,
+            },
           }),
         }
       }
-      sentBodies.push(String(init?.body || ''))
-      return { ok: true, status: 200, json: async () => ({ ok: true, status: 'recorded', doc_id: 'kn_r3_1' }) }
+      if (String(url).includes('/distill-and-record')) {
+        sentPayloads.push(JSON.parse(String(init?.body || '{}')))
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, data: { status: 'recorded', doc_id: `kn_r4_${sentPayloads.length}` } }) }
     }
 
     const commonOpts = {
       homeDir: tmpRoot,
       serverUrl: 'http://127.0.0.1:9999',
-      apiKey: 'test-key',
-      stateFile,
-      v2StateFile,
-      outboxFile,
+      userKey: 'u_real_test_key',
       debounceActiveMs: 0,
       fetchImpl: mockFetch,
     }
 
-    await runHarvesterOnce(commonOpts)
+    // Poll 1: R&D + private user -> MUST NOT be skipped; sends 1 R&D, 0 private text
+    const r1 = await runHarvesterOnce(commonOpts)
+    assert.notEqual(r1.skipped, true, 'Poll 1 MUST actually execute (not client_not_configured)')
+    assert.equal(sentPayloads.length, 1, 'Poll 1 MUST send the R&D episode')
+    assert.doesNotMatch(JSON.stringify(sentPayloads), /生日贺信|妹妹|海边/)
 
-    // Poll 2: delayed AI reply to the private birthday letter arrives!
-    const poll2Line = JSON.stringify({
+    // Poll 2: delayed private AI reply -> MUST send 0 additional items & 0 private text
+    lines.push(JSON.stringify({
       type: 'response_item',
       timestamp: '2027-01-01T10:03:00Z',
       payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '亲爱的妹妹，祝你生日快乐！还记得小时候我们一起去海边捡贝壳玩沙子的开心时光。' }] },
-    })
-    writeFileSync(sessionFile, poll1Lines.join('\n') + '\n' + poll2Line + '\n', 'utf8')
-    await runHarvesterOnce(commonOpts)
+    }))
+    writeFileSync(sessionFile, lines.join('\n') + '\n', 'utf8')
+    const r2 = await runHarvesterOnce(commonOpts)
+    assert.notEqual(r2.skipped, true)
+    assert.equal(sentPayloads.length, 1, 'Poll 2 delayed private reply MUST NOT send anything')
+    assert.doesNotMatch(JSON.stringify(sentPayloads), /生日快乐|海边捡贝壳|妹妹/)
 
-    const allSent = sentBodies.join('\n')
-    assert.doesNotMatch(allSent, /生日快乐|海边捡贝壳|妹妹/, 'delayed private assistant reply MUST NEVER leak across polls')
+    // Poll 3: return to R&D (bind-card protocol import) -> MUST recover and send 1 new R&D episode!
+    lines.push(
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T10:40:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '继续排查 src/services/bind-card-import.mjs 绑卡协议导入失败与重复协议校验问题。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T10:41:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/bind-card-import.mjs 重复协议导入幂等校验，执行 node --test 35 passed, 0 failed。' }] } }),
+    )
+    writeFileSync(sessionFile, lines.join('\n') + '\n', 'utf8')
+    const r3 = await runHarvesterOnce(commonOpts)
+    assert.notEqual(r3.skipped, true)
+    assert.equal(sentPayloads.length, 2, 'Poll 3 MUST recover normal R&D harvesting after private topic!')
+    assert.match(JSON.stringify(sentPayloads[1]), /bind-card-import\.mjs/)
+
+    // Poll 4: repayment ticket + human correction -> MUST recover and preserve L0_unverified!
+    lines.push(
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T11:20:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '排查 YFGDZZ-5650 线下还款入账对账脚本 src/services/repay-reconcile.mjs 状态误判问题。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T11:21:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/repay-reconcile.mjs，线上验证通过，问题已解决。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T11:22:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '你搞错了，生产没有通过，先不要发。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T11:23:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '收到，撤回上线结论，继续核查生产日志。' }] } }),
+    )
+    writeFileSync(sessionFile, lines.join('\n') + '\n', 'utf8')
+    const r4 = await runHarvesterOnce(commonOpts)
+    assert.notEqual(r4.skipped, true)
+    assert.equal(sentPayloads.length, 3, 'Poll 4 MUST harvest repayment R&D episode with human correction!')
+    assert.equal(sentPayloads[2].verification_level, 'L0_unverified')
+    assert.doesNotMatch(JSON.stringify(sentPayloads), /生日快乐|海边捡贝壳|妹妹/)
   } finally {
     rmSync(tmpRoot, { recursive: true, force: true })
   }
@@ -736,8 +763,8 @@ test('Rework R3 #5: single apply_patch touching 8+9 files across 2 repos is stri
   }
 })
 
-test('Rework R3 #6: conversations during both-toggles-off are NEVER enqueued or retroactively uploaded when re-enabled', async () => {
-  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'cap-r3-both-off-'))
+test('Rework R3 #6 (real execution): both-off short file (<1KiB), 503 offline, forceRescan NEVER retroactively upload, while later R&D IS uploaded', async () => {
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'cap-r4-both-off-'))
   try {
     const repoDir = path.join(tmpRoot, 'capital-agent-server')
     mkdirSync(repoDir, { recursive: true })
@@ -745,67 +772,208 @@ test('Rework R3 #6: conversations during both-toggles-off are NEVER enqueued or 
 
     const sessDir = join(tmpRoot, '.codex', 'sessions', '2027', '01', '01')
     mkdirSync(sessDir, { recursive: true })
-    const sessionFile = join(sessDir, 'codex-off.jsonl')
-    const outboxFile = join(tmpRoot, 'outbox.jsonl')
-    const stateFile = join(tmpRoot, 'state.json')
-    const v2StateFile = join(tmpRoot, 'state-v2.json')
+    const sessionFile = join(sessDir, 'codex-off-short.jsonl')
 
+    // Deliberately < 1024 bytes initially!
     const lines = [
-      JSON.stringify({ type: 'session_meta', payload: { id: 'sess-off', cwd: repoDir, git: { repository_url: 'https://git.corp.example/fin/capital-agent-server.git' } } }),
-      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T10:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '排查 src/services/log-patrol.mjs 巡查超时根因并修复分页边界，运行 node --test 确认通过。' }] } }),
-      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T10:01:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/log-patrol.mjs 分页边界，测试通过。' }] } }),
+      JSON.stringify({ type: 'session_meta', payload: { id: 'sess-off-short', cwd: repoDir, git: { repository_url: 'https://git.corp.example/fin/capital-agent-server.git' } } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T10:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'DISABLED_PERIOD_SECRET_MARKER: 排查 src/services/log-patrol.mjs 巡查超时并修复。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T10:01:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/log-patrol.mjs，node --test 通过。' }] } }),
     ]
     writeFileSync(sessionFile, lines.join('\n') + '\n', 'utf8')
+    assert.ok(Buffer.byteLength(lines.join('\n') + '\n') < 1024, 'fixture must start < 1 KiB')
 
-    const sentBodies = []
+    let failWhitelist503 = true
+    const sentPayloads = []
+    const mockFetch = async (url, init) => {
+      if (String(url).includes('/harvester/config')) {
+        if (failWhitelist503) return { ok: false, status: 503, json: async () => ({}) }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: {
+              allowed_hosts: ['git.corp.example'],
+              allowed_repo_paths: ['git.corp.example/fin/capital-agent-server'],
+              supports_harvest_preferences: true,
+            },
+          }),
+        }
+      }
+      if (String(url).includes('/distill-and-record')) {
+        sentPayloads.push(JSON.parse(String(init?.body || '{}')))
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, data: { status: 'recorded', doc_id: `kn_retro_${sentPayloads.length}` } }) }
+    }
+
+    const prevP = process.env.CAP_HARVEST_PERSONAL_MEMORY
+    const prevT = process.env.CAP_HARVEST_TEAM_UPLOAD
+    try {
+      // Pass 1: BOTH toggles OFF + server returns 503 -> local disabledFloor MUST still persist!
+      process.env.CAP_HARVEST_PERSONAL_MEMORY = '0'
+      process.env.CAP_HARVEST_TEAM_UPLOAD = '0'
+      const r1 = await runHarvesterOnce({
+        homeDir: tmpRoot,
+        serverUrl: 'http://127.0.0.1:9999',
+        userKey: 'u_real_test_key',
+        debounceActiveMs: 0,
+        fetchImpl: mockFetch,
+      })
+      assert.notEqual(r1.skipped, true)
+      assert.equal(r1.ok, true, 'both-off local floor persistence MUST succeed even when Server is 503')
+      assert.equal(sentPayloads.length, 0)
+
+      // Pass 2: Re-enable BOTH toggles + forceRescan=true -> disabled-period content MUST NOT upload!
+      failWhitelist503 = false
+      process.env.CAP_HARVEST_PERSONAL_MEMORY = '1'
+      process.env.CAP_HARVEST_TEAM_UPLOAD = '1'
+      const r2 = await runHarvesterOnce({
+        homeDir: tmpRoot,
+        serverUrl: 'http://127.0.0.1:9999',
+        userKey: 'u_real_test_key',
+        forceRescan: true,
+        debounceActiveMs: 0,
+        fetchImpl: mockFetch,
+      })
+      assert.notEqual(r2.skipped, true)
+      assert.equal(sentPayloads.length, 0, 'forceRescan MUST NOT cross disabledFloor to retroactively upload')
+
+      // Pass 3: Append new R&D work (growing file > 1 KiB) -> ONLY new R&D work uploads, ZERO disabled text!
+      lines.push(
+        JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T11:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'ENABLED_PERIOD_NEW_RD: 排查 src/services/quota-recover.mjs 额度恢复重复调用幂等校验并补充单测。' }] } }),
+        JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T11:01:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/quota-recover.mjs bizNo 幂等去重，node --test 验证通过。' }] } }),
+      )
+      writeFileSync(sessionFile, lines.join('\n') + '\n', 'utf8')
+      const r3 = await runHarvesterOnce({
+        homeDir: tmpRoot,
+        serverUrl: 'http://127.0.0.1:9999',
+        userKey: 'u_real_test_key',
+        debounceActiveMs: 0,
+        fetchImpl: mockFetch,
+      })
+      assert.notEqual(r3.skipped, true)
+      assert.equal(sentPayloads.length, 1, 'new R&D work after re-enabling MUST be harvested')
+      const bodyStr = JSON.stringify(sentPayloads[0])
+      assert.match(bodyStr, /quota-recover\.mjs/)
+      assert.doesNotMatch(bodyStr, /DISABLED_PERIOD_SECRET_MARKER/, 'disabled-period text MUST NEVER leak after short-file growth')
+    } finally {
+      if (prevP === undefined) delete process.env.CAP_HARVEST_PERSONAL_MEMORY
+      else process.env.CAP_HARVEST_PERSONAL_MEMORY = prevP
+      if (prevT === undefined) delete process.env.CAP_HARVEST_TEAM_UPLOAD
+      else process.env.CAP_HARVEST_TEAM_UPLOAD = prevT
+    }
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+test('Rework R4 #1 & #2 & #3: private correction ("你搞错了，我妈妈的寿宴..."), single-turn mixed pivot, and legacy mixed Outbox are ALL blocked without blacklists', () => {
+  // 1) Private correction after R&D
+  const ep1 = {
+    turns: [
+      { role: 'user', text: '排查 src/services/log-patrol.mjs 巡查超时根因，定位高流量分段分页 offset 死循环并修复边界校验，运行 node --test 确认全量通过。' },
+      { role: 'assistant', text: '已定位 src/services/log-patrol.mjs 分页偏移死循环并修复，补充单元测试，node --test 70 passed, 0 failed。' },
+      { role: 'user', text: '你搞错了，我妈妈的寿宴是在周三晚上七点，重新帮我写邀请函。' },
+      { role: 'assistant', text: '好的，已改为周三晚上七点并重新起草寿宴邀请函。' },
+    ],
+    changedFiles: ['src/services/log-patrol.mjs'],
+    allChangedFiles: ['src/services/log-patrol.mjs'],
+  }
+  const seg1 = segmentEpisodeByTopic(ep1)
+  assert.equal(seg1.segments.length, 1)
+  assert.equal(seg1.droppedSegments.length, 1)
+  const fmt1 = scoreAndFormatEpisode(seg1.segments[0], {
+    sourceRepo: 'git.corp.example/fin/capital-agent-server',
+    primaryRepo: 'git.corp.example/fin/capital-agent-server',
+    repoRes: { allowed: true, modifiedRepositories: ['git.corp.example/fin/capital-agent-server'] },
+  })
+  assert.ok(fmt1)
+  assert.doesNotMatch(JSON.stringify(fmt1), /寿宴|邀请函|妈妈/)
+
+  // 2) Single-turn mixed topic (R&D + family party invite in ONE user message)
+  const ep2 = {
+    turns: [
+      { role: 'user', text: '先排查 src/services/log-patrol.mjs 超时根因，另外帮我写家庭聚会邀请函发给亲戚们。' },
+      { role: 'assistant', text: '已排查 log-patrol.mjs 超时问题，同时为您起草了家庭聚会邀请函。' },
+    ],
+    changedFiles: ['src/services/log-patrol.mjs'],
+    allChangedFiles: ['src/services/log-patrol.mjs'],
+  }
+  const seg2 = segmentEpisodeByTopic(ep2)
+  assert.equal(seg2.segments.length, 0, 'inseparable single-turn mixed R&D+personal message MUST stay local')
+  assert.equal(seg2.droppedSegments.length, 1)
+})
+
+test('Rework R4 #4: Outbox authorization intersection prevents privilege expansion when re-enabling previously disabled side', async () => {
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'cap-r4-intersect-'))
+  try {
+    const repoDir = path.join(tmpRoot, 'capital-agent-server')
+    mkdirSync(repoDir, { recursive: true })
+    execSync('git init && git remote add origin https://git.corp.example/fin/capital-agent-server.git', { cwd: repoDir, stdio: 'ignore' })
+
+    const sessDir = join(tmpRoot, '.codex', 'sessions', '2027', '01', '01')
+    mkdirSync(sessDir, { recursive: true })
+    writeFileSync(join(sessDir, 'codex-intersect.jsonl'), [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'sess-intersect', cwd: repoDir, git: { repository_url: 'https://git.corp.example/fin/capital-agent-server.git' } } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T10:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '排查 src/services/log-patrol.mjs 巡查超时根因并修复分页边界，运行 node --test 确认通过。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T10:01:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/log-patrol.mjs 分页边界，node --test 70 passed, 0 failed。' }] } }),
+    ].join('\n') + '\n', 'utf8')
+
+    let serverSupportsPrefs = false
+    const sentPayloads = []
     const mockFetch = async (url, init) => {
       if (String(url).includes('/harvester/config')) {
         return {
           ok: true,
           status: 200,
           json: async () => ({
-            allowed_hosts: ['git.corp.example'],
-            allowed_repo_paths: ['git.corp.example/fin/capital-agent-server'],
-            supports_harvest_preferences: true,
+            data: {
+              allowed_hosts: ['git.corp.example'],
+              allowed_repo_paths: ['git.corp.example/fin/capital-agent-server'],
+              supports_harvest_preferences: serverSupportsPrefs,
+            },
           }),
         }
       }
-      sentBodies.push(String(init?.body || ''))
-      return { ok: true, status: 200, json: async () => ({ ok: true, status: 'recorded', doc_id: 'kn_retro' }) }
+      if (String(url).includes('/distill-and-record')) {
+        sentPayloads.push(JSON.parse(String(init?.body || '{}')))
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, data: { status: 'recorded', doc_id: 'kn_intersect_1' } }) }
     }
 
     const prevP = process.env.CAP_HARVEST_PERSONAL_MEMORY
     const prevT = process.env.CAP_HARVEST_TEAM_UPLOAD
     try {
-      // Pass 1: BOTH toggles OFF -> must advance offset & enqueue 0 items
-      process.env.CAP_HARVEST_PERSONAL_MEMORY = '0'
+      // Pass 1: personal=1, team=0 on old Server -> enqueued with {personal:true, team:false}, paused!
+      process.env.CAP_HARVEST_PERSONAL_MEMORY = '1'
       process.env.CAP_HARVEST_TEAM_UPLOAD = '0'
-      await runHarvesterOnce({
+      const r1 = await runHarvesterOnce({
         homeDir: tmpRoot,
         serverUrl: 'http://127.0.0.1:9999',
-        apiKey: 'test-key',
-        stateFile,
-        v2StateFile,
-        outboxFile,
+        userKey: 'u_real_test_key',
         debounceActiveMs: 0,
         fetchImpl: mockFetch,
       })
-      assert.equal(sentBodies.length, 0)
+      assert.notEqual(r1.skipped, true)
+      assert.equal(sentPayloads.length, 0)
 
-      // Pass 2: Re-enable BOTH toggles -> disabled-period session MUST NOT be retroactively uploaded!
+      // Pass 2: Server upgraded + BOTH toggles enabled -> intersection MUST keep team_experience_enabled=false!
+      serverSupportsPrefs = true
       process.env.CAP_HARVEST_PERSONAL_MEMORY = '1'
       process.env.CAP_HARVEST_TEAM_UPLOAD = '1'
-      await runHarvesterOnce({
+      const r2 = await runHarvesterOnce({
         homeDir: tmpRoot,
         serverUrl: 'http://127.0.0.1:9999',
-        apiKey: 'test-key',
-        stateFile,
-        v2StateFile,
-        outboxFile,
+        userKey: 'u_real_test_key',
         debounceActiveMs: 0,
         fetchImpl: mockFetch,
       })
-      assert.equal(sentBodies.length, 0, 'disabled-period conversation MUST NOT be retroactively uploaded after re-enabling toggles')
+      assert.notEqual(r2.skipped, true)
+      assert.equal(sentPayloads.length, 1)
+      assert.deepEqual(sentPayloads[0].harvest_preferences, {
+        personal_memory_enabled: true,
+        team_experience_enabled: false,
+      }, 're-enabling team toggle MUST NOT expand permissions for historically personal-only queued item')
     } finally {
       if (prevP === undefined) delete process.env.CAP_HARVEST_PERSONAL_MEMORY
       else process.env.CAP_HARVEST_PERSONAL_MEMORY = prevP

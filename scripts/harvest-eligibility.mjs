@@ -33,12 +33,32 @@ const NON_RD_PERSONAL_OR_PRESENTATION_RE = /(?:年度述职|述职报告|述职\
 // Explicit short contextual follow-ups that legitimately continue an active R&D topic
 const SHORT_RD_CONTINUATION_RE = /^(?:继续|好的|可以|行|认可|同意|通过|没问题|上线|合并|发版|再看看|再试试|验证一下|跑一下|改一下|处理一下|修一下|不对[，,。!！\s]*(?:先别改|再看看|换个思路|不是这样|你漏了|重新看)?|先别改|先别动|这个不对|还有问题吗|没有别的问题了)[？?。!！\s]*$/i
 
-// Human correction / verification pushback continuing an active R&D cluster
-// (MUST stay attached to active R&D cluster so human corrections & L0_unverified downgrades are NEVER dropped!)
-const HUMAN_CORRECTION_OR_VERIFICATION_RE = /(?:你搞错了|搞错了|不对|错了|不是这样|不要发|先不要发|先别发|别发|先别改|先别动|别上线|暂停上线|生产(?:没有|没|未|不)|线上(?:没有|没|未|不)|验证(?:没有|没|未|不)|没有通过|没通过|未通过|回滚|不要关单|误关|漏查|漏了|重新查|不认可|不能直接)/i
+// Explicit verification / release negation continuing an active R&D cluster
+// (ALWAYS stays attached so "你搞错了，生产没有通过，先不要发" preserves humanCorrections & L0_unverified!)
+const EXPLICIT_VERIFICATION_NEGATION_RE = /(?:生产(?:没有|没|未|不)|线上(?:没有|没|未|不)|验证(?:没有|没|未|不)|(?:先)?不要发|先别发|别发|别上线|暂停上线|回滚|没通过|未通过|没有通过|不要关单|误关|漏查|先别改|先别动|不能直接)/i
 
-// New-topic pivot markers ("另外帮我...", "顺便帮我...")
-const TOPIC_PIVOT_RE = /(?:^|[，,。\s])(?:另外|顺便|换个话题|对了|帮我(?:给|写一封|写篇|安排|规划|推荐))/
+// Generic correction opener ("你搞错了...", "不对...") — ONLY attaches if short OR contains R&D signals/anchors!
+// (Prevents "你搞错了，我妈妈的寿宴是在周三晚上七点，重新帮我写邀请函" from attaching without any keyword blacklist!)
+const GENERIC_CORRECTION_OPENER_RE = /(?:你搞错了|搞错了|不对|错了|不是这样)/i
+
+// New-topic pivot markers ("另外帮我...", "顺便帮我...", "再帮我写...")
+const TOPIC_PIVOT_RE = /(?:^|[，,。；;!\s])(?:另外|顺便|换个话题|对了|还有一件事|(?:同时|再)?帮我(?:给|写一封|写份|写篇|写个|写|安排|规划|推荐))/
+
+// Split a single message on an explicit topic pivot to detect inseparable R&D + non-R&D mixing
+function hasInseparableMixedPivot(cleanText) {
+  const s = String(cleanText || '').trim()
+  if (s.length < 20) return false
+  const m = s.match(/(?:[，,。；;\n\s])(?:另外|顺便|换个话题|对了|还有一件事|(?:同时|再)?帮我(?:给|写一封|写份|写篇|写个|写|安排|规划|推荐))/)
+  if (!m || m.index === undefined || m.index < 6) return false
+  const before = s.slice(0, m.index).trim()
+  const after = s.slice(m.index).trim()
+  if (after.length < 10) return false
+  const beforeSig = countDistinctEngineeringSignals(before)
+  const afterSig = countDistinctEngineeringSignals(after)
+  const beforeHasRd = beforeSig.strongOps >= 1 || beforeSig.systemHits >= 1
+  const afterHasZeroRd = afterSig.strongOps === 0 && afterSig.systemHits === 0
+  return beforeHasRd && afterHasZeroRd
+}
 
 const GENERIC_TECH_ONLY_RE = /\b(?:GitHub|API|AI|ChatGPT|LLM|GPT|Python|JSON|HTTP|URL|App|PPT)\b/i
 
@@ -109,7 +129,7 @@ function classifyExchange(userRaw, assistantRaw, activeRdAnchors = null) {
     || (!TOPIC_PIVOT_RE.test(cleanUser) && combSig.strongOps >= 1 && (combSig.systemHits >= 1 || combSig.hasCodeFile))
   )
 
-  if (userPersonal && hasConcreteRd) {
+  if ((userPersonal && hasConcreteRd) || hasInseparableMixedPivot(cleanUser)) {
     return 'mixed_inseparable'
   }
   if (userPersonal || (combPersonal && !hasConcreteRd)) {
@@ -119,10 +139,22 @@ function classifyExchange(userRaw, assistantRaw, activeRdAnchors = null) {
     return 'rd'
   }
 
-  // Human correction / verification pushback ("你搞错了，生产没有通过，先不要发") MUST remain
-  // attached to an active R&D cluster so corrections & L0_unverified downgrades are NEVER dropped!
-  if (activeRdAnchors && activeRdAnchors.size > 0 && !TOPIC_PIVOT_RE.test(cleanUser) && HUMAN_CORRECTION_OR_VERIFICATION_RE.test(cleanUser)) {
+  // Explicit verification / release negation ("你搞错了，生产没有通过，先不要发") ALWAYS stays attached to active R&D!
+  if (activeRdAnchors && activeRdAnchors.size > 0 && !TOPIC_PIVOT_RE.test(cleanUser) && EXPLICIT_VERIFICATION_NEGATION_RE.test(cleanUser)) {
     return 'continuation'
+  }
+
+  // Generic correction opener ("你搞错了...") ONLY attaches if very short (<=14 chars) OR shares real R&D anchor tokens!
+  // Unrelated long personal corrections ("你搞错了，我妈妈的寿宴是在周三晚上七点，重新帮我写邀请函") have 0 R&D signals -> 'non_rd'!
+  if (activeRdAnchors && activeRdAnchors.size > 0 && GENERIC_CORRECTION_OPENER_RE.test(cleanUser)) {
+    if (cleanUser.length <= 14 && !TOPIC_PIVOT_RE.test(cleanUser)) {
+      return 'continuation'
+    }
+    const turnTokens = extractAnchorTokens(cleanUser)
+    for (const tok of turnTokens) {
+      if (tok !== '__active_rd__' && activeRdAnchors.has(tok)) return 'continuation'
+    }
+    return 'non_rd'
   }
 
   // Positive-association check: only attach a non-R&D-signaling turn if it is a genuine short
@@ -378,10 +410,28 @@ export function assessOutboxItemEligibility(item) {
     return { eligible: false, reason: 'empty_after_template_strip' }
   }
 
-  // Hard rule for legacy cached outbox items: if private/personal/presentation text is mixed in
-  // and cannot be reliably split at outbox stage, block outbound send!
+  // Hard rule for legacy cached outbox items: if private/personal/presentation text OR an inseparable
+  // non-R&D topic pivot is mixed in (even if the item also has a code filename!), block outbound send!
   if (NON_RD_PERSONAL_OR_PRESENTATION_RE.test(rawBody)) {
     return { eligible: false, reason: 'outbox_mixed_or_non_rd_personal_or_presentation' }
+  }
+  if (hasInseparableMixedPivot(strippedExcerpt)) {
+    return { eligible: false, reason: 'outbox_mixed_inseparable_topic' }
+  }
+  // Check individual excerpt lines/clauses for piggybacked non-R&D personal questions (e.g. legacy queued mixed item)
+  const rawExcerptLines = String(item.excerpt || '').split(/\n+/)
+  for (const line of rawExcerptLines) {
+    const cleanLine = stripInjectedAndTemplateNoise(line).replace(/^(?:\[(?:用户|AI|助手|研发纠偏)\]|(?:用户|AI|助手)\s*[:：])\s*/i, '').trim()
+    if (cleanLine.length < 12) continue
+    if (NON_RD_PERSONAL_OR_PRESENTATION_RE.test(cleanLine) || hasInseparableMixedPivot(cleanLine)) {
+      return { eligible: false, reason: 'outbox_mixed_inseparable_line' }
+    }
+    if (TOPIC_PIVOT_RE.test(cleanLine)) {
+      const lineSig = countDistinctEngineeringSignals(cleanLine)
+      if (lineSig.strongOps === 0 && lineSig.systemHits === 0) {
+        return { eligible: false, reason: 'outbox_mixed_non_rd_pivot_line' }
+      }
+    }
   }
 
   const hasStrongOp = (
