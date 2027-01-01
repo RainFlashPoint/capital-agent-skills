@@ -1,22 +1,22 @@
 {
   "schema": "cap-team-handoff/v1",
   "repository": "remote:github.com/RainFlashPoint/capital-agent-skills",
-  "branch": "fix/p0-governance-rework-r5",
-  "baseCommit": "ded2a19c29cb6321183a81e401e995e6d2914967",
-  "sourceCommit": "ba840dd604419e916c16444f3ce75b6747dcb824",
-  "sourceTree": "06c2eab542eef7538924828dccca4400aced6c76",
+  "branch": "fix/p0-governance-rework-r6",
+  "baseCommit": "cf93fbdaa29c5b84b46d1660714eca5ca928d21f",
+  "sourceCommit": "475ab720760955cb236e91b6c5925d68a079a55c",
+  "sourceTree": "790f2f8bcd601f9e204123c497c4964e4a0003ad",
   "changedFiles": [
     "scripts/cap-session-harvester.mjs",
     "scripts/harvest-eligibility.mjs",
     "scripts/harvester-stream-v2.mjs",
     "scripts/test-p0-harvest-eligibility-and-attribution.mjs"
   ],
-  "intent": "Round-5 final edge-case closure for knowledge harvest governance: block short private corrections and private 先别发 without blacklists, segment pending episodes on toggle-scope change with stricter-wins Outbox merge and unproven-legacy quarantine, and enforce logical session-level disabled floors across .jsonl -> .jsonl.zst compression/archival and forceRescan.",
-  "decisions": "Require positive R&D signals/anchors or explicit engineering negation in isRdLinkedCorrection; verify individual humanCorrections in assessOutboxItemEligibility using non-correction excerpt anchors; clear pendingEpisode on toggle-signature change, persist episodeScopeAuthz and intersect on duplicate Outbox entries, quarantine unproven legacy Outbox items lacking enqueuedPreferences; persist disabledSessions and disabledZstIdentities in loadV2State and filter archived .jsonl.zst events against disabledUntilMs.",
-  "nextActions": "Verify 100% green CI across all 7 checks and merge to main; keep 157 frozen until independent review passes.",
-  "verification": "Local node --test 65 passed, 0 failed across P0-1/P0-2/R3/R4/R5 real end-to-end execution including zstd archive test.",
+  "intent": "Round-6 final Skills-only closure: require engineering/release subject in EXPLICIT_VERIFICATION_NEGATION_RE (blocks private driving-test 没通过 without blacklists), persist logical sessionAuthzTimeline per sessionId and partition events BEFORE aggregation so forceRescan and .jsonl.zst archives never merge/widen historical segments, and fix streaming session_meta (>8KB/zst) + numeric ms timestamp parsing.",
+  "decisions": "Pair verification negation with explicit R&D/release subjects or pure short stop-commands; import spawnSync and support up to 512KB/native zstd headers plus streamParseSessionDelta in bothTogglesDisabled; add parseEventTsMs handling 13-digit numeric ms; partition delta events by sessionAuthzTimeline before aggregateEventsIncremental.",
+  "nextActions": "Verify 100% green CI across all 7 checks and merge to main; Server remains untouched and 157 stays frozen until independent review passes.",
+  "verification": "Local node --test 68 passed, 0 failed across P0-1/P0-2/R3/R4/R5/R6 real end-to-end execution including 12KB session_meta and mixed .jsonl.zst tests.",
   "invalidatesOn": "Any subsequent edit to scripts/harvest-eligibility.mjs, scripts/harvester-stream-v2.mjs, or scripts/cap-session-harvester.mjs.",
   "verificationStatus": "pending-verification",
   "nonTransferable": "Task / Session / authorization / Gate / Delivery / Outbox / PASS",
-  "summarySha256": "6a1282770466d5b8bd38026d7acaf0817734d854259f4f623e667161e6775897"
+  "summarySha256": "913e289ed66284b5fc0764966b6a99c32ecff1d2429e082569183a9a8c5c1684"
 }

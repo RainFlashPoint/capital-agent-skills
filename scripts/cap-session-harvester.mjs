@@ -39,7 +39,10 @@ import {
   isUserTurnEvent,
   loadPendingOutboxEpisodes,
   loadV2State,
+  parseEventTsMs,
+  partitionEventsBySessionAuthz,
   readSessionHeaderMetaOnly,
+  recordSessionAuthzRange,
   resolveEpisodeRepositories,
   sanitizeEpisodePayload,
   saveV2StateAtomic,
@@ -702,6 +705,7 @@ export async function runHarvesterOnce({
   if (!v2State.disabledSessions || typeof v2State.disabledSessions !== 'object') v2State.disabledSessions = {}
   if (!v2State.disabledZstIdentities || typeof v2State.disabledZstIdentities !== 'object') v2State.disabledZstIdentities = {}
   if (!v2State.episodeScopeAuthz || typeof v2State.episodeScopeAuthz !== 'object') v2State.episodeScopeAuthz = {}
+  if (!v2State.sessionAuthzTimeline || typeof v2State.sessionAuthzTimeline !== 'object') v2State.sessionAuthzTimeline = {}
   const minMtimeMs = Date.now() - Math.max(1, lookbackDays) * 86_400_000
 
   const sources = [
@@ -724,9 +728,27 @@ export async function runHarvesterOnce({
       }
       const isZstOff = String(src.path || '').toLowerCase().endsWith('.jsonl.zst')
       const prevOff = v2State.sessions[idInfoOff.identity] || null
-      const headerMeta = prevOff?.meta?.cwd && prevOff?.meta?.sessionId
-        ? prevOff.meta
-        : (readSessionHeaderMetaOnly(src.path, src.kind) || prevOff?.meta || null)
+      // Use streaming parser to extract exact sessionId, non-content meta, and maxEventTsMs
+      // even for >8KB session_meta lines and compressed .jsonl.zst archives (zero body text stored!).
+      let headerMeta = prevOff?.meta || null
+      let maxEventTsMs = 0
+      try {
+        const offDelta = await streamParseSessionDelta({
+          filePath: src.path,
+          kind: src.kind,
+          startOffset: 0,
+          existingMeta: prevOff?.meta || null,
+        })
+        if (offDelta?.meta && (offDelta.meta.sessionId || offDelta.meta.cwd || offDelta.meta.repoUrl)) {
+          headerMeta = offDelta.meta
+        }
+        for (const ev of (offDelta?.events || [])) {
+          const ts = parseEventTsMs(ev)
+          if (Number.isFinite(ts) && ts > maxEventTsMs) maxEventTsMs = ts
+        }
+      } catch {
+        headerMeta = headerMeta || readSessionHeaderMetaOnly(src.path, src.kind)
+      }
       const prevFloor = Math.max(
         Number(v2State.disabledFloors[idInfoOff.identity] || 0),
         Number(v2State.disabledFloorsByPath[src.path] || 0),
@@ -741,11 +763,19 @@ export async function runHarvesterOnce({
       const sid = String(headerMeta?.sessionId || '').trim()
       if (sid) {
         const prevSessFloor = v2State.disabledSessions[sid] || {}
+        const boundaryMs = maxEventTsMs > 0
+          ? Math.max(Number(prevSessFloor.disabledUntilMs || 0), maxEventTsMs)
+          : Math.max(Number(prevSessFloor.disabledUntilMs || 0), Number(idInfoOff.mtimeMs || 0))
         v2State.disabledSessions[sid] = {
-          disabledUntilMs: Math.max(Number(prevSessFloor.disabledUntilMs || 0), Number(idInfoOff.mtimeMs || 0), Date.now()),
+          disabledUntilMs: boundaryMs,
           disabledFileSize: Math.max(Number(prevSessFloor.disabledFileSize || 0), Number(idInfoOff.size || 0)),
           updatedAt: Date.now(),
         }
+        recordSessionAuthzRange(v2State.sessionAuthzTimeline, sid, {
+          untilEventTsMs: boundaryMs,
+          personal: false,
+          team: false,
+        })
       }
       v2State.sessions[idInfoOff.identity] = {
         filePath: src.path,
@@ -986,20 +1016,13 @@ export async function runHarvesterOnce({
       // If the previous incremental pass ended on a non-R&D / private user turn, drop all leading
       // non-user events (e.g. delayed AI reply to that private question) until a new user turn arrives!
       let filteredDeltaEvents = delta.events
-      // Logical session-level disabled floor: blocks archived/compressed .jsonl.zst copies of sessions
-      // that were previously scanned while both toggles were off (even after rename/compression/forceRescan)!
-      const deltaSid = String(delta.meta?.sessionId || '').trim()
-      const sessDisabledRec = deltaSid ? v2State.disabledSessions?.[deltaSid] : null
-      if (sessDisabledRec && Array.isArray(filteredDeltaEvents) && filteredDeltaEvents.length > 0) {
-        const floorMs = Number(sessDisabledRec.disabledUntilMs || 0)
-        if (isZstSrc) {
-          // For compressed archives, filter out every event at or before disabledUntilMs (and untimed events)
-          filteredDeltaEvents = filteredDeltaEvents.filter(ev => {
-            const ts = Date.parse(String(ev?.ts || ev?.timestamp || ''))
-            return Number.isFinite(ts) && ts > floorMs
-          })
-        }
+      const deltaSid = String(delta.meta?.sessionId || curMeta?.sessionId || '').trim()
+      let batchMaxEventTsMs = 0
+      for (const ev of (Array.isArray(filteredDeltaEvents) ? filteredDeltaEvents : [])) {
+        const ts = parseEventTsMs(ev)
+        if (Number.isFinite(ts) && ts > batchMaxEventTsMs) batchMaxEventTsMs = ts
       }
+
       if (curLastTurnTopicState === 'non_rd' && Array.isArray(filteredDeltaEvents) && filteredDeltaEvents.length > 0) {
         const nextUserIdx = filteredDeltaEvents.findIndex(isUserTurnEvent)
         if (nextUserIdx === -1) {
@@ -1010,34 +1033,78 @@ export async function runHarvesterOnce({
         }
       }
 
+      // Partition events by historical session authorization timeline BEFORE episode aggregation!
+      // Ensures disabled-period events are dropped (including in .jsonl.zst archives), AND stage-1 / stage-2
+      // segments under different toggles NEVER merge into one episode on forceRescan or .jsonl.zst replay!
+      const timelineForSession = deltaSid ? v2State.sessionAuthzTimeline?.[deltaSid] : null
+      const authzSlices = partitionEventsBySessionAuthz(
+        filteredDeltaEvents,
+        timelineForSession,
+        { personal: personalMemoryEnabled, team: teamExperienceEnabled },
+      )
+
       const isIntermediateBatch = Boolean(!delta.eofReached && delta.stats?.batchPaused)
-      const agg = aggregateEventsIncremental(filteredDeltaEvents, {
-        initialCwd: delta.meta.currentCwd || delta.meta.cwd,
-        initialPendingEpisode: curPendingEpisode,
-        isIntermediateBatch,
-      })
-      const rawEpisodes = [...agg.episodes]
+      const rawEpisodes = []
       let lastRawEpLabel = ''
-      let nextPendingEpisode = agg.pendingEpisode
+      let nextPendingEpisode = authzSlices.length === 0 ? curPendingEpisode : null
       let pendingSwitchedToNonRd = false
-      // CRITICAL: if pendingEpisode ended on a non_rd / mixed_inseparable turn, flush any completed
-      // preceding R&D segments into rawEpisodes NOW, then clear pendingEpisode and mark non_rd so
-      // a delayed private assistant reply in the next poll can NEVER attach to the prior R&D episode!
-      if (agg.pendingEpisode && Array.isArray(agg.pendingEpisode.turns) && agg.pendingEpisode.turns.length >= 1) {
-        const pendingSeg = segmentEpisodeByTopic(agg.pendingEpisode)
-        if (pendingSeg.lastExchangeLabel === 'non_rd' || pendingSeg.lastExchangeLabel === 'mixed_inseparable') {
-          pendingSwitchedToNonRd = true
-          for (const seg of pendingSeg.segments) {
-            const hasU = seg.turns?.some(t => t.role === 'user')
-            const hasA = seg.turns?.some(t => t.role === 'assistant')
-            if (hasU && hasA) rawEpisodes.push(seg)
-          }
-          nextPendingEpisode = null
-        } else if (pendingSeg.segments.length > 0) {
-          nextPendingEpisode = pendingSeg.segments[pendingSeg.segments.length - 1]
-        } else {
-          nextPendingEpisode = null
+
+      for (let sIdx = 0; sIdx < authzSlices.length; sIdx += 1) {
+        const slice = authzSlices[sIdx]
+        const canReusePending = sIdx === 0 && authzSlices.length === 1
+          && slice.authz.personal_memory_enabled === personalMemoryEnabled
+          && slice.authz.team_experience_enabled === teamExperienceEnabled
+        const agg = aggregateEventsIncremental(slice.events, {
+          initialCwd: delta.meta.currentCwd || delta.meta.cwd,
+          initialPendingEpisode: canReusePending ? curPendingEpisode : null,
+          isIntermediateBatch: isIntermediateBatch && sIdx === authzSlices.length - 1,
+        })
+        for (const ep of agg.episodes) {
+          ep.__sliceAuthz = slice.authz
+          rawEpisodes.push(ep)
         }
+        if (agg.pendingEpisode && Array.isArray(agg.pendingEpisode.turns) && agg.pendingEpisode.turns.length >= 1) {
+          const pendingSeg = segmentEpisodeByTopic(agg.pendingEpisode)
+          if (pendingSeg.lastExchangeLabel === 'non_rd' || pendingSeg.lastExchangeLabel === 'mixed_inseparable') {
+            if (sIdx === authzSlices.length - 1) pendingSwitchedToNonRd = true
+            for (const seg of pendingSeg.segments) {
+              const hasU = seg.turns?.some(t => t.role === 'user')
+              const hasA = seg.turns?.some(t => t.role === 'assistant')
+              if (hasU && hasA) {
+                seg.__sliceAuthz = slice.authz
+                rawEpisodes.push(seg)
+              }
+            }
+            if (sIdx === authzSlices.length - 1) nextPendingEpisode = null
+          } else if (pendingSeg.segments.length > 0) {
+            if (sIdx < authzSlices.length - 1) {
+              // Historical slice followed by a newer-authz slice: flush completed R&D segment under its OWN authz!
+              for (const seg of pendingSeg.segments) {
+                const hasU = seg.turns?.some(t => t.role === 'user')
+                const hasA = seg.turns?.some(t => t.role === 'assistant')
+                if (hasU && hasA) {
+                  seg.__sliceAuthz = slice.authz
+                  rawEpisodes.push(seg)
+                }
+              }
+            } else {
+              nextPendingEpisode = pendingSeg.segments[pendingSeg.segments.length - 1]
+            }
+          } else if (sIdx === authzSlices.length - 1) {
+            nextPendingEpisode = null
+          }
+        } else if (sIdx === authzSlices.length - 1) {
+          nextPendingEpisode = agg.pendingEpisode
+        }
+      }
+
+      // Record this pass's authorization boundary in the logical session timeline (only advances forward!)
+      if (deltaSid && batchMaxEventTsMs > 0) {
+        recordSessionAuthzRange(v2State.sessionAuthzTimeline, deltaSid, {
+          untilEventTsMs: batchMaxEventTsMs,
+          personal: personalMemoryEnabled,
+          team: teamExperienceEnabled,
+        })
       }
       const cwdGit = !isBareProtectedMacDir(delta.meta.cwd, homeDir)
         ? inspectGitRepo(delta.meta.cwd, gitCache)
@@ -1123,11 +1190,20 @@ export async function runHarvesterOnce({
             || ''
           )
           const stableSessionId = String(ep.sessionId || delta.meta?.sessionId || '').trim().slice(0, 120)
-          // Intersect with any previously recorded authorization for this episodeHash (prevents forceRescan widening!)
+          // Intersect slice-level authz, previously recorded hash authz, AND current toggle!
+          const sliceAuthz = rawEp.__sliceAuthz || ep.__sliceAuthz || null
           const prevHashAuthz = v2State.episodeScopeAuthz?.[formatted.episodeHash] || null
           const boundEnqueuedPrefs = {
-            personal_memory_enabled: prevHashAuthz ? (prevHashAuthz.personal_memory_enabled === true && personalMemoryEnabled) : personalMemoryEnabled,
-            team_experience_enabled: prevHashAuthz ? (prevHashAuthz.team_experience_enabled === true && teamExperienceEnabled) : teamExperienceEnabled,
+            personal_memory_enabled: Boolean(
+              (sliceAuthz ? sliceAuthz.personal_memory_enabled : true)
+              && (prevHashAuthz ? prevHashAuthz.personal_memory_enabled : true)
+              && personalMemoryEnabled,
+            ),
+            team_experience_enabled: Boolean(
+              (sliceAuthz ? sliceAuthz.team_experience_enabled : true)
+              && (prevHashAuthz ? prevHashAuthz.team_experience_enabled : true)
+              && teamExperienceEnabled,
+            ),
           }
           v2State.episodeScopeAuthz[formatted.episodeHash] = boundEnqueuedPrefs
           appendOutboxEpisode(outboxFile, sanitizeEpisodePayload({

@@ -33,11 +33,11 @@ const NON_RD_PERSONAL_OR_PRESENTATION_RE = /(?:年度述职|述职报告|述职\
 // Explicit short contextual follow-ups that legitimately continue an active R&D topic
 const SHORT_RD_CONTINUATION_RE = /^(?:继续|好的|可以|行|认可|同意|通过|没问题|上线|合并|发版|再看看|再试试|验证一下|跑一下|改一下|处理一下|修一下|不对[，,。!！\s]*(?:先别改|再看看|换个思路|不是这样|你漏了|重新看)?|先别改|先别动|这个不对|还有问题吗|没有别的问题了)[？?。!！\s]*$/i
 
-// Explicit engineering / release verification negation continuing an active R&D cluster
-// (ALWAYS stays attached so "你搞错了，生产没有通过，先不要发" preserves humanCorrections & L0_unverified,
-// while unrelated sentences containing "先别发" like "妈妈的寿宴邀请先别发..." are NOT falsely attached!)
-const EXPLICIT_VERIFICATION_NEGATION_RE = /(?:生产(?:没有|没|未|不)|线上(?:没有|没|未|不)|验证(?:没有|没|未|不)|没通过|未通过|没有通过|别上线|暂停上线|回滚|不要关单|误关|漏查|不能直接(?:上线|发版|合入|关闭|关单))/i
-const PURE_STOP_COMMAND_RE = /^(?:(?:你搞错了|搞错了|不对|错了)[，,。\s]*)?(?:先)?(?:别发|不要发|先不要发|别改|先别改|先别动|暂停|再看看|重新查|换个思路)[，,。!！\s]*$/i
+// Explicit engineering / release verification negation continuing an active R&D cluster:
+// MUST pair negation with an engineering/release/test/CI/ticket subject (NEVER bare "没通过" which matches "驾照考试没通过"!),
+// OR be a pure short stop-command with no unrelated non-R&D subject.
+const EXPLICIT_VERIFICATION_NEGATION_RE = /(?:(?:生产|线上|测试|单测|回归|CI|PR|构建|发布|上线|发版|验证|验收|审核|接口|工单|用例|脚本|代码|补丁|环境)[^。！？!?\n]{0,12}(?:没有|没|未|不)(?:通过|生效|修复|解决|上线|成功|完成)|(?:没有|没|未)通过(?:测试|单测|回归|验证|验收|CI|审核|检查)|别上线|暂停上线|回滚|不要关单|误关|漏查|不能直接(?:上线|发版|合入|关闭|关单))/i
+const PURE_STOP_COMMAND_RE = /^(?:(?:你搞错了|搞错了|不对|错了)[，,。\s]*)?(?:先)?(?:别发|不要发|先不要发|别改|先别改|先别动|暂停|没通过|未通过|没有通过|再看看|重新查|换个思路)(?:[，,。\s]*(?:先)?(?:别发|不要发|先不要发|别改|先别改|再看看))?[，,。!！\s]*$/i
 
 // Generic correction opener ("你搞错了...", "不对...") — NEVER attaches by short length alone!
 // Remainder after stripping the opener MUST either be a pure stop-command OR carry positive R&D signals / anchors!

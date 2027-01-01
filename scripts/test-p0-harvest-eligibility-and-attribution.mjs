@@ -1240,3 +1240,252 @@ test('Rework R5 #3: compressing/archiving a disabled-period .jsonl to .jsonl.zst
     rmSync(tmpRoot, { recursive: true, force: true })
   }
 })
+
+
+// ---------------------------------------------------------------------------
+// Round 6 Rework Adversarial Tests (Non-R&D "没通过" subject check,
+// Segment-level sessionAuthzTimeline across forceRescan & .jsonl.zst archive,
+// 12KB session_meta + copied .jsonl.zst, Mixed disabled+enabled .jsonl.zst)
+// ---------------------------------------------------------------------------
+
+test('Rework R6 #1: private "不对，我的驾照考试没通过..." does NOT leak or downgrade prior R&D verification, while "不对，生产验证没通过，先不要发" DOES', () => {
+  const epPrivateFail = {
+    turns: [
+      { role: 'user', text: '排查 src/services/log-patrol.mjs 巡查超时根因并修复分页边界，上线验证一下。' },
+      { role: 'assistant', text: '已修复 src/services/log-patrol.mjs 分页偏移问题，node --test 70 passed, 0 failed，线上验证通过。' },
+      { role: 'user', text: '不对，我的驾照考试没通过，下次什么时候能约？' },
+      { role: 'assistant', text: '驾照考试未通过一般需要间隔十天后再通过交管平台重新预约。' },
+    ],
+    changedFiles: ['src/services/log-patrol.mjs'],
+    allChangedFiles: ['src/services/log-patrol.mjs'],
+  }
+  const segPriv = segmentEpisodeByTopic(epPrivateFail)
+  assert.equal(segPriv.segments.length, 1)
+  assert.equal(segPriv.droppedSegments.length, 1)
+  const fmtPriv = scoreAndFormatEpisode(segPriv.segments[0], {
+    sourceRepo: 'git.corp.example/fin/capital-agent-server',
+    primaryRepo: 'git.corp.example/fin/capital-agent-server',
+    repoRes: { allowed: true, modifiedRepositories: ['git.corp.example/fin/capital-agent-server'] },
+  })
+  assert.ok(fmtPriv, 'prior R&D episode MUST still be harvested')
+  assert.doesNotMatch(JSON.stringify(fmtPriv), /驾照|预约|交管/, 'private driving-test text MUST NOT leak')
+  assert.notEqual(fmtPriv.verificationLevel, 'L0_unverified', 'unrelated private "没通过" MUST NOT downgrade prior R&D verification level')
+
+  // Paired positive control: real production verification negation
+  const epProdFail = {
+    turns: [
+      { role: 'user', text: '排查 src/services/log-patrol.mjs 巡查超时根因并修复分页边界，上线验证一下。' },
+      { role: 'assistant', text: '已修复 src/services/log-patrol.mjs 分页偏移问题，node --test 70 passed, 0 failed，线上验证通过。' },
+      { role: 'user', text: '不对，生产验证没通过，先不要发。' },
+      { role: 'assistant', text: '收到，立刻撤回上线结论，重新核查生产日志。' },
+    ],
+    changedFiles: ['src/services/log-patrol.mjs'],
+    allChangedFiles: ['src/services/log-patrol.mjs'],
+  }
+  const segProd = segmentEpisodeByTopic(epProdFail)
+  assert.equal(segProd.droppedSegments.length, 0)
+  const fmtProd = scoreAndFormatEpisode(segProd.segments[0], {
+    sourceRepo: 'git.corp.example/fin/capital-agent-server',
+    primaryRepo: 'git.corp.example/fin/capital-agent-server',
+    repoRes: { allowed: true, modifiedRepositories: ['git.corp.example/fin/capital-agent-server'] },
+  })
+  assert.ok(fmtProd)
+  assert.equal(fmtProd.verificationLevel, 'L0_unverified', 'real production negation MUST downgrade to L0_unverified')
+  assert.ok((fmtProd.humanCorrections || []).length >= 1)
+})
+
+test('Rework R6 #2: 1:0 Stage A -> 1:1 Stage B NEVER re-merges or widens Stage A on forceRescan OR .jsonl.zst archival', async (t) => {
+  const hasZstd = execSync('which zstd || true', { encoding: 'utf8' }).trim()
+  if (!hasZstd) {
+    t.skip('zstd binary not installed')
+    return
+  }
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'cap-r6-timeline-'))
+  try {
+    const repoDir = path.join(tmpRoot, 'capital-agent-server')
+    mkdirSync(repoDir, { recursive: true })
+    execSync('git init && git remote add origin https://git.corp.example/fin/capital-agent-server.git', { cwd: repoDir, stdio: 'ignore' })
+
+    const sessDir = join(tmpRoot, '.codex', 'sessions', '2027', '01', '01')
+    const archDir = join(tmpRoot, '.codex', 'archived_sessions')
+    mkdirSync(sessDir, { recursive: true })
+    mkdirSync(archDir, { recursive: true })
+    const plainFile = join(sessDir, 'codex-stage-ab.jsonl')
+    const zstFile = join(archDir, 'codex-stage-ab.jsonl.zst')
+
+    const lines = [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'sess-r6-timeline-001', cwd: repoDir, git: { repository_url: 'https://git.corp.example/fin/capital-agent-server.git' } } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T01:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'STAGE_A_PERSONAL_ONLY: 排查 src/services/log-patrol.mjs 巡查超时并修复分页边界。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T01:01:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/log-patrol.mjs 分页偏移死循环，node --test 70 passed, 0 failed。' }] } }),
+    ]
+    writeFileSync(plainFile, lines.join('\n') + '\n', 'utf8')
+
+    const sentPayloads = []
+    const mockFetch = async (url, init) => {
+      if (String(url).includes('/harvester/config')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: {
+              allowed_hosts: ['git.corp.example'],
+              allowed_repo_paths: ['git.corp.example/fin/capital-agent-server'],
+              supports_harvest_preferences: true,
+            },
+          }),
+        }
+      }
+      if (String(url).includes('/distill-and-record')) {
+        sentPayloads.push(JSON.parse(String(init?.body || '{}')))
+      }
+      return { ok: true, status: 200, json: async () => ({ code: 0, ok: true, data: { ok: true, status: 'recorded', docId: `kn_r6_${sentPayloads.length}` } }) }
+    }
+
+    const prevP = process.env.CAP_HARVEST_PERSONAL_MEMORY
+    const prevT = process.env.CAP_HARVEST_TEAM_UPLOAD
+    try {
+      // Pass 1: personal=1, team=0 -> sends Stage A with team=false
+      process.env.CAP_HARVEST_PERSONAL_MEMORY = '1'
+      process.env.CAP_HARVEST_TEAM_UPLOAD = '0'
+      const r1 = await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r6', debounceActiveMs: 0, fetchImpl: mockFetch })
+      assert.notEqual(r1.skipped, true)
+      assert.equal(sentPayloads.length, 1)
+      assert.deepEqual(sentPayloads[0].harvest_preferences, { personal_memory_enabled: true, team_experience_enabled: false })
+      assert.match(sentPayloads[0].excerpt, /STAGE_A_PERSONAL_ONLY/)
+
+      // Pass 2: switch to 1:1, append Stage B -> sends ONLY Stage B with team=true
+      process.env.CAP_HARVEST_PERSONAL_MEMORY = '1'
+      process.env.CAP_HARVEST_TEAM_UPLOAD = '1'
+      lines.push(
+        JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T02:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'STAGE_B_BOTH_ON: 排查 src/services/bind-card-import.mjs 绑卡协议导入失败与幂等校验问题。' }] } }),
+        JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T02:01:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/bind-card-import.mjs 重复协议导入幂等校验，node --test 35 passed, 0 failed。' }] } }),
+      )
+      writeFileSync(plainFile, lines.join('\n') + '\n', 'utf8')
+      const r2 = await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r6', debounceActiveMs: 0, fetchImpl: mockFetch })
+      assert.notEqual(r2.skipped, true)
+      assert.equal(sentPayloads.length, 2)
+      assert.deepEqual(sentPayloads[1].harvest_preferences, { personal_memory_enabled: true, team_experience_enabled: true })
+      assert.match(sentPayloads[1].excerpt, /STAGE_B_BOTH_ON/)
+      assert.doesNotMatch(sentPayloads[1].excerpt, /STAGE_A_PERSONAL_ONLY/)
+
+      // Pass 3: forceRescan on plain file -> MUST NOT re-merge A+B or send any widened duplicate!
+      const r3 = await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r6', forceRescan: true, debounceActiveMs: 0, fetchImpl: mockFetch })
+      assert.notEqual(r3.skipped, true)
+      assert.equal(sentPayloads.length, 2, 'forceRescan MUST NOT re-merge Stage A+B or re-send')
+
+      // Pass 4: compress to .jsonl.zst & remove plain file -> normal scan & forceRescan MUST send 0!
+      execSync(`zstd -q -f "${plainFile}" -o "${zstFile}"`)
+      rmSync(plainFile)
+      const r4 = await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r6', debounceActiveMs: 0, fetchImpl: mockFetch })
+      assert.notEqual(r4.skipped, true)
+      assert.equal(sentPayloads.length, 2, 'archiving to .jsonl.zst MUST NOT re-merge Stage A+B or re-send')
+    } finally {
+      if (prevP === undefined) delete process.env.CAP_HARVEST_PERSONAL_MEMORY
+      else process.env.CAP_HARVEST_PERSONAL_MEMORY = prevP
+      if (prevT === undefined) delete process.env.CAP_HARVEST_TEAM_UPLOAD
+      else process.env.CAP_HARVEST_TEAM_UPLOAD = prevT
+    }
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+test('Rework R6 #3 & #4: 12KB session_meta + copied .jsonl.zst stays blocked, AND mixed disabled+enabled .jsonl.zst uploads ONLY enabled new segment', async (t) => {
+  const hasZstd = execSync('which zstd || true', { encoding: 'utf8' }).trim()
+  if (!hasZstd) {
+    t.skip('zstd binary not installed')
+    return
+  }
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'cap-r6-zst-mixed-'))
+  try {
+    const repoDir = path.join(tmpRoot, 'capital-agent-server')
+    mkdirSync(repoDir, { recursive: true })
+    execSync('git init && git remote add origin https://git.corp.example/fin/capital-agent-server.git', { cwd: repoDir, stdio: 'ignore' })
+
+    const sessDir = join(tmpRoot, '.codex', 'sessions', '2027', '01', '01')
+    const archDir = join(tmpRoot, '.codex', 'archived_sessions')
+    mkdirSync(sessDir, { recursive: true })
+    mkdirSync(archDir, { recursive: true })
+
+    // 12,000-char instruction payload in session_meta line!
+    const longMetaLine = JSON.stringify({
+      type: 'session_meta',
+      payload: {
+        id: 'sess-r6-longmeta-zst',
+        cwd: repoDir,
+        instructions: 'S'.repeat(12_000),
+        git: { repository_url: 'https://git.corp.example/fin/capital-agent-server.git' },
+      },
+    })
+    const disabledPlain = join(sessDir, 'longmeta-disabled.jsonl')
+    const disabledLines = [
+      longMetaLine,
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T01:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'OLD_DISABLED_LONGMETA: 排查 src/services/log-patrol.mjs 巡查超时并修复分页边界。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T01:01:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/log-patrol.mjs 分页偏移死循环，node --test 70 passed, 0 failed。' }] } }),
+    ]
+    writeFileSync(disabledPlain, disabledLines.join('\n') + '\n', 'utf8')
+
+    const sentPayloads = []
+    const mockFetch = async (url, init) => {
+      if (String(url).includes('/harvester/config')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: {
+              allowed_hosts: ['git.corp.example'],
+              allowed_repo_paths: ['git.corp.example/fin/capital-agent-server'],
+              supports_harvest_preferences: true,
+            },
+          }),
+        }
+      }
+      if (String(url).includes('/distill-and-record')) {
+        sentPayloads.push(JSON.parse(String(init?.body || '{}')))
+      }
+      return { ok: true, status: 200, json: async () => ({ code: 0, ok: true, data: { ok: true, status: 'recorded', docId: `kn_r6_zst_${sentPayloads.length}` } }) }
+    }
+
+    const prevP = process.env.CAP_HARVEST_PERSONAL_MEMORY
+    const prevT = process.env.CAP_HARVEST_TEAM_UPLOAD
+    try {
+      // Pass 1: BOTH OFF -> scans 12KB session_meta file
+      process.env.CAP_HARVEST_PERSONAL_MEMORY = '0'
+      process.env.CAP_HARVEST_TEAM_UPLOAD = '0'
+      const r1 = await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r6_zst', debounceActiveMs: 0, fetchImpl: mockFetch })
+      assert.equal(r1.ok, true)
+
+      // Now append NEW post-disabled R&D turns (02:00Z > 01:01Z), compress to .jsonl.zst, and remove plain file!
+      const mixedLines = [
+        ...disabledLines,
+        JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T02:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'NEW_ENABLED_IN_ZST: 排查 src/services/quota-recover.mjs 额度恢复重复调用幂等校验。' }] } }),
+        JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T02:01:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/quota-recover.mjs bizNo 幂等去重，node --test 40 passed, 0 failed。' }] } }),
+      ]
+      writeFileSync(disabledPlain, mixedLines.join('\n') + '\n', 'utf8')
+      const zstMixed = join(archDir, 'longmeta-mixed-copy.jsonl.zst')
+      execSync(`zstd -q -f "${disabledPlain}" -o "${zstMixed}"`)
+      rmSync(disabledPlain)
+
+      // Pass 2: Re-enable BOTH ON -> MUST send EXACTLY 1 request with ONLY NEW_ENABLED_IN_ZST (0 OLD_DISABLED_LONGMETA)!
+      process.env.CAP_HARVEST_PERSONAL_MEMORY = '1'
+      process.env.CAP_HARVEST_TEAM_UPLOAD = '1'
+      const r2 = await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r6_zst', debounceActiveMs: 0, fetchImpl: mockFetch })
+      assert.notEqual(r2.skipped, true)
+      assert.equal(sentPayloads.length, 1, 'mixed .jsonl.zst MUST send ONLY the post-disabled enabled segment')
+      assert.match(sentPayloads[0].excerpt, /NEW_ENABLED_IN_ZST/)
+      assert.doesNotMatch(sentPayloads[0].excerpt, /OLD_DISABLED_LONGMETA/, 'disabled segment in 12KB-header .jsonl.zst MUST NOT leak')
+
+      // Pass 3: Re-scan -> 0 duplicates!
+      const r3 = await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r6_zst', debounceActiveMs: 0, fetchImpl: mockFetch })
+      assert.notEqual(r3.skipped, true)
+      assert.equal(sentPayloads.length, 1, 're-scanning mixed .jsonl.zst MUST NOT send duplicates')
+    } finally {
+      if (prevP === undefined) delete process.env.CAP_HARVEST_PERSONAL_MEMORY
+      else process.env.CAP_HARVEST_PERSONAL_MEMORY = prevP
+      if (prevT === undefined) delete process.env.CAP_HARVEST_TEAM_UPLOAD
+      else process.env.CAP_HARVEST_TEAM_UPLOAD = prevT
+    }
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true })
+  }
+})
