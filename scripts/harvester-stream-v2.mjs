@@ -140,7 +140,59 @@ export function sanitizeEpisodePayload(item = {}) {
   }
 }
 
-// ── File identity (survives rename / archive to archived_sessions) ──────────
+// ── Shared event contract: identify real user turns across Codex & Claude ──
+export function isUserTurnEvent(ev) {
+  return Boolean(ev && (ev.kind === 'user_turn' || ev.role === 'user'))
+}
+
+// ── Lightweight non-content header reader (cwd / repoUrl / sessionId ONLY; zero conversation text) ──
+export function readSessionHeaderMetaOnly(filePath, kind = 'codex') {
+  try {
+    const st = statSync(filePath)
+    const sampleSize = Math.min(8192, Math.max(0, st.size))
+    if (sampleSize === 0) return null
+    const fd = openSync(filePath, 'r')
+    let raw = ''
+    try {
+      const buf = Buffer.alloc(sampleSize)
+      readSync(fd, buf, 0, sampleSize, 0)
+      raw = buf.toString('utf8')
+    } finally {
+      closeSync(fd)
+    }
+    const meta = { sessionId: '', cwd: '', currentCwd: '', repoUrl: '', branch: '', commitSha: '', isInternalSubagent: false, isNonInteractiveExec: false }
+    for (const line of raw.split('\n')) {
+      const trimmed = line.trim()
+      if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) continue
+      let obj
+      try { obj = JSON.parse(trimmed) } catch { continue }
+      if (kind === 'codex' && obj?.type === 'session_meta' && obj.payload) {
+        const p = obj.payload
+        if (p.id) meta.sessionId = String(p.id)
+        if (p.cwd) { meta.cwd = String(p.cwd); meta.currentCwd = String(p.cwd) }
+        if (p.git?.repository_url) meta.repoUrl = String(p.git.repository_url)
+        if (p.git?.branch) meta.branch = String(p.git.branch)
+        if (p.git?.commit_hash) meta.commitSha = String(p.git.commit_hash)
+        if (p.source === 'subagent' || p.originator === 'codex_exec') {
+          meta.isInternalSubagent = p.source === 'subagent'
+          meta.isNonInteractiveExec = p.originator === 'codex_exec'
+        }
+        break
+      }
+      if (kind === 'claude' && (obj?.cwd || obj?.sessionId)) {
+        if (obj.sessionId) meta.sessionId = String(obj.sessionId)
+        if (obj.cwd) { meta.cwd = String(obj.cwd); meta.currentCwd = String(obj.cwd) }
+        if (obj.gitBranch) meta.branch = String(obj.gitBranch)
+        break
+      }
+    }
+    return meta.cwd || meta.sessionId || meta.repoUrl ? meta : null
+  } catch {
+    return null
+  }
+}
+
+// ── File identity (survives rename / archive AND short-file growth from <1KiB -> >1KiB!) ──
 export function computeFileIdentity(filePath) {
   const st = statSync(filePath)
   const fd = openSync(filePath, 'r')
@@ -148,7 +200,10 @@ export function computeFileIdentity(filePath) {
     const sampleSize = Math.min(1024, Math.max(0, st.size))
     const buf = Buffer.alloc(sampleSize)
     if (sampleSize > 0) readSync(fd, buf, 0, sampleSize, 0)
-    const headHash = createHash('sha256').update(buf).digest('hex').slice(0, 16)
+    // Hash ONLY the immutable first line (up to first '\n') so short files (<1KiB) keep a stable identity as they grow!
+    const nlIdx = buf.indexOf(0x0a)
+    const stablePrefix = nlIdx > 0 ? buf.subarray(0, nlIdx) : buf
+    const headHash = createHash('sha256').update(stablePrefix).digest('hex').slice(0, 16)
     return {
       identity: `${headHash}:${st.ino || 0}`,
       headHash,
