@@ -8,6 +8,7 @@ import os, { tmpdir } from 'node:os'
 import {
   aggregateEventsIntoEpisodes,
   appendOutboxEpisode,
+  assessOutboxItemEligibility,
   computeOutboxScopeKey,
   resolveEpisodeRepositories,
   scoreAndFormatEpisode,
@@ -974,6 +975,261 @@ test('Rework R4 #4: Outbox authorization intersection prevents privilege expansi
         personal_memory_enabled: true,
         team_experience_enabled: false,
       }, 're-enabling team toggle MUST NOT expand permissions for historically personal-only queued item')
+    } finally {
+      if (prevP === undefined) delete process.env.CAP_HARVEST_PERSONAL_MEMORY
+      else process.env.CAP_HARVEST_PERSONAL_MEMORY = prevP
+      if (prevT === undefined) delete process.env.CAP_HARVEST_TEAM_UPLOAD
+      else process.env.CAP_HARVEST_TEAM_UPLOAD = prevT
+    }
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+
+// ---------------------------------------------------------------------------
+// Round 5 Rework Adversarial Tests (Short private correction / "先别发" / Legacy Outbox,
+// Toggle-scope change segmentation + forceRescan authz intersection + unproven legacy Outbox,
+// Compressed .jsonl.zst archive disabled-session floor)
+// ---------------------------------------------------------------------------
+
+test('Rework R5 #1: short private correction ("你搞错了，妈妈寿宴是周三"), private "先别发", and legacy Outbox private correction are ALL blocked', () => {
+  // 1) Short private correction (13 chars)
+  const epShort = {
+    turns: [
+      { role: 'user', text: '排查 src/services/log-patrol.mjs 巡查超时根因并修复分页边界，运行 node --test 验证。' },
+      { role: 'assistant', text: '已修复 src/services/log-patrol.mjs 分页偏移死循环，node --test 70 passed, 0 failed。' },
+      { role: 'user', text: '你搞错了，妈妈寿宴是周三。' },
+      { role: 'assistant', text: '好的，已修改为周三。' },
+    ],
+    changedFiles: ['src/services/log-patrol.mjs'],
+    allChangedFiles: ['src/services/log-patrol.mjs'],
+  }
+  const segShort = segmentEpisodeByTopic(epShort)
+  assert.equal(segShort.segments.length, 1)
+  assert.equal(segShort.droppedSegments.length, 1)
+  assert.doesNotMatch(JSON.stringify(segShort.segments[0]), /寿宴|妈妈/)
+
+  // 2) Private sentence containing "先别发"
+  const epStop = {
+    turns: [
+      { role: 'user', text: '排查 src/services/log-patrol.mjs 巡查超时根因并修复分页边界，运行 node --test 验证。' },
+      { role: 'assistant', text: '已修复 src/services/log-patrol.mjs 分页偏移死循环，node --test 70 passed, 0 failed。' },
+      { role: 'user', text: '妈妈的寿宴邀请先别发，明天我和姐姐商量一下再定。' },
+      { role: 'assistant', text: '好的，先暂缓发送邀请。' },
+    ],
+    changedFiles: ['src/services/log-patrol.mjs'],
+    allChangedFiles: ['src/services/log-patrol.mjs'],
+  }
+  const segStop = segmentEpisodeByTopic(epStop)
+  assert.equal(segStop.segments.length, 1)
+  assert.equal(segStop.droppedSegments.length, 1)
+  assert.doesNotMatch(JSON.stringify(segStop.segments[0]), /寿宴|姐姐|邀请/)
+
+  // 3) Legacy Outbox carrying private correction in humanCorrections
+  const legacyElig = assessOutboxItemEligibility({
+    excerpt: '[问题背景与根因证据]\n排查 src/services/log-patrol.mjs 巡查超时并修复分页偏移边界，70 passed, 0 failed。\n研发纠正: 你搞错了，我妈妈的寿宴是在周三晚上七点，重新帮我写邀请函。',
+    humanCorrections: ['你搞错了，我妈妈的寿宴是在周三晚上七点，重新帮我写邀请函。'],
+    changedFiles: ['src/services/log-patrol.mjs'],
+    modifiedRepositories: ['https://git.corp.example/fin/capital-agent-server'],
+  })
+  assert.equal(legacyElig.eligible, false, 'legacy Outbox carrying unrelated private correction MUST be blocked')
+})
+
+test('Rework R5 #2: switching 1:0 -> 1:1 segments session so old content NEVER enters expanded scope, forceRescan keeps stricter authz, and unproven legacy Outbox stays local', async () => {
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'cap-r5-toggle-split-'))
+  try {
+    const repoDir = path.join(tmpRoot, 'capital-agent-server')
+    mkdirSync(repoDir, { recursive: true })
+    execSync('git init && git remote add origin https://git.corp.example/fin/capital-agent-server.git', { cwd: repoDir, stdio: 'ignore' })
+
+    const sessDir = join(tmpRoot, '.codex', 'sessions', '2027', '01', '01')
+    mkdirSync(sessDir, { recursive: true })
+    const sessionFile = join(sessDir, 'codex-toggle-split.jsonl')
+
+    // Pass 1 under personal=1, team=0 (ends with an unfinished user turn in pendingEpisode!)
+    const lines = [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'sess-toggle-split', cwd: repoDir, git: { repository_url: 'https://git.corp.example/fin/capital-agent-server.git' } } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T10:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'OLD_PERSONAL_ONLY_MARKER: 排查 src/services/log-patrol.mjs 巡查超时并修复分页边界。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T10:01:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/log-patrol.mjs 分页偏移死循环，node --test 70 passed, 0 failed。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T10:02:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'OLD_PERSONAL_ONLY_PENDING: 再帮我查一下 src/services/log-patrol.mjs 重试队列积压。' }] } }),
+    ]
+    writeFileSync(sessionFile, lines.join('\n') + '\n', 'utf8')
+
+    // Also plant an unproven legacy Outbox item (missing enqueuedPreferences)
+    const scopeKey = computeOutboxScopeKey('http://127.0.0.1:9999', 'u_real_test_key')
+    const capDir = join(tmpRoot, '.capital-agent')
+    mkdirSync(capDir, { recursive: true })
+    appendOutboxEpisode(join(capDir, `harvester-outbox-${scopeKey}.jsonl`), {
+      episodeId: 'ep_legacy_no_prefs',
+      episodeHash: 'f'.repeat(64),
+      sourceRepository: 'https://git.corp.example/fin/capital-agent-server',
+      primaryRepository: 'https://git.corp.example/fin/capital-agent-server',
+      excerpt: '排查 src/services/log-patrol.mjs 巡查超时并修复分页边界，node --test 70 passed, 0 failed。',
+      changedFiles: ['src/services/log-patrol.mjs'],
+      serverUrl: 'http://127.0.0.1:9999',
+      scopeKey,
+    })
+
+    const sentPayloads = []
+    const mockFetch = async (url, init) => {
+      if (String(url).includes('/harvester/config')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: {
+              allowed_hosts: ['git.corp.example'],
+              allowed_repo_paths: ['git.corp.example/fin/capital-agent-server'],
+              supports_harvest_preferences: true,
+            },
+          }),
+        }
+      }
+      if (String(url).includes('/distill-and-record')) {
+        sentPayloads.push(JSON.parse(String(init?.body || '{}')))
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, data: { status: 'recorded', doc_id: `kn_r5_${sentPayloads.length}` } }) }
+    }
+
+    const prevP = process.env.CAP_HARVEST_PERSONAL_MEMORY
+    const prevT = process.env.CAP_HARVEST_TEAM_UPLOAD
+    try {
+      // Pass 1: personal=1, team=0
+      process.env.CAP_HARVEST_PERSONAL_MEMORY = '1'
+      process.env.CAP_HARVEST_TEAM_UPLOAD = '0'
+      const r1 = await runHarvesterOnce({
+        homeDir: tmpRoot,
+        serverUrl: 'http://127.0.0.1:9999',
+        userKey: 'u_real_test_key',
+        debounceActiveMs: 0,
+        fetchImpl: mockFetch,
+      })
+      assert.notEqual(r1.skipped, true)
+      // Unproven legacy item MUST NOT be sent!
+      assert.equal(sentPayloads.some(p => p.source_hash === 'f'.repeat(64)), false, 'unproven legacy Outbox item MUST stay local')
+
+      // Pass 2: Switch to BOTH ON (1:1) and append a new R&D exchange in the SAME file
+      process.env.CAP_HARVEST_PERSONAL_MEMORY = '1'
+      process.env.CAP_HARVEST_TEAM_UPLOAD = '1'
+      lines.push(
+        JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T11:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'NEW_BOTH_ON_MARKER: 排查 src/services/bind-card-import.mjs 绑卡协议导入失败与重复协议校验问题。' }] } }),
+        JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T11:01:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/bind-card-import.mjs 重复协议导入幂等校验，node --test 35 passed, 0 failed。' }] } }),
+      )
+      writeFileSync(sessionFile, lines.join('\n') + '\n', 'utf8')
+      const r2 = await runHarvesterOnce({
+        homeDir: tmpRoot,
+        serverUrl: 'http://127.0.0.1:9999',
+        userKey: 'u_real_test_key',
+        debounceActiveMs: 0,
+        fetchImpl: mockFetch,
+      })
+      assert.notEqual(r2.skipped, true)
+      const bothOnPayloads = sentPayloads.filter(p => p.harvest_preferences?.team_experience_enabled === true)
+      assert.equal(bothOnPayloads.length, 1, 'Pass 2 MUST send ONLY the new both-on R&D episode')
+      assert.match(JSON.stringify(bothOnPayloads[0]), /NEW_BOTH_ON_MARKER/)
+      assert.doesNotMatch(JSON.stringify(bothOnPayloads[0]), /OLD_PERSONAL_ONLY_MARKER|OLD_PERSONAL_ONLY_PENDING/, 'old personal-only content MUST NOT merge into new both-on payload')
+    } finally {
+      if (prevP === undefined) delete process.env.CAP_HARVEST_PERSONAL_MEMORY
+      else process.env.CAP_HARVEST_PERSONAL_MEMORY = prevP
+      if (prevT === undefined) delete process.env.CAP_HARVEST_TEAM_UPLOAD
+      else process.env.CAP_HARVEST_TEAM_UPLOAD = prevT
+    }
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+test('Rework R5 #3: compressing/archiving a disabled-period .jsonl to .jsonl.zst NEVER bypasses logical disabled-session floor (even on forceRescan)', async (t) => {
+  const hasZstd = execSync('which zstd || true', { encoding: 'utf8' }).trim()
+  if (!hasZstd) {
+    t.skip('zstd binary not installed')
+    return
+  }
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'cap-r5-zst-floor-'))
+  try {
+    const repoDir = path.join(tmpRoot, 'capital-agent-server')
+    mkdirSync(repoDir, { recursive: true })
+    execSync('git init && git remote add origin https://git.corp.example/fin/capital-agent-server.git', { cwd: repoDir, stdio: 'ignore' })
+
+    const sessDir = join(tmpRoot, '.codex', 'sessions', '2027', '01', '01')
+    const archDir = join(tmpRoot, '.codex', 'archived_sessions')
+    mkdirSync(sessDir, { recursive: true })
+    mkdirSync(archDir, { recursive: true })
+
+    const plainFile = join(sessDir, 'codex-disabled-then-zst.jsonl')
+    const zstFile = join(archDir, 'codex-disabled-then-zst.jsonl.zst')
+    const lines = [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'sess-disabled-zst-001', cwd: repoDir, git: { repository_url: 'https://git.corp.example/fin/capital-agent-server.git' } } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T01:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'DISABLED_ZST_SECRET: 排查 src/services/log-patrol.mjs 巡查超时并修复分页边界。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T01:01:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/log-patrol.mjs 分页偏移死循环，node --test 70 passed, 0 failed。' }] } }),
+    ]
+    writeFileSync(plainFile, lines.join('\n') + '\n', 'utf8')
+
+    const sentPayloads = []
+    const mockFetch = async (url, init) => {
+      if (String(url).includes('/harvester/config')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: {
+              allowed_hosts: ['git.corp.example'],
+              allowed_repo_paths: ['git.corp.example/fin/capital-agent-server'],
+              supports_harvest_preferences: true,
+            },
+          }),
+        }
+      }
+      if (String(url).includes('/distill-and-record')) {
+        sentPayloads.push(JSON.parse(String(init?.body || '{}')))
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, data: { status: 'recorded', doc_id: 'kn_zst_bad' } }) }
+    }
+
+    const prevP = process.env.CAP_HARVEST_PERSONAL_MEMORY
+    const prevT = process.env.CAP_HARVEST_TEAM_UPLOAD
+    try {
+      // Pass 1: BOTH OFF while plain .jsonl exists -> records logical disabledSessions['sess-disabled-zst-001']
+      process.env.CAP_HARVEST_PERSONAL_MEMORY = '0'
+      process.env.CAP_HARVEST_TEAM_UPLOAD = '0'
+      const r1 = await runHarvesterOnce({
+        homeDir: tmpRoot,
+        serverUrl: 'http://127.0.0.1:9999',
+        userKey: 'u_real_test_key',
+        debounceActiveMs: 0,
+        fetchImpl: mockFetch,
+      })
+      assert.equal(r1.ok, true)
+
+      // Compress & archive plainFile -> .jsonl.zst and remove plainFile!
+      execSync(`zstd -q -f "${plainFile}" -o "${zstFile}"`)
+      rmSync(plainFile)
+
+      // Pass 2: Re-enable BOTH ON -> archived .jsonl.zst MUST NOT retroactively upload!
+      process.env.CAP_HARVEST_PERSONAL_MEMORY = '1'
+      process.env.CAP_HARVEST_TEAM_UPLOAD = '1'
+      const r2 = await runHarvesterOnce({
+        homeDir: tmpRoot,
+        serverUrl: 'http://127.0.0.1:9999',
+        userKey: 'u_real_test_key',
+        debounceActiveMs: 0,
+        fetchImpl: mockFetch,
+      })
+      assert.notEqual(r2.skipped, true)
+      assert.equal(sentPayloads.length, 0, 'archived .jsonl.zst of disabled-period session MUST NOT upload')
+
+      // Pass 3: forceRescan=true -> STILL 0 uploads!
+      const r3 = await runHarvesterOnce({
+        homeDir: tmpRoot,
+        serverUrl: 'http://127.0.0.1:9999',
+        userKey: 'u_real_test_key',
+        forceRescan: true,
+        debounceActiveMs: 0,
+        fetchImpl: mockFetch,
+      })
+      assert.notEqual(r3.skipped, true)
+      assert.equal(sentPayloads.length, 0, 'forceRescan on archived .jsonl.zst of disabled-period session MUST STILL send 0')
     } finally {
       if (prevP === undefined) delete process.env.CAP_HARVEST_PERSONAL_MEMORY
       else process.env.CAP_HARVEST_PERSONAL_MEMORY = prevP
