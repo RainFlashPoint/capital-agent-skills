@@ -2917,3 +2917,292 @@ test('Rework R12 #2: upgrading from R10 dual-enabled pendingEpisode (legacy bool
     }
   }
 })
+
+test('Rework R13 #1: upgrading from R10 or R11 between revoke_local_only user turn and delayed assistant reply isolates private echo (Codex & Claude)', async () => {
+  for (const kind of ['codex', 'claude']) {
+    for (const prevVer of ['r10', 'r11']) {
+      const tmpRoot = mkdtempSync(path.join(os.tmpdir(), `cap-r13-p01-${kind}-${prevVer}-`))
+      try {
+        const repoDir = path.join(tmpRoot, 'capital-agent-server')
+        mkdirSync(repoDir, { recursive: true })
+        execSync('git init && git remote add origin https://git.corp.example/fin/capital-agent-server.git && git config user.email t@t && git config user.name t && git commit --allow-empty -m init', { cwd: repoDir, stdio: 'ignore' })
+        const capDir = join(tmpRoot, '.capital-agent')
+        mkdirSync(capDir, { recursive: true })
+
+        const sid = `sess-r13-p01-${kind}-${prevVer}`
+        let sessFile
+        const makeLine = (role, ts, text) => kind === 'codex'
+          ? JSON.stringify({ type: 'response_item', timestamp: ts, payload: { type: 'message', role, content: [{ type: role === 'user' ? 'input_text' : 'output_text', text }] } })
+          : JSON.stringify({ type: role, sessionId: sid, cwd: repoDir, timestamp: ts, message: { role, content: text } })
+
+        if (kind === 'codex') {
+          const sessDir = join(tmpRoot, '.codex', 'sessions', '2027', '01', '02')
+          mkdirSync(sessDir, { recursive: true })
+          sessFile = join(sessDir, 'p01.jsonl')
+          writeFileSync(sessFile, [
+            JSON.stringify({ type: 'session_meta', payload: { id: sid, cwd: repoDir, git: { repository_url: 'https://git.corp.example/fin/capital-agent-server.git' } } }),
+            makeLine('user', '2027-01-02T07:00:00Z', '排查 src/services/log-patrol.mjs 日志巡查失败窗口重试根因。'),
+            makeLine('assistant', '2027-01-02T07:00:30Z', '排查发现失败窗口根因并已修复 src/services/log-patrol.mjs，node --test 70 passed，生产验证通过。'),
+            makeLine('user', '2027-01-02T07:01:00Z', '其实测试还没通过，下午我得去接孩子放学，晚一点再和他们商量细节。'),
+          ].join('\n') + '\n', 'utf8')
+        } else {
+          const projDir = join(tmpRoot, '.claude', 'projects', 'capital-agent-server')
+          mkdirSync(projDir, { recursive: true })
+          sessFile = join(projDir, 'p01.jsonl')
+          writeFileSync(sessFile, [
+            makeLine('user', '2027-01-02T07:00:00Z', '排查 src/services/log-patrol.mjs 日志巡查失败窗口重试根因。'),
+            makeLine('assistant', '2027-01-02T07:00:30Z', '排查发现失败窗口根因并已修复 src/services/log-patrol.mjs，node --test 70 passed，生产验证通过。'),
+            makeLine('user', '2027-01-02T07:01:00Z', '其实测试还没通过，下午我得去接孩子放学，晚一点再和他们商量细节。'),
+          ].join('\n') + '\n', 'utf8')
+        }
+
+        const idInfo = computeFileIdentity(sessFile)
+        const scopeKey = computeOutboxScopeKey('http://127.0.0.1:9999', 'u_r13_p01')
+        const stateFile = join(capDir, `harvester-state-v2-${scopeKey}.json`)
+
+        // Simulate R10 or R11 state saved BEFORE delayed assistant reply (lastTurnTopicState was 'rd'!)
+        const pendingEp = {
+          cwd: repoDir,
+          startTs: Date.parse('2027-01-02T07:00:00Z'),
+          endTs: Date.parse('2027-01-02T07:00:30Z'),
+          turns: [
+            { role: 'user', text: '排查 src/services/log-patrol.mjs 日志巡查失败窗口重试根因。', ts: Date.parse('2027-01-02T07:00:00Z') },
+            { role: 'assistant', text: '排查发现失败窗口根因并已修复 src/services/log-patrol.mjs，node --test 70 passed，生产验证通过。', ts: Date.parse('2027-01-02T07:00:30Z') },
+          ],
+          changedFiles: ['src/services/log-patrol.mjs'],
+          ...(prevVer === 'r10'
+            ? { verificationRevokedByLocalSignal: true }
+            : { localVerificationRevocations: [{ ts: Date.parse('2027-01-02T07:01:00Z'), afterTurnCount: 2, reason: 'revocation_signal_only_local_text' }] }),
+          __authz: { personal_memory_enabled: true, team_experience_enabled: true },
+        }
+        writeFileSync(stateFile, JSON.stringify({
+          version: 12,
+          timelineMigrationVersion: prevVer === 'r10' ? 3 : 4,
+          sessions: {
+            [idInfo.identity]: {
+              filePath: sessFile,
+              readOffset: idInfo.size,
+              size: idInfo.size,
+              mtimeMs: idInfo.mtimeMs,
+              updatedAt: idInfo.mtimeMs,
+              lastToggleSignature: '1:1',
+              lastTurnTopicState: 'rd',
+              meta: { sessionId: sid, cwd: repoDir, repoUrl: 'https://git.corp.example/fin/capital-agent-server.git' },
+              episodeHashes: ['h_prev'],
+              pendingEpisode: pendingEp,
+            },
+          },
+          receipts: { h_prev: { status: 'recorded' } },
+          sessionAuthzTimeline: { [sid]: [{ untilEventTsMs: Date.parse('2027-01-02T07:01:00Z'), personal: true, team: true }] },
+        }, null, 2), 'utf8')
+
+        const sentPayloads = []
+        const mockFetch = async (url, init) => {
+          if (String(url).includes('/harvester/config')) {
+            return { ok: true, status: 200, json: async () => ({ data: { allowed_hosts: ['git.corp.example'], allowed_repo_paths: ['git.corp.example/fin/capital-agent-server'], supports_harvest_preferences: true } }) }
+          }
+          if (String(url).includes('/distill-and-record')) sentPayloads.push(JSON.parse(String(init?.body || '{}')))
+          return { ok: true, status: 200, json: async () => ({ code: 0, ok: true, data: { ok: true, status: 'recorded', docId: `kn_r13p1_${sentPayloads.length}` } }) }
+        }
+
+        // Append ONLY delayed assistant reply echoing private text -> MUST send 0 & keep state clean!
+        appendFileSync(sessFile, makeLine('assistant', '2027-01-02T07:06:00Z', '好的，等你接孩子放学再讨论。') + '\n', 'utf8')
+        await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r13_p01', debounceActiveMs: 0, fetchImpl: mockFetch })
+        assert.equal(sentPayloads.length, 0, `[${kind}/${prevVer}] delayed assistant reply after upgrade MUST send 0`)
+        assert.doesNotMatch(readFileSync(stateFile, 'utf8'), /接孩子放学/, `[${kind}/${prevVer}] delayed private echo MUST NOT enter state`)
+
+        // New R&D question later recovers harvesting cleanly (0 private leakage across all payloads)
+        appendFileSync(sessFile, [
+          makeLine('user', '2027-01-02T08:00:00Z', '回到研发，排查 src/services/bind-card-import.mjs 绑卡协议导入幂等校验异常。'),
+          makeLine('assistant', '2027-01-02T08:00:30Z', '排查发现幂等键缺失根因并修复 src/services/bind-card-import.mjs，node --test 35 passed, 0 failed。'),
+        ].join('\n') + '\n', 'utf8')
+        await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r13_p01', debounceActiveMs: 0, fetchImpl: mockFetch })
+        assert.ok(sentPayloads.some(p => /bind-card-import\.mjs/.test(p.excerpt)), `[${kind}/${prevVer}] subsequent new R&D question MUST harvest`)
+        assert.doesNotMatch(JSON.stringify(sentPayloads), /接孩子放学/, `[${kind}/${prevVer}] private echo MUST NEVER appear in any payload`)
+      } finally {
+        rmSync(tmpRoot, { recursive: true, force: true })
+      }
+    }
+  }
+})
+
+test('Rework R13 #2: R10->R11->R13 upgrade recovers dropped revocation metadata from local file without re-sending history, while preserving genuine L3', async () => {
+  for (const kind of ['codex', 'claude']) {
+    for (const hadRevocation of [true, false]) {
+      const tmpRoot = mkdtempSync(path.join(os.tmpdir(), `cap-r13-p02-${kind}-${hadRevocation}-`))
+      try {
+        const repoDir = path.join(tmpRoot, 'capital-agent-server')
+        mkdirSync(repoDir, { recursive: true })
+        execSync('git init && git remote add origin https://git.corp.example/fin/capital-agent-server.git && git config user.email t@t && git config user.name t && git commit --allow-empty -m init', { cwd: repoDir, stdio: 'ignore' })
+        const capDir = join(tmpRoot, '.capital-agent')
+        mkdirSync(capDir, { recursive: true })
+
+        const sid = `sess-r13-p02-${kind}-${hadRevocation}`
+        const makeLine = (role, ts, text) => kind === 'codex'
+          ? JSON.stringify({ type: 'response_item', timestamp: ts, payload: { type: 'message', role, content: [{ type: role === 'user' ? 'input_text' : 'output_text', text }] } })
+          : JSON.stringify({ type: role, sessionId: sid, cwd: repoDir, timestamp: ts, message: { role, content: text } })
+
+        const rawLines = [
+          ...(kind === 'codex' ? [JSON.stringify({ type: 'session_meta', payload: { id: sid, cwd: repoDir, git: { repository_url: 'https://git.corp.example/fin/capital-agent-server.git' } } })] : []),
+          makeLine('user', '2027-01-02T07:00:00Z', '排查 src/services/log-patrol.mjs 日志巡查超时根因。'),
+          makeLine('assistant', '2027-01-02T07:00:30Z', '排查发现超时根因并修复 src/services/log-patrol.mjs，node --test 70 passed，生产验证通过。'),
+          ...(hadRevocation
+            ? [
+                makeLine('user', '2027-01-02T07:01:00Z', '其实测试还没通过，后面我和他们再沟通一下具体怎么安排细节吧。'),
+                makeLine('assistant', '2027-01-02T07:01:10Z', '收到，暂时停下。'),
+              ]
+            : []),
+          makeLine('user', '2027-01-02T07:02:00Z', '验证一下'),
+          makeLine('assistant', '2027-01-02T07:02:10Z', '收到，等你确认。'),
+        ]
+        let sessFile
+        if (kind === 'codex') {
+          const sessDir = join(tmpRoot, '.codex', 'sessions', '2027', '01', '02')
+          mkdirSync(sessDir, { recursive: true })
+          sessFile = join(sessDir, 'p02.jsonl')
+        } else {
+          const projDir = join(tmpRoot, '.claude', 'projects', 'capital-agent-server')
+          mkdirSync(projDir, { recursive: true })
+          sessFile = join(projDir, 'p02.jsonl')
+        }
+        writeFileSync(sessFile, rawLines.join('\n') + '\n', 'utf8')
+        const idInfo = computeFileIdentity(sessFile)
+        const scopeKey = computeOutboxScopeKey('http://127.0.0.1:9999', 'u_r13_p02')
+
+        // Simulate R11 state after processing "验证一下" (R11 DROPPED verificationRevokedByLocalSignal!)
+        writeFileSync(join(capDir, `harvester-state-v2-${scopeKey}.json`), JSON.stringify({
+          version: 12,
+          timelineMigrationVersion: 4,
+          sessions: {
+            [idInfo.identity]: {
+              filePath: sessFile,
+              readOffset: idInfo.size,
+              size: idInfo.size,
+              mtimeMs: idInfo.mtimeMs,
+              updatedAt: idInfo.mtimeMs,
+              lastToggleSignature: '1:1',
+              lastTurnTopicState: 'rd',
+              meta: { sessionId: sid, cwd: repoDir, repoUrl: 'https://git.corp.example/fin/capital-agent-server.git' },
+              episodeHashes: ['h_r11_tainted'],
+              pendingEpisode: {
+                cwd: repoDir,
+                startTs: Date.parse('2027-01-02T07:00:00Z'),
+                endTs: Date.parse('2027-01-02T07:02:10Z'),
+                turns: [
+                  { role: 'user', text: '排查 src/services/log-patrol.mjs 日志巡查超时根因。', ts: Date.parse('2027-01-02T07:00:00Z') },
+                  { role: 'assistant', text: '排查发现超时根因并修复 src/services/log-patrol.mjs，node --test 70 passed，生产验证通过。', ts: Date.parse('2027-01-02T07:00:30Z') },
+                  { role: 'user', text: '验证一下', ts: Date.parse('2027-01-02T07:02:00Z') },
+                  { role: 'assistant', text: '收到，等你确认。', ts: Date.parse('2027-01-02T07:02:10Z') },
+                ],
+                changedFiles: ['src/services/log-patrol.mjs'],
+                __authz: { personal_memory_enabled: true, team_experience_enabled: true },
+              },
+            },
+          },
+          receipts: { h_r11_tainted: { status: 'recorded' } },
+          sessionAuthzTimeline: { [sid]: [{ untilEventTsMs: Date.parse('2027-01-02T07:02:10Z'), personal: true, team: true }] },
+        }, null, 2), 'utf8')
+
+        const sentPayloads = []
+        const mockFetch = async (url, init) => {
+          if (String(url).includes('/harvester/config')) {
+            return { ok: true, status: 200, json: async () => ({ data: { allowed_hosts: ['git.corp.example'], allowed_repo_paths: ['git.corp.example/fin/capital-agent-server'], supports_harvest_preferences: true } }) }
+          }
+          if (String(url).includes('/distill-and-record')) sentPayloads.push(JSON.parse(String(init?.body || '{}')))
+          return { ok: true, status: 200, json: async () => ({ code: 0, ok: true, data: { ok: true, status: 'recorded', docId: `kn_r13p2_${sentPayloads.length}` } }) }
+        }
+
+        // Next follow-up with NO new verification evidence
+        appendFileSync(sessFile, [
+          makeLine('user', '2027-01-02T07:03:00Z', '帮我再复核一下日志巡查的现状，先只读排查。'),
+          makeLine('assistant', '2027-01-02T07:03:10Z', '目前没有新的证据。'),
+        ].join('\n') + '\n', 'utf8')
+        await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r13_p02', debounceActiveMs: 0, fetchImpl: mockFetch })
+        assert.equal(sentPayloads.length, 1)
+        if (hadRevocation) {
+          assert.equal(sentPayloads[0].verification_level, 'L0_unverified', `[${kind}] MUST recover dropped revocation -> L0`)
+          assert.doesNotMatch(JSON.stringify(sentPayloads[0]), /具体怎么安排细节/)
+        } else {
+          assert.equal(sentPayloads[0].verification_level, 'L3_prod_verified', `[${kind}] genuine L3 without revocation MUST be preserved`)
+        }
+
+        // Explicit newer re-verification restores L3
+        appendFileSync(sessFile, [
+          makeLine('user', '2027-01-02T07:04:00Z', '复测一下 src/services/log-patrol.mjs 确认上线结果。'),
+          makeLine('assistant', '2027-01-02T07:04:10Z', '复测完成，src/services/log-patrol.mjs 生产验证通过。'),
+        ].join('\n') + '\n', 'utf8')
+        await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r13_p02', debounceActiveMs: 0, fetchImpl: mockFetch })
+        assert.equal(sentPayloads.length, 2)
+        assert.equal(sentPayloads[1].verification_level, 'L3_prod_verified', `[${kind}] newer re-verification MUST restore L3`)
+      } finally {
+        rmSync(tmpRoot, { recursive: true, force: true })
+      }
+    }
+  }
+})
+
+test('Rework R13 #3: finished revoke_local_only episode does NOT block delayed assistant reply for a newer R&D task 50m later (Codex & Claude)', async () => {
+  for (const kind of ['codex', 'claude']) {
+    const tmpRoot = mkdtempSync(path.join(os.tmpdir(), `cap-r13-p11-${kind}-`))
+    try {
+      const repoDir = path.join(tmpRoot, 'capital-agent-server')
+      mkdirSync(repoDir, { recursive: true })
+      execSync('git init && git remote add origin https://git.corp.example/fin/capital-agent-server.git && git config user.email t@t && git config user.name t && git commit --allow-empty -m init', { cwd: repoDir, stdio: 'ignore' })
+
+      const sid = `sess-r13-p11-${kind}`
+      const makeLine = (role, ts, text) => kind === 'codex'
+        ? JSON.stringify({ type: 'response_item', timestamp: ts, payload: { type: 'message', role, content: [{ type: role === 'user' ? 'input_text' : 'output_text', text }] } })
+        : JSON.stringify({ type: role, sessionId: sid, cwd: repoDir, timestamp: ts, message: { role, content: text } })
+
+      let sessFile
+      if (kind === 'codex') {
+        const sessDir = join(tmpRoot, '.codex', 'sessions', '2027', '01', '02')
+        mkdirSync(sessDir, { recursive: true })
+        sessFile = join(sessDir, 'p11.jsonl')
+      } else {
+        const projDir = join(tmpRoot, '.claude', 'projects', 'capital-agent-server')
+        mkdirSync(projDir, { recursive: true })
+        sessFile = join(projDir, 'p11.jsonl')
+      }
+
+      // Poll 1: 4 turns ending in revoke_local_only + 50m later NEW R&D user question (no reply yet!)
+      writeFileSync(sessFile, [
+        ...(kind === 'codex' ? [JSON.stringify({ type: 'session_meta', payload: { id: sid, cwd: repoDir, git: { repository_url: 'https://git.corp.example/fin/capital-agent-server.git' } } })] : []),
+        makeLine('user', '2027-01-02T07:00:00Z', '排查 src/services/log-patrol.mjs 日志巡查失败窗口重试根因。'),
+        makeLine('assistant', '2027-01-02T07:00:30Z', '排查发现失败窗口根因并修复 src/services/log-patrol.mjs，node --test 70 passed，生产验证通过。'),
+        makeLine('user', '2027-01-02T07:01:00Z', '其实测试还没通过，下午我得去接孩子放学，晚一点再和他们商量细节。'),
+        makeLine('assistant', '2027-01-02T07:01:10Z', '好的，等你接孩子放学再讨论。'),
+        makeLine('user', '2027-01-02T07:55:00Z', '回到研发，帮我复核 BIND_B 绑卡协议迁移导入的幂等校验异常，查一下 src/services/BindService.java。'),
+      ].join('\n') + '\n', 'utf8')
+
+      const sentPayloads = []
+      const mockFetch = async (url, init) => {
+        if (String(url).includes('/harvester/config')) {
+          return { ok: true, status: 200, json: async () => ({ data: { allowed_hosts: ['git.corp.example'], allowed_repo_paths: ['git.corp.example/fin/capital-agent-server'], supports_harvest_preferences: true } }) }
+        }
+        if (String(url).includes('/distill-and-record')) sentPayloads.push(JSON.parse(String(init?.body || '{}')))
+        return { ok: true, status: 200, json: async () => ({ code: 0, ok: true, data: { ok: true, status: 'recorded', docId: `kn_r13p11_${sentPayloads.length}` } }) }
+      }
+
+      // Poll 1 -> harvests Ep1 (L0, no private text), keeps Ep2 (BIND_B) pending with state 'rd'
+      await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r13_p11', debounceActiveMs: 0, fetchImpl: mockFetch })
+      assert.equal(sentPayloads.length, 1)
+      assert.equal(sentPayloads[0].verification_level, 'L0_unverified')
+      assert.doesNotMatch(JSON.stringify(sentPayloads[0]), /接孩子放学/)
+
+      // Poll 2: delayed assistant reply for BindService.java arrives -> MUST harvest BIND_B!
+      appendFileSync(sessFile, makeLine('assistant', '2027-01-02T07:56:00Z', '排查发现 BindService.java 幂等键缺少渠道号根因并已修复，mvn test 48 passed, 0 failed。') + '\n', 'utf8')
+      await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r13_p11', debounceActiveMs: 0, fetchImpl: mockFetch })
+      assert.equal(sentPayloads.length, 2, `[${kind}] delayed reply for new BIND_B R&D task MUST be harvested`)
+      assert.match(sentPayloads[1].excerpt, /BIND_B/)
+      assert.match(sentPayloads[1].excerpt, /BindService\.java/)
+      assert.doesNotMatch(JSON.stringify(sentPayloads[1]), /接孩子放学/)
+
+      // Poll 3: empty poll -> 0 extra sends
+      await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r13_p11', debounceActiveMs: 0, fetchImpl: mockFetch })
+      assert.equal(sentPayloads.length, 2)
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  }
+})

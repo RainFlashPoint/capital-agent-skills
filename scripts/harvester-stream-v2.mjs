@@ -1995,22 +1995,43 @@ export function loadV2State(statePath) {
         }
       }
 
+      const pendingStateVersion = Number(parsed.pendingStateVersion || 0)
+      const isPreV2PendingState = pendingStateVersion < 2
+
       // Always upgrade any legacy R10 boolean verificationRevokedByLocalSignal=true on retained pendingEpisode
-      // into ordered localVerificationRevocations (covers both direct R10->R12 and R10->R11->R12 upgrades!)
+      // into ordered localVerificationRevocations (covers both direct R10->R13 and R10->R11/R12->R13 upgrades!).
+      // For pre-v2 states (R10/R11/R12), also:
+      //   1) Restore lastTurnTopicState='revoke_local_only' when the cached tail ends on a local revocation;
+      //   2) Mark pre-v2 pendingEpisodes without localVerificationRevocations for one-time local metadata reconciliation
+      //      so any revocation dropped by R11 is recovered cleanly without re-sending history.
       for (const sess of Object.values(sessions)) {
         const pe = sess?.pendingEpisode
-        if (pe && typeof pe === 'object' && pe.verificationRevokedByLocalSignal === true) {
+        if (!pe || typeof pe !== 'object') continue
+        if (pe.verificationRevokedByLocalSignal === true) {
           const migrated = normalizeLegacyLocalRevocations(pe, 0)
           if (migrated.length > 0) {
             pe.localVerificationRevocations = migrated
           }
           delete pe.verificationRevokedByLocalSignal
         }
+        if (isPreV2PendingState) {
+          const revs = Array.isArray(pe.localVerificationRevocations) ? pe.localVerificationRevocations : []
+          const turnCount = Array.isArray(pe.turns) ? pe.turns.length : 0
+          const lastRev = revs.length > 0 ? revs[revs.length - 1] : null
+          if (lastRev && turnCount > 0 && Number(lastRev.afterTurnCount || 0) >= turnCount) {
+            if (sess.lastTurnTopicState !== 'non_rd') {
+              sess.lastTurnTopicState = 'revoke_local_only'
+            }
+          } else if (revs.length === 0 && turnCount >= 2) {
+            pe.__needsLegacyRevocationReconcile = true
+          }
+        }
       }
 
       return {
         version: HARVESTER_V2_VERSION,
         timelineMigrationVersion: 4,
+        pendingStateVersion: 2,
         sessions,
         receipts,
         disabledFloors,
@@ -2026,6 +2047,7 @@ export function loadV2State(statePath) {
   return {
     version: HARVESTER_V2_VERSION,
     timelineMigrationVersion: 4,
+    pendingStateVersion: 2,
     sessions: {},
     receipts: {},
     disabledFloors: {},
