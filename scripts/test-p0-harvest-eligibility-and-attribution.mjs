@@ -2051,3 +2051,201 @@ test('Rework R8 #2: all 6 verification-revocation vs private-correction rows pas
     rmSync(tmpFile, { force: true })
   }
 })
+
+
+// ---------------------------------------------------------------------------
+// Round 9 Rework Adversarial Tests (v5->v7 collapsed timeline reconciliation,
+// Repro B copied/restored file with new inode at same path, All 7 verification rows)
+// ---------------------------------------------------------------------------
+
+test('Rework R9 #1: v5 -> v7 collapsed single-segment timeline (conflicting 1:0 + 0:1 hashes) is reconciled fail-closed on v9 forceRescan & .jsonl.zst archival', async (t) => {
+  const hasZstd = execSync('which zstd || true', { encoding: 'utf8' }).trim()
+  if (!hasZstd) {
+    t.skip('zstd binary not installed')
+    return
+  }
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'cap-r9-v7-collapsed-'))
+  try {
+    const repoDir = path.join(tmpRoot, 'capital-agent-server')
+    mkdirSync(repoDir, { recursive: true })
+    execSync('git init && git remote add origin https://git.corp.example/fin/capital-agent-server.git && git config user.email t@t && git config user.name t && git commit --allow-empty -m init', { cwd: repoDir, stdio: 'ignore' })
+
+    const sessDir = join(tmpRoot, '.codex', 'sessions', '2027', '01', '01')
+    const archDir = join(tmpRoot, '.codex', 'archived_sessions')
+    const capDir = join(tmpRoot, '.capital-agent')
+    mkdirSync(sessDir, { recursive: true })
+    mkdirSync(archDir, { recursive: true })
+    mkdirSync(capDir, { recursive: true })
+
+    const plainFile = join(sessDir, 'v5-v7-collapsed.jsonl')
+    writeFileSync(plainFile, [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'sess-v7-collapsed', cwd: repoDir, git: { repository_url: 'https://git.corp.example/fin/capital-agent-server.git' } } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T01:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'LOG_A_COLLAPSED: 排查 src/services/log-patrol.mjs 巡查超时并修复分页边界。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T01:00:30Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/log-patrol.mjs 分页偏移死循环，node --test 70 passed, 0 failed。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T01:01:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'BIND_B_COLLAPSED: 排查 src/services/bind-card-import.mjs 绑卡协议导入失败。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T01:01:30Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/bind-card-import.mjs 幂等校验，node --test 35 passed, 0 failed。' }] } }),
+    ].join('\n') + '\n', 'utf8')
+    const fileId = (await import('./harvester-stream-v2.mjs')).computeFileIdentity(plainFile)
+
+    // Realistic v7 state: timelineMigrationVersion absent, v7 erroneously collapsed 1:0 + 0:1 into single 0:1 segment!
+    const scopeKey = computeOutboxScopeKey('http://127.0.0.1:9999', 'u_r9_v7')
+    writeFileSync(join(capDir, `harvester-state-v2-${scopeKey}.json`), JSON.stringify({
+      version: 12,
+      sessions: {
+        [fileId.identity]: {
+          filePath: plainFile,
+          readOffset: fileId.size,
+          lastToggleSignature: '0:1',
+          mtimeMs: Date.parse('2027-01-01T01:02:00Z'),
+          updatedAt: Date.parse('2027-01-01T01:02:00Z'),
+          meta: { sessionId: 'sess-v7-collapsed', cwd: repoDir },
+          episodeHashes: ['h_a_10', 'h_b_01'],
+        },
+      },
+      receipts: { h_a_10: { status: 'recorded' }, h_b_01: { status: 'recorded' } },
+      episodeScopeAuthz: {
+        h_a_10: { personal_memory_enabled: true, team_experience_enabled: false },
+        h_b_01: { personal_memory_enabled: false, team_experience_enabled: true },
+      },
+      sessionAuthzTimeline: {
+        'sess-v7-collapsed': [{ untilEventTsMs: Date.parse('2027-01-01T01:02:00Z'), personal: false, team: true }],
+      },
+    }, null, 2), 'utf8')
+
+    const sentPayloads = []
+    const mockFetch = async (url, init) => {
+      if (String(url).includes('/harvester/config')) {
+        return { ok: true, status: 200, json: async () => ({ data: { allowed_hosts: ['git.corp.example'], allowed_repo_paths: ['git.corp.example/fin/capital-agent-server'], supports_harvest_preferences: true } }) }
+      }
+      if (String(url).includes('/distill-and-record')) sentPayloads.push(JSON.parse(String(init?.body || '{}')))
+      return { ok: true, status: 200, json: async () => ({ code: 0, ok: true, data: { ok: true, status: 'recorded', docId: 'kn_r9' } }) }
+    }
+
+    // forceRescan on plain file -> 0 sends!
+    await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r9_v7', forceRescan: true, debounceActiveMs: 0, fetchImpl: mockFetch })
+    assert.equal(sentPayloads.length, 0, 'v9 MUST reconcile collapsed v7 timeline fail-closed on forceRescan')
+
+    // Compress to .jsonl.zst & remove plain file -> 0 sends!
+    execSync(`zstd -q -f "${plainFile}" -o "${join(archDir, 'v5-v7-collapsed.jsonl.zst')}"`)
+    rmSync(plainFile)
+    await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r9_v7', debounceActiveMs: 0, fetchImpl: mockFetch })
+    assert.equal(sentPayloads.length, 0, 'v9 MUST reconcile collapsed v7 timeline fail-closed on .jsonl.zst archival')
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+test('Rework R9 #2: copying/restoring file to same path with NEW inode NEVER shortens migratedLegacy boundary to leak B into C', async () => {
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'cap-r9-repro-b-'))
+  try {
+    const repoDir = path.join(tmpRoot, 'capital-agent-server')
+    mkdirSync(repoDir, { recursive: true })
+    execSync('git init && git remote add origin https://git.corp.example/fin/capital-agent-server.git && git config user.email t@t && git config user.name t && git commit --allow-empty -m init', { cwd: repoDir, stdio: 'ignore' })
+
+    const sessDir = join(tmpRoot, '.codex', 'sessions', '2027', '01', '01')
+    const capDir = join(tmpRoot, '.capital-agent')
+    mkdirSync(sessDir, { recursive: true })
+    mkdirSync(capDir, { recursive: true })
+
+    const targetPath = join(sessDir, 'restored-same-path.jsonl')
+    const linesA = [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'sess-repro-b', cwd: repoDir, git: { repository_url: 'https://git.corp.example/fin/capital-agent-server.git' } } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T01:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'REPRO_B_A_DISABLED: 排查 src/services/log-patrol.mjs 巡查超时。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T01:00:30Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/log-patrol.mjs，node --test 70 passed, 0 failed。' }] } }),
+    ]
+    const linesB = [
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T01:01:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'REPRO_B_B_PERSONAL: 排查 src/services/bind-card-import.mjs 绑卡协议导入失败。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T01:01:30Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/bind-card-import.mjs，node --test 35 passed, 0 failed。' }] } }),
+    ]
+    const linesC = [
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T01:05:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'REPRO_B_C_NEW: 排查 YFGDZZ-5650 线下还款入账对账脚本 src/services/repay-reconcile.mjs 异常。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T01:05:30Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/repay-reconcile.mjs，node --test 50 passed, 0 failed。' }] } }),
+    ]
+    const offsetAfterA = Buffer.byteLength(linesA.join('\n') + '\n')
+    // Write a brand-new file (NEW inode!) at targetPath containing A + B + C
+    writeFileSync(targetPath, [...linesA, ...linesB, ...linesC].join('\n') + '\n', 'utf8')
+
+    // Legacy v5 state references OLD inode ('oldhead:999999'), with disabledFloorsByPath[targetPath] = offsetAfterA
+    const scopeKey = computeOutboxScopeKey('http://127.0.0.1:9999', 'u_r9_b')
+    writeFileSync(join(capDir, `harvester-state-v2-${scopeKey}.json`), JSON.stringify({
+      version: 12,
+      sessions: {
+        'oldhead:999999': {
+          filePath: targetPath,
+          readOffset: offsetAfterA + Buffer.byteLength(linesB.join('\n') + '\n'),
+          lastToggleSignature: '1:0',
+          mtimeMs: Date.parse('2027-01-01T01:02:00Z'),
+          updatedAt: Date.parse('2027-01-01T01:02:00Z'),
+          meta: { sessionId: 'sess-repro-b', cwd: repoDir },
+          episodeHashes: ['h_b_only'],
+        },
+      },
+      receipts: { h_b_only: { status: 'recorded' } },
+      disabledFloorsByPath: { [targetPath]: offsetAfterA },
+      disabledSessions: { 'sess-repro-b': { disabledUntilMs: Date.parse('2027-01-01T01:00:45Z') } },
+      episodeScopeAuthz: { h_b_only: { personal_memory_enabled: true, team_experience_enabled: false } },
+    }, null, 2), 'utf8')
+
+    const sentPayloads = []
+    const mockFetch = async (url, init) => {
+      if (String(url).includes('/harvester/config')) {
+        return { ok: true, status: 200, json: async () => ({ data: { allowed_hosts: ['git.corp.example'], allowed_repo_paths: ['git.corp.example/fin/capital-agent-server'], supports_harvest_preferences: true } }) }
+      }
+      if (String(url).includes('/distill-and-record')) sentPayloads.push(JSON.parse(String(init?.body || '{}')))
+      return { ok: true, status: 200, json: async () => ({ code: 0, ok: true, data: { ok: true, status: 'recorded', docId: `kn_rb_${sentPayloads.length}` } }) }
+    }
+
+    const r = await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r9_b', debounceActiveMs: 0, fetchImpl: mockFetch })
+    assert.notEqual(r.skipped, true)
+    assert.equal(sentPayloads.length, 1, 'restored file with new inode MUST send ONLY C (never B+C!)')
+    assert.match(sentPayloads[0].excerpt, /REPRO_B_C_NEW/)
+    assert.doesNotMatch(sentPayloads[0].excerpt, /REPRO_B_A_DISABLED|REPRO_B_B_PERSONAL/)
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+test('Rework R9 #3: all 7 R8-review verification-revocation & personal-possessive rows pass cleanly', () => {
+  const baseTurns = [
+    { role: 'user', text: '排查 src/services/log-patrol.mjs 巡查超时根因并修复分页边界，上线验证一下。' },
+    { role: 'assistant', text: '已修复 src/services/log-patrol.mjs 分页偏移问题，node --test 70 passed, 0 failed，线上验证通过。' },
+  ]
+  const evalCase = (userMsg, aiMsg = '收到。') => {
+    const ep = {
+      turns: [...baseTurns, { role: 'user', text: userMsg }, { role: 'assistant', text: aiMsg }],
+      changedFiles: ['src/services/log-patrol.mjs'],
+      allChangedFiles: ['src/services/log-patrol.mjs'],
+    }
+    const seg = segmentEpisodeByTopic(ep)
+    const fmt = scoreAndFormatEpisode(seg.segments[0], {
+      sourceRepo: 'git.corp.example/fin/capital-agent-server',
+      primaryRepo: 'git.corp.example/fin/capital-agent-server',
+      repoRes: { allowed: true, modifiedRepositories: ['git.corp.example/fin/capital-agent-server'] },
+    })
+    return { seg, fmt }
+  }
+
+  for (const priv of [
+    '不对，我的签证还没通过线上审核，什么时候能重新申请？',
+    '我的签证线上验证失败了怎么办？',
+  ]) {
+    const { seg, fmt } = evalCase(priv, '请核对材料后重新提交。')
+    assert.equal(seg.droppedSegments.length, 1, `private possessive MUST be dropped: ${priv}`)
+    assert.ok(fmt)
+    assert.doesNotMatch(JSON.stringify(fmt), /签证|重新/)
+    assert.notEqual(fmt.verificationLevel, 'L0_unverified', `private possessive MUST NOT downgrade R&D L3: ${priv}`)
+  }
+
+  for (const rev of [
+    '生产还没验收，先不要发。',
+    '不对，生产验证失败，先不要发。',
+    '没通过',
+    '线上还没验证，先不要发。',
+    '验收没通过',
+  ]) {
+    const { seg, fmt } = evalCase(rev, '收到，撤回上线结论。')
+    assert.equal(seg.droppedSegments.length, 0, `R&D revocation MUST stay attached: ${rev}`)
+    assert.ok(fmt)
+    assert.equal(fmt.verificationLevel, 'L0_unverified', `R&D revocation MUST downgrade to L0_unverified: ${rev}`)
+  }
+})

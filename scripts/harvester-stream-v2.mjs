@@ -1867,21 +1867,17 @@ export function loadV2State(statePath) {
       const episodeScopeAuthz = parsed.episodeScopeAuthz && typeof parsed.episodeScopeAuthz === 'object' ? parsed.episodeScopeAuthz : {}
       const sessionAuthzTimeline = parsed.sessionAuthzTimeline && typeof parsed.sessionAuthzTimeline === 'object' ? parsed.sessionAuthzTimeline : {}
 
-      // Upgrade migration (v5 -> v6/v7/v8): fail-closed hydration of sessionAuthzTimeline from legacy
-      // disabledSessions, sessions, and episodeScopeAuthz!
-      // Rules:
-      //   1. Only migrate sessions that did NOT already have an explicit sessionAuthzTimeline in the saved state.
-      //   2. Always import disabledSessions[sid] as (false, false) up to disabledUntilMs.
-      //   3. For any activity AFTER disabledUntilMs (up to legacyWatermarkMs = max(mtimeMs, updatedAt)):
-      //      - Inspect ALL episodeScopeAuthz[h] for sess.episodeHashes PLUS sess.lastToggleSignature.
-      //      - If ALL proven scopes agree on a SINGLE unambiguous (p, t) with zero conflicts -> record (p, t) up to legacyWatermarkMs.
-      //      - If scopes conflict (e.g. v5 had 1:0 A then 0:1 B!) OR historical hashes lack proven authz ->
-      //        FAIL-CLOSED: record (false, false) up to legacyWatermarkMs so unprovable legacy history stays local,
-      //        while genuinely NEW events appended AFTER upgrade (ts > legacyWatermarkMs) still harvest normally!
-      const hasPreexistingTimeline = new Set(
-        Object.entries(sessionAuthzTimeline)
-          .filter(([, arr]) => Array.isArray(arr) && arr.length > 0)
-          .map(([sid]) => sid),
+      const timelineMigrationVersion = Number(parsed.timelineMigrationVersion || 0)
+      // Upgrade migration (v5/v6/v7 -> v8/v9): fail-closed reconciliation of sessionAuthzTimeline!
+      // NEVER blindly trust a pre-v9 (timelineMigrationVersion < 2) timeline that collapsed conflicting
+      // v5 scopes (1:0 A -> 0:1 B) into a single segment OR skipped post-disabled restricted history!
+      const isTrustedV2Timeline = timelineMigrationVersion >= 2
+      const hasTrustedPreexistingTimeline = new Set(
+        isTrustedV2Timeline
+          ? Object.entries(sessionAuthzTimeline)
+              .filter(([, arr]) => Array.isArray(arr) && arr.length > 0)
+              .map(([sid]) => sid)
+          : [],
       )
       for (const [sid, rec] of Object.entries(disabledSessions)) {
         const untilMs = Number(rec?.disabledUntilMs || 0)
@@ -1889,33 +1885,52 @@ export function loadV2State(statePath) {
           const existing = Array.isArray(sessionAuthzTimeline[sid]) ? sessionAuthzTimeline[sid] : []
           const alreadyCovered = existing.some(s => !s.personal && !s.team && Number(s.untilEventTsMs || 0) >= untilMs)
           if (!alreadyCovered) {
-            recordSessionAuthzRange(sessionAuthzTimeline, sid, { untilEventTsMs: untilMs, personal: false, team: false })
+            recordSessionAuthzRange(sessionAuthzTimeline, sid, { untilEventTsMs: untilMs, personal: false, team: false, migratedLegacy: true })
           }
         }
       }
       for (const sess of Object.values(sessions)) {
         const sid = String(sess?.meta?.sessionId || '').trim()
-        if (!sid || hasPreexistingTimeline.has(sid)) continue
+        if (!sid || hasTrustedPreexistingTimeline.has(sid)) continue
         const existingSegs = Array.isArray(sessionAuthzTimeline[sid]) ? sessionAuthzTimeline[sid] : []
         const coveredUntilMs = existingSegs.length > 0 ? Number(existingSegs[existingSegs.length - 1].untilEventTsMs || 0) : 0
         const legacyWatermarkMs = Math.max(Number(sess?.mtimeMs || 0), Number(sess?.updatedAt || 0))
-        if (!legacyWatermarkMs || legacyWatermarkMs <= coveredUntilMs) continue
+        if (!legacyWatermarkMs) continue
 
         const sig = String(sess?.lastToggleSignature || '').trim()
         const sigValid = /^[01]:[01]$/.test(sig)
         const hashes = Array.isArray(sess?.episodeHashes) ? sess.episodeHashes : []
+        const distinctHashSigs = new Set()
+        for (const h of hashes) {
+          const a = episodeScopeAuthz[h]
+          if (a && typeof a === 'object') {
+            distinctHashSigs.add(`${a.personal_memory_enabled === true ? 1 : 0}:${a.team_experience_enabled === true ? 1 : 0}`)
+          }
+        }
+        const nonDisabledSegs = existingSegs.filter(s => s.personal || s.team)
+        const hasConflictingCollapsedLegacy = (
+          distinctHashSigs.size > 1
+          && nonDisabledSegs.length < distinctHashSigs.size
+        ) || (
+          sigValid && distinctHashSigs.size > 0 && !distinctHashSigs.has(sig) && nonDisabledSegs.length <= 1
+        )
         const hasRestrictedHistory = (
           coveredUntilMs > 0
           || (sigValid && sig !== '1:1')
-          || hashes.some(h => {
-            const a = episodeScopeAuthz[h]
-            return a && (a.personal_memory_enabled === false || a.team_experience_enabled === false)
-          })
+          || [...distinctHashSigs].some(s => s !== '1:1')
         )
-        // Fail-closed for any legacy pre-timeline session with restricted or mixed history:
-        // keep already-processed pre-upgrade history local up to legacyWatermarkMs (never re-sent or widened on archive/rescan),
-        // while genuinely NEW post-upgrade events (ts > legacyWatermarkMs) continue harvesting normally!
-        if (hasRestrictedHistory) {
+
+        if (hasConflictingCollapsedLegacy) {
+          // A v7-era timeline collapsed multiple conflicting v5 scopes (e.g. 1:0 A + 0:1 B) into 1 segment:
+          // replace pre-watermark segments with fail-closed (false, false) while preserving any strictly newer segments!
+          const afterWatermark = existingSegs.filter(s => Number(s.untilEventTsMs || 0) > legacyWatermarkMs)
+          sessionAuthzTimeline[sid] = [
+            { untilEventTsMs: legacyWatermarkMs, personal: false, team: false, migratedLegacy: true },
+            ...afterWatermark,
+          ]
+        } else if (hasRestrictedHistory && legacyWatermarkMs > coveredUntilMs) {
+          // Fail-closed for any legacy pre-v9 session with restricted history up to legacyWatermarkMs
+          // (never permanently bans genuinely new post-upgrade events with ts > legacyWatermarkMs!)
           recordSessionAuthzRange(sessionAuthzTimeline, sid, {
             untilEventTsMs: legacyWatermarkMs,
             personal: false,
@@ -1927,6 +1942,7 @@ export function loadV2State(statePath) {
 
       return {
         version: HARVESTER_V2_VERSION,
+        timelineMigrationVersion: 2,
         sessions,
         receipts,
         disabledFloors,
@@ -1941,6 +1957,7 @@ export function loadV2State(statePath) {
   } catch {}
   return {
     version: HARVESTER_V2_VERSION,
+    timelineMigrationVersion: 2,
     sessions: {},
     receipts: {},
     disabledFloors: {},

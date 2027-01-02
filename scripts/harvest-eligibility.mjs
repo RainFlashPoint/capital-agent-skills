@@ -33,18 +33,32 @@ const NON_RD_PERSONAL_OR_PRESENTATION_RE = /(?:年度述职|述职报告|述职\
 // Explicit short contextual follow-ups that legitimately continue an active R&D topic
 const SHORT_RD_CONTINUATION_RE = /^(?:继续|好的|可以|行|认可|同意|通过|没问题|上线|合并|发版|再看看|再试试|验证一下|跑一下|改一下|处理一下|修一下|不对[，,。!！\s]*(?:先别改|再看看|换个思路|不是这样|你漏了|重新看)?|先别改|先别动|这个不对|还有问题吗|没有别的问题了)[？?。!！\s]*$/i
 
+// Structural first-person / family possessive subject detector (ZERO private-noun blacklists!):
+// If the user explicitly talks about "我的<non-engineering-noun>" (e.g. "我的签证...", "我的驾照...", "我妈妈的...")
+// without naming a concrete engineering artifact, it is structurally a personal-life topic, NOT an R&D verification negation.
+const ENGINEERING_POSSESSIVE_OBJECT_RE = /^(?:代码|PR|MR|CR|分支|提交|单测|接口|服务|脚本|配置|工单|任务|环境|本地|日志|数据库|构建|发布|部署|仓库|测试|项目|代码库|流水线|容器|节点|集群|模块|页面|组件|表格|按钮|SQL|API|Outbox|Harvester)/i
+function hasPersonalNonRdPossessiveSubject(cleanText) {
+  const s = String(cleanText || '').trim()
+  if (!s) return false
+  if (/(?:我(?:妈|爸|姐|妹|弟|哥|老婆|老公|孩子|儿子|女儿)|家里|家人的)/.test(s)) return true
+  for (const m of s.matchAll(/我的([\u4e00-\u9fa5A-Za-z0-9_-]{1,10})/g)) {
+    const obj = String(m[1] || '').trim()
+    if (obj && !ENGINEERING_POSSESSIVE_OBJECT_RE.test(obj)) return true
+  }
+  return false
+}
+
 // Explicit engineering / release verification negation continuing an active R&D cluster:
-// MUST pair negation/failure with a concrete engineering/release/test/CI/ticket subject!
-// NEVER match generic "审核" or "通过线上" (which matches "我的签证还没通过线上审核")!
-const EXPLICIT_VERIFICATION_NEGATION_RE = /(?:(?:生产|线上(?:环境|验证|验收|发布|部署|接口|服务|回归)|测试|单测|回归|CI|PR|MR|CR|代码评审|构建|发布|上线|发版|工单|用例|脚本|代码|补丁|接口|环境)[^。！？!?\n]{0,12}(?:(?:还没|还未|没有|没|未|不)(?:验证|测试|验收|通过|生效|修复|解决|上线|成功|完成|确认)|(?:验证|验收|测试|单测|回归|构建|发布|上线)(?:失败|报错|挂了|不通过|未通过|没通过)|失败|报错|不通过|未通过|没通过)|(?:还没|还未|没有|没|未)(?:验证|验收|通过)(?:测试|单测|回归|CI|用例)|别上线|暂停上线|回滚|不要关单|误关|漏查|不能直接(?:上线|发版|合入|关闭|关单))/i
-export const PURE_SHORT_NEGATION_RE = /^(?:(?:你搞错了|搞错了|不对|错了)[，,。\s]*)?(?:先)?(?:别发|不要发|先不要发|别改|先别改|先别动|暂停|没通过|未通过|没有通过|没过|失败了|还没验证|未验证|还没验收|未验收|回滚|再看看|重新查|换个思路)(?:[，,。\s]*(?:先)?(?:别发|不要发|先不要发|别改|先别改|再看看))?[，,。!！\s]*$/i
+// MUST pair negation/failure with a concrete engineering/release/test/CI/ticket subject (and NOT a personal possessive subject!).
+const EXPLICIT_VERIFICATION_NEGATION_RE = /(?:(?:生产|线上|测试|单测|回归|CI|PR|MR|CR|代码评审|构建|发布|上线|发版|工单|用例|脚本|代码|补丁|接口|环境)[^。！？!?\n]{0,12}(?:(?:还没|还未|没有|没|未|不)(?:验证|测试|验收|通过|生效|修复|解决|上线|成功|完成|确认)|(?:验证|验收|测试|单测|回归|构建|发布|上线)(?:失败|报错|挂了|不通过|未通过|没通过)|失败|报错|不通过|未通过|没通过)|(?:还没|还未|没有|没|未)(?:验证|验收|通过)(?:测试|单测|回归|CI|用例)|别上线|暂停上线|回滚|不要关单|误关|漏查|不能直接(?:上线|发版|合入|关闭|关单))/i
+export const PURE_SHORT_NEGATION_RE = /^(?:(?:你搞错了|搞错了|不对|错了)[，,。\s]*)?(?:(?:验证|验收|测试|单测|回归|生产|线上)?(?:没通过|未通过|没有通过|没过|失败了?|还没验证|未验证|还没验收|未验收)|(?:先)?(?:别发|不要发|先不要发|别改|先别改|先别动|暂停|回滚|再看看|重新查|换个思路))(?:[，,。\s]*(?:先)?(?:别发|不要发|先不要发|别改|先别改|再看看))?[，,。!！\s]*$/i
 
 // Shared single-source-of-truth engineering verification revocation check (used by BOTH
 // topic segmentation AND scoreAndFormatEpisode so revocation & upload eligibility never drift!)
 export function isEngineeringVerificationRevocation(text) {
   const s = stripInjectedAndTemplateNoise(text)
   if (!s) return false
-  if (NON_RD_PERSONAL_OR_PRESENTATION_RE.test(s)) return false
+  if (NON_RD_PERSONAL_OR_PRESENTATION_RE.test(s) || hasPersonalNonRdPossessiveSubject(s)) return false
   return EXPLICIT_VERIFICATION_NEGATION_RE.test(s) || PURE_SHORT_NEGATION_RE.test(s)
 }
 
