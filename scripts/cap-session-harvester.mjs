@@ -953,40 +953,71 @@ export async function runHarvesterOnce({
     let curPendingEpisode = (forceRescan || wasTruncated || toggleScopeChanged) ? null : (sessionState?.pendingEpisode || null)
     let curLastTurnTopicState = (forceRescan || wasTruncated) ? 'unknown' : (sessionState?.lastTurnTopicState || 'unknown')
 
-    // One-time read-only local metadata reconciliation for pre-v2 pendingEpisode (e.g. R10 -> R11 -> R13 where R11
-    // dropped R10's boolean revocation): inspect ONLY local events in [pending.startTs, pending.endTs] to recover
-    // ordered localVerificationRevocations without re-sending historical episodes or storing any private text!
+    // Multi-batch read-only local metadata reconciliation for pre-v3 pendingEpisode:
+    //   - Covers long sessions (>12,000 events) by looping streamParseSessionDelta strictly across [0, targetReadOffset)
+    //     so revocations in batch 2+ are NEVER missed (even when a trailing revoke_local_only turn sits after pending.endTs!).
+    //   - Also corrects stale R12 lastTurnTopicState='revoke_local_only' when the latest real user turn before
+    //     targetReadOffset is a newer R&D question.
+    //   - Clears __needsLegacyRevocationReconcile ONLY after complete coverage of [0, targetReadOffset)!
     if (curPendingEpisode && curPendingEpisode.__needsLegacyRevocationReconcile) {
-      delete curPendingEpisode.__needsLegacyRevocationReconcile
       const pStart = Number(curPendingEpisode.startTs || 0)
-      const pEnd = Number(curPendingEpisode.endTs || 0)
-      if (!isZstSrc && pStart > 0 && pEnd >= pStart && existsSync(src.path)) {
+      const targetReadOffset = Number(sessionState?.readOffset || curOffset || 0)
+      if (!isZstSrc && pStart > 0 && targetReadOffset > 0 && existsSync(src.path)) {
+        let reconOffset = 0
+        let reconMeta = null
+        let reconComplete = false
+        let reconGuard = 0
+        const windowEvents = []
         try {
-          const reconDelta = await streamParseSessionDelta({
-            filePath: src.path,
-            kind: src.kind,
-            startOffset: 0,
-            existingMeta: null,
-          })
-          const windowEvents = (Array.isArray(reconDelta?.events) ? reconDelta.events : []).filter(ev => {
-            const ts = parseEventTsMs(ev)
-            return Number.isFinite(ts) && ts >= pStart && ts <= pEnd
-          })
-          if (windowEvents.length > 0) {
-            const reconAgg = aggregateEventsIncremental(windowEvents, {
-              initialCwd: curPendingEpisode.cwd || curMeta?.cwd || '',
-              initialPendingEpisode: null,
-              isIntermediateBatch: false,
+          while (reconGuard < 200 && reconOffset < targetReadOffset) {
+            reconGuard += 1
+            const remainingBytes = targetReadOffset - reconOffset
+            const reconDelta = await streamParseSessionDelta({
+              filePath: src.path,
+              kind: src.kind,
+              startOffset: reconOffset,
+              maxBytesPerPass: remainingBytes,
+              existingMeta: reconMeta,
             })
-            const reconCandidate = reconAgg.pendingEpisode || (reconAgg.episodes.length > 0 ? reconAgg.episodes[reconAgg.episodes.length - 1] : null)
-            if (reconCandidate && Array.isArray(reconCandidate.turns) && reconCandidate.turns.length > 0) {
-              const reconSeg = segmentEpisodeByTopic(reconCandidate)
-              const lastSeg = reconSeg.segments.length > 0 ? reconSeg.segments[reconSeg.segments.length - 1] : null
-              if (lastSeg && Array.isArray(lastSeg.localVerificationRevocations) && lastSeg.localVerificationRevocations.length > 0) {
-                curPendingEpisode.localVerificationRevocations = lastSeg.localVerificationRevocations
+            reconMeta = reconDelta?.meta || reconMeta
+            for (const ev of (Array.isArray(reconDelta?.events) ? reconDelta.events : [])) {
+              const ts = parseEventTsMs(ev)
+              if (Number.isFinite(ts) && ts >= pStart) {
+                windowEvents.push(ev)
               }
-              if (reconSeg.lastExchangeLabel === 'revoke_local_only' && curLastTurnTopicState !== 'non_rd') {
-                curLastTurnTopicState = 'revoke_local_only'
+            }
+            const advanced = Number(reconDelta?.nextReadOffset || 0) > reconOffset
+            reconOffset = Number(reconDelta?.nextReadOffset || reconOffset)
+            if (reconOffset >= targetReadOffset || reconDelta?.eofReached) {
+              reconComplete = true
+              break
+            }
+            if (!reconDelta?.stats?.batchPaused || !advanced) {
+              break
+            }
+          }
+          if (reconComplete) {
+            delete curPendingEpisode.__needsLegacyRevocationReconcile
+            if (windowEvents.length > 0) {
+              const reconAgg = aggregateEventsIncremental(windowEvents, {
+                initialCwd: curPendingEpisode.cwd || curMeta?.cwd || '',
+                initialPendingEpisode: null,
+                isIntermediateBatch: false,
+              })
+              const reconCandidate = reconAgg.pendingEpisode || (reconAgg.episodes.length > 0 ? reconAgg.episodes[reconAgg.episodes.length - 1] : null)
+              if (reconCandidate && Array.isArray(reconCandidate.turns) && reconCandidate.turns.length > 0) {
+                const reconSeg = segmentEpisodeByTopic(reconCandidate)
+                const lastSeg = reconSeg.segments.length > 0 ? reconSeg.segments[reconSeg.segments.length - 1] : null
+                if (lastSeg && Array.isArray(lastSeg.localVerificationRevocations) && lastSeg.localVerificationRevocations.length > 0) {
+                  curPendingEpisode.localVerificationRevocations = lastSeg.localVerificationRevocations
+                }
+                if (reconSeg.lastExchangeLabel === 'revoke_local_only' && curLastTurnTopicState !== 'non_rd') {
+                  curLastTurnTopicState = 'revoke_local_only'
+                } else if (reconSeg.lastExchangeLabel === 'rd' && curLastTurnTopicState === 'revoke_local_only') {
+                  // Stale R12 lastTurnTopicState='revoke_local_only' when the latest real user turn before
+                  // readOffset is confirmed to be a newer R&D question -> restore 'rd'!
+                  curLastTurnTopicState = 'rd'
+                }
               }
             }
           }

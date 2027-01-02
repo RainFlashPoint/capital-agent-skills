@@ -1996,14 +1996,14 @@ export function loadV2State(statePath) {
       }
 
       const pendingStateVersion = Number(parsed.pendingStateVersion || 0)
-      const isPreV2PendingState = pendingStateVersion < 2
+      const isPreV3PendingState = pendingStateVersion < 3
 
       // Always upgrade any legacy R10 boolean verificationRevokedByLocalSignal=true on retained pendingEpisode
-      // into ordered localVerificationRevocations (covers both direct R10->R13 and R10->R11/R12->R13 upgrades!).
-      // For pre-v2 states (R10/R11/R12), also:
+      // into ordered localVerificationRevocations (covers R10->R14 and R10->R11/R12/R13->R14 upgrades!).
+      // For pre-v3 states (R10/R11/R12/R13), also:
       //   1) Restore lastTurnTopicState='revoke_local_only' when the cached tail ends on a local revocation;
-      //   2) Mark pre-v2 pendingEpisodes without localVerificationRevocations for one-time local metadata reconciliation
-      //      so any revocation dropped by R11 is recovered cleanly without re-sending history.
+      //   2) Mark pre-v3 pendingEpisodes without localVerificationRevocations (including 1-turn R&D questions saved
+      //      with stale R12 lastTurnTopicState='revoke_local_only') for multi-batch read-only local reconciliation.
       for (const sess of Object.values(sessions)) {
         const pe = sess?.pendingEpisode
         if (!pe || typeof pe !== 'object') continue
@@ -2014,7 +2014,7 @@ export function loadV2State(statePath) {
           }
           delete pe.verificationRevokedByLocalSignal
         }
-        if (isPreV2PendingState) {
+        if (isPreV3PendingState) {
           const revs = Array.isArray(pe.localVerificationRevocations) ? pe.localVerificationRevocations : []
           const turnCount = Array.isArray(pe.turns) ? pe.turns.length : 0
           const lastRev = revs.length > 0 ? revs[revs.length - 1] : null
@@ -2022,7 +2022,7 @@ export function loadV2State(statePath) {
             if (sess.lastTurnTopicState !== 'non_rd') {
               sess.lastTurnTopicState = 'revoke_local_only'
             }
-          } else if (revs.length === 0 && turnCount >= 2) {
+          } else if (revs.length === 0 && turnCount >= 1) {
             pe.__needsLegacyRevocationReconcile = true
           }
         }
@@ -2031,7 +2031,7 @@ export function loadV2State(statePath) {
       return {
         version: HARVESTER_V2_VERSION,
         timelineMigrationVersion: 4,
-        pendingStateVersion: 2,
+        pendingStateVersion: 3,
         sessions,
         receipts,
         disabledFloors,
@@ -2047,7 +2047,7 @@ export function loadV2State(statePath) {
   return {
     version: HARVESTER_V2_VERSION,
     timelineMigrationVersion: 4,
-    pendingStateVersion: 2,
+    pendingStateVersion: 3,
     sessions: {},
     receipts: {},
     disabledFloors: {},
