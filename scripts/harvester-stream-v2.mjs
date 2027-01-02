@@ -17,6 +17,7 @@ import {
 import { basename, dirname } from 'node:path'
 import * as zlib from 'node:zlib'
 import {
+  CONTENT_ELIGIBILITY_VERSION,
   PURE_SHORT_NEGATION_RE,
   assessEnterpriseRdEligibility,
   assessOutboxItemEligibility,
@@ -26,6 +27,7 @@ import {
 } from './harvest-eligibility.mjs'
 
 export {
+  CONTENT_ELIGIBILITY_VERSION,
   PURE_SHORT_NEGATION_RE,
   assessEnterpriseRdEligibility,
   assessOutboxItemEligibility,
@@ -971,6 +973,17 @@ function makeEmptyEpisode(index, cwd = '', ts = 0) {
 
 function hydratePendingEpisode(raw, { maxTurns = 128 } = {}) {
   if (!raw || typeof raw !== 'object' || !Array.isArray(raw.turns) || raw.turns.length === 0) return null
+  const trimmedCount = Math.max(0, raw.turns.length - maxTurns)
+  const localVerificationRevocations = Array.isArray(raw.localVerificationRevocations)
+    ? raw.localVerificationRevocations
+        .filter(r => r && typeof r === 'object')
+        .map(r => ({
+          ts: Number(r.ts || 0),
+          afterTurnCount: Math.max(0, Number(r.afterTurnCount || 0) - trimmedCount),
+          reason: String(r.reason || 'revocation_signal_only_local_text'),
+        }))
+        .slice(-16)
+    : []
   return {
     index: 0,
     cwd: String(raw.cwd || ''),
@@ -988,11 +1001,23 @@ function hydratePendingEpisode(raw, { maxTurns = 128 } = {}) {
     jiraKeys: new Set(Array.isArray(raw.jiraKeys) ? raw.jiraKeys.slice(0, 5) : []),
     exceptionNames: new Set(Array.isArray(raw.exceptionNames) ? raw.exceptionNames.slice(0, 5) : []),
     referencedFiles: new Set(Array.isArray(raw.allReferencedFiles || raw.referencedFiles) ? (raw.allReferencedFiles || raw.referencedFiles).slice(0, 500) : []),
+    ...(localVerificationRevocations.length > 0 ? { localVerificationRevocations } : {}),
   }
 }
 
 function serializePendingEpisode(ep, { redactTurns = true, maxTurns = 32 } = {}) {
   if (!ep || !Array.isArray(ep.turns) || ep.turns.length === 0) return null
+  const trimmedCount = Math.max(0, ep.turns.length - maxTurns)
+  const localVerificationRevocations = Array.isArray(ep.localVerificationRevocations)
+    ? ep.localVerificationRevocations
+        .filter(r => r && typeof r === 'object')
+        .map(r => ({
+          ts: Number(r.ts || 0),
+          afterTurnCount: Math.max(0, Number(r.afterTurnCount || 0) - trimmedCount),
+          reason: String(r.reason || 'revocation_signal_only_local_text'),
+        }))
+        .slice(-16)
+    : []
   return {
     cwd: String(ep.cwd || ''),
     startTs: Number(ep.startTs || 0),
@@ -1011,12 +1036,23 @@ function serializePendingEpisode(ep, { redactTurns = true, maxTurns = 32 } = {})
     exceptionNames: [...(ep.exceptionNames || [])].slice(0, 5),
     referencedFiles: [...(ep.referencedFiles || [])].slice(0, 15),
     allReferencedFiles: [...new Set(ep.allReferencedFiles || ep.referencedFiles || [])].slice(0, 500),
+    ...(localVerificationRevocations.length > 0 ? { localVerificationRevocations } : {}),
   }
 }
 
 function finalizeEpisodeShape(ep, idx) {
   const fullChanged = [...new Set(ep.allChangedFiles || ep.changedFiles || [])].slice(0, 500)
   const fullReferenced = [...new Set(ep.allReferencedFiles || ep.referencedFiles || [])].slice(0, 500)
+  const localVerificationRevocations = Array.isArray(ep.localVerificationRevocations)
+    ? ep.localVerificationRevocations
+        .filter(r => r && typeof r === 'object')
+        .map(r => ({
+          ts: Number(r.ts || 0),
+          afterTurnCount: Number(r.afterTurnCount || 0),
+          reason: String(r.reason || 'revocation_signal_only_local_text'),
+        }))
+        .slice(-16)
+    : []
   return {
     index: idx,
     cwd: ep.cwd,
@@ -1032,6 +1068,7 @@ function finalizeEpisodeShape(ep, idx) {
     exceptionNames: [...ep.exceptionNames].slice(0, 5),
     referencedFiles: fullReferenced.slice(0, 15),
     allReferencedFiles: fullReferenced,
+    ...(localVerificationRevocations.length > 0 ? { localVerificationRevocations } : {}),
   }
 }
 
@@ -1305,6 +1342,14 @@ export function scoreAndFormatEpisode(ep, {
   let bestVerified = { level: 'L0_unverified', rank: 0, evidence: '' }
   let hasBizDomain = false
 
+  const localRevocations = Array.isArray(ep.localVerificationRevocations) ? ep.localVerificationRevocations : []
+  const isTurnRevokedByLocalSignal = (turnIdx, turnTs) => localRevocations.some(rev => {
+    const revTs = Number(rev?.ts || 0)
+    const revAfter = Number(rev?.afterTurnCount || 0)
+    if (revTs > 0 && turnTs > 0) return revTs >= turnTs
+    return revAfter > turnIdx
+  })
+
   for (let i = 0; i < turns.length; i += 1) {
     const t = turns[i]
     const txt = String(t.text || '').trim()
@@ -1341,7 +1386,10 @@ export function scoreAndFormatEpisode(ep, {
       }
       const ver = assessVerificationLevel(txt, { primarySlug: effectivePrimarySlug, otherRepoSlugs })
       if (ver.rank > 0) {
-        if (ver.rank >= bestVerified.rank) bestVerified = ver
+        // Only accept verification evidence that was NOT revoked by a later local revocation signal!
+        if (!isTurnRevokedByLocalSignal(i, Number(t.ts || 0)) && ver.rank >= bestVerified.rank) {
+          bestVerified = ver
+        }
       } else if (NEGATED_VERIFIED_RE.test(txt)) {
         bestVerified = { level: 'L0_unverified', rank: 0, evidence: '' }
       }
@@ -1349,12 +1397,6 @@ export function scoreAndFormatEpisode(ep, {
         resolutionLines.push(txt.slice(0, 750))
       }
     }
-  }
-
-  // If topic segmentation recorded a local structured revocation signal (without uploading uncertain raw text),
-  // downgrade bestVerified to L0_unverified so unverified claims never promote!
-  if (ep.verificationRevokedByLocalSignal && bestVerified.rank > 0) {
-    bestVerified = { level: 'L0_unverified', rank: 0, evidence: '' }
   }
 
   // Compute deterministic L0 value score (zero LLM cost)
@@ -1874,12 +1916,11 @@ export function loadV2State(statePath) {
       const sessionAuthzTimeline = parsed.sessionAuthzTimeline && typeof parsed.sessionAuthzTimeline === 'object' ? parsed.sessionAuthzTimeline : {}
 
       const timelineMigrationVersion = Number(parsed.timelineMigrationVersion || 0)
-      // Upgrade migration (v5/v6/v7/v8/v9 -> v10, timelineMigrationVersion >= 3):
-      // Strict conservative fail-closed cutoff for ANY pre-v10 session with restricted/mixed history!
-      // Older versions could collapse conflicting historical scopes (e.g. v5 1:0 A + 0:1 B -> v7/v8/v9 2-segment timeline
-      // after appending C) in ways that segment-count heuristics cannot prove. Never guess or re-upload unproven legacy
-      // segments; protect all pre-upgrade history up to cutoffMs while allowing genuinely new post-upgrade events!
-      const isTrustedV3Timeline = timelineMigrationVersion >= 3
+      // Upgrade migration (v5..v10 -> v11, timelineMigrationVersion >= 4):
+      // Strict conservative fail-closed cutoff for ANY pre-v11 session with restricted/mixed history,
+      // AND synchronously clear any cached pendingEpisode overlapping the protected cutoff so old history
+      // (e.g. C) NEVER re-merges with new post-upgrade work (D) when keeping the same single-side toggle!
+      const isTrustedV4Timeline = timelineMigrationVersion >= 4
       for (const [sid, rec] of Object.entries(disabledSessions)) {
         const untilMs = Number(rec?.disabledUntilMs || 0)
         if (sid && untilMs > 0) {
@@ -1890,7 +1931,7 @@ export function loadV2State(statePath) {
           }
         }
       }
-      if (!isTrustedV3Timeline) {
+      if (!isTrustedV4Timeline) {
         const watermarkBySid = new Map()
         const restrictedSids = new Set()
 
@@ -1914,7 +1955,7 @@ export function loadV2State(statePath) {
         for (const sess of Object.values(sessions)) {
           const sid = String(sess?.meta?.sessionId || '').trim()
           if (!sid) continue
-          const legacyWatermarkMs = Math.max(Number(sess?.mtimeMs || 0), Number(sess?.updatedAt || 0))
+          const legacyWatermarkMs = Math.max(Number(sess?.mtimeMs || 0), Number(sess?.updatedAt || 0), Number(sess?.pendingEpisode?.endTs || 0))
           if (legacyWatermarkMs > 0) {
             watermarkBySid.set(sid, Math.max(watermarkBySid.get(sid) || 0, legacyWatermarkMs))
           }
@@ -1944,11 +1985,20 @@ export function loadV2State(statePath) {
             { untilEventTsMs: cutoffMs, personal: false, team: false, migratedLegacy: true },
           ]
         }
+
+        // Synchronously clear any cached pendingEpisode overlapping a protected cutoff!
+        for (const sess of Object.values(sessions)) {
+          const sid = String(sess?.meta?.sessionId || '').trim()
+          if (!sid || !sess?.pendingEpisode) continue
+          if (restrictedSids.has(sid)) {
+            sess.pendingEpisode = null
+          }
+        }
       }
 
       return {
         version: HARVESTER_V2_VERSION,
-        timelineMigrationVersion: 3,
+        timelineMigrationVersion: 4,
         sessions,
         receipts,
         disabledFloors,
@@ -1963,7 +2013,7 @@ export function loadV2State(statePath) {
   } catch {}
   return {
     version: HARVESTER_V2_VERSION,
-    timelineMigrationVersion: 3,
+    timelineMigrationVersion: 4,
     sessions: {},
     receipts: {},
     disabledFloors: {},
@@ -2004,6 +2054,7 @@ const TERMINAL_RECEIPT_STATUSES = new Set([
   'quarantined_sensitive_risk',
   'quarantined_non_rd',
   'quarantined_unproven_legacy_authz',
+  'quarantined_legacy_content_rules',
 ])
 
 export function countUnconfirmedOutbox(outboxPath, receipts = {}, {

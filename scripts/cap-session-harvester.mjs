@@ -25,6 +25,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { readClientConfig } from './client-delivery.mjs'
 import {
+  CONTENT_ELIGIBILITY_VERSION,
   HARVESTER_V2_VERSION,
   MAX_OUTBOX_BACKPRESSURE,
   aggregateEventsIncremental,
@@ -1064,6 +1065,17 @@ export async function runHarvesterOnce({
           }
         }
       }
+      // Defense-in-depth: NEVER carry over a cached pendingEpisode that overlaps a disabled/migratedLegacy segment!
+      if (curPendingEpisode && Array.isArray(timelineForSession) && timelineForSession.length > 0) {
+        const pendingStartMs = Number(curPendingEpisode.startTs || 0)
+        const pendingEndMs = Number(curPendingEpisode.endTs || pendingStartMs)
+        const overlapsDisabled = timelineForSession.some(
+          seg => !seg.personal && !seg.team && Number(seg.untilEventTsMs || 0) >= Math.min(pendingStartMs, pendingEndMs),
+        )
+        if (overlapsDisabled) {
+          curPendingEpisode = null
+        }
+      }
       const authzSlices = partitionEventsBySessionAuthz(
         filteredDeltaEvents,
         timelineForSession,
@@ -1266,6 +1278,7 @@ export async function runHarvesterOnce({
             commitSha,
             branch,
             enqueuedPreferences: boundEnqueuedPrefs,
+            contentEligibilityVersion: CONTENT_ELIGIBILITY_VERSION,
             enqueuedAt: Date.now(),
           }))
           fileExtracted += 1
@@ -1437,8 +1450,24 @@ export async function runHarvesterOnce({
     // Pre-send security gate #2: final unified redaction pass over ALL outbound fields
     const item = sanitizeEpisodePayload(rawItem)
 
-    // Pre-send security gate #2b (P0-1): re-verify enterprise R&D eligibility on cached/legacy outbox items!
-    // Stores ONLY reason code (never private raw text).
+    // Pre-send security gate #2b (P0-1): re-verify content rules version & enterprise R&D eligibility on Outbox items!
+    // Legacy Outbox items written under older content eligibility rules cannot prove they passed current
+    // topic segmentation & revocation isolation -> quarantine locally & exit auto-retry (zero raw private text stored).
+    if (Number(rawItem.contentEligibilityVersion || 0) < CONTENT_ELIGIBILITY_VERSION) {
+      summary.quarantinedNonRd += 1
+      summary.skippedNonDev += 1
+      summary.localRejectedReasons = summary.localRejectedReasons || {}
+      summary.localRejectedReasons.legacy_content_rules_version = (summary.localRejectedReasons.legacy_content_rules_version || 0) + 1
+      v2State.receipts[rawItem.episodeHash] = {
+        status: 'quarantined_legacy_content_rules',
+        sourcePath: rawItem.sourcePath || '',
+        episodeId: rawItem.episodeId,
+        reason: 'legacy_content_rules_version',
+        updatedAt: Date.now(),
+      }
+      continue
+    }
+
     const outboxElig = assessOutboxItemEligibility(item)
     if (!outboxElig.eligible) {
       summary.quarantinedNonRd += 1

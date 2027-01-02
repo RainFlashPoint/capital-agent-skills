@@ -33,6 +33,8 @@ const NON_RD_PERSONAL_OR_PRESENTATION_RE = /(?:年度述职|述职报告|述职\
 // Explicit short contextual follow-ups that legitimately continue an active R&D topic
 const SHORT_RD_CONTINUATION_RE = /^(?:继续|好的|可以|行|认可|同意|通过|没问题|上线|合并|发版|再看看|再试试|验证一下|跑一下|改一下|处理一下|修一下|不对[，,。!！\s]*(?:先别改|再看看|换个思路|不是这样|你漏了|重新看)?|先别改|先别动|这个不对|还有问题吗|没有别的问题了)[？?。!！\s]*$/i
 
+export const CONTENT_ELIGIBILITY_VERSION = 2
+
 // Family / personal-life relation guard (no open-ended private-noun keyword list, no "我的" possessive heuristic!)
 const FAMILY_OR_HOUSEHOLD_RE = /(?:我(?:妈|爸|姐|妹|弟|哥|老婆|老公|孩子|儿子|女儿)|妈妈的|爸爸的|家里的|家人的)/
 
@@ -49,7 +51,11 @@ const UNAMBIGUOUS_ENG_REVOCATION_RE = /(?:(?:生产|单测|单元测试|回归|(
 // unknown Chinese noun (e.g. "签证线上验证" / "驾照测试" / "护照线上核验" where "线上" is just an adverbial modifier!).
 const CLAUSE_BOUNDARY_ENG_SUBJECT_RE = /(?:^|[，,。；;！!？?\s]|(?:你搞错了|搞错了|不对|错了|不是这样|我的意思是|意思是|其实|但是|不过|现在|目前|这边|刚才|刚刚|这个|那个|本次|这次|当前|还是|依然|仍然|确实|真的)[，,。!！:：\s]*)(?:线上|测试|验证|验收|环境)(?=[^。！？!?\n，,]{0,12}(?:(?:还没|还未|没有|没|未|不)(?:验证|测试|验收|通过|生效|修复|解决|上线|成功|完成|确认)|(?:验证|验收|测试|单测|回归|构建|发布|上线)(?:失败|报错|挂了|不通过|未通过|没通过)|失败|不通过|未通过|没通过))/i
 
-const RELEASE_STOP_ACTION_RE = /(?:别上线|暂停上线|回滚|不要关单|误关|漏查|先不要发|先别发|不要发|别发|先别合|不能直接(?:上线|发版|合入|关闭|关单))/i
+// Split unambiguously engineering stop actions from generic hold phrases ("先别发" / "先不要发"):
+// Generic hold phrases in a longer sentence MUST be paired with an engineering subject/signal/anchor,
+// so "婚礼请柬先别发，日期还没定。" is NEVER misread as a release hold while "先别发" and "上线包先别发，测试还没验收。" work!
+const EXPLICIT_ENG_STOP_ACTION_RE = /(?:别上线|暂停上线|回滚|不要关单|误关|漏查|先别合|不能直接(?:上线|发版|合入|关闭|关单))/i
+const GENERIC_STOP_HOLD_RE = /(?:先不要发|先别发|不要发|别发)/i
 
 export const PURE_SHORT_NEGATION_RE = /^(?:(?:你搞错了|搞错了|不对|错了|我的意思是)[，,。\s]*)?(?:(?:验证|验收|测试|单测|回归|生产|线上)?(?:没通过|未通过|没有通过|没过|失败了?|还没验证|未验证|还没验收|未验收)|(?:先)?(?:别发|不要发|先不要发|别改|先别改|先别动|暂停|回滚|再看看|重新查|换个思路))(?:[，,。\s]*(?:先)?(?:别发|不要发|先不要发|别改|先别改|再看看))?[，,。!！\s]*$/i
 
@@ -78,15 +84,17 @@ export function assessVerificationRevocation(text, activeRdAnchors = null) {
   const hasUnambiguousEngSubject = UNAMBIGUOUS_ENG_SUBJECT_RE.test(s)
   const hasUnambiguousEngRevocation = UNAMBIGUOUS_ENG_REVOCATION_RE.test(s)
   const hasClauseBoundaryEngSubject = CLAUSE_BOUNDARY_ENG_SUBJECT_RE.test(s)
-  const hasStopAction = RELEASE_STOP_ACTION_RE.test(s)
+  const hasExplicitEngStop = EXPLICIT_ENG_STOP_ACTION_RE.test(s)
+  const hasGenericHold = GENERIC_STOP_HOLD_RE.test(s)
+  const hasStopAction = hasExplicitEngStop || hasGenericHold
 
   // A new-topic help-seeking question ("...怎么办？" / "...什么时候能重新申请？") with ZERO concrete
   // R&D artifacts, ZERO unambiguous engineering subject, and ZERO active R&D anchor is NEVER a revocation!
-  if (PERSONAL_HELP_QUESTION_RE.test(s) && !hasUnambiguousEngSubject && !hasStopAction && sig.strongOps === 0 && sig.systemHits === 0 && !hasActiveAnchor) {
+  if (PERSONAL_HELP_QUESTION_RE.test(s) && !hasUnambiguousEngSubject && !hasExplicitEngStop && sig.strongOps === 0 && sig.systemHits === 0 && !hasActiveAnchor) {
     return { revokeVerification: false, allowRawTextUpload: false, reason: 'unrelated_help_question' }
   }
 
-  // Case A: Explicit unambiguous engineering subject paired with negation/failure (or stop action)
+  // Case A: Explicit unambiguous engineering subject paired with negation/failure (or stop/hold action)
   if (hasUnambiguousEngRevocation || (hasUnambiguousEngSubject && hasStopAction)) {
     return { revokeVerification: true, allowRawTextUpload: true, reason: 'unambiguous_eng_revocation' }
   }
@@ -103,9 +111,14 @@ export function assessVerificationRevocation(text, activeRdAnchors = null) {
     }
   }
 
-  // Case C: Explicit release/ticket stop action (e.g. "别上线", "回滚", "不要关单") without personal-life framing
-  if (hasStopAction && !PERSONAL_HELP_QUESTION_RE.test(s)) {
+  // Case C: Unambiguously engineering stop action (e.g. "别上线", "回滚", "不要关单")
+  // Generic "先别发" in a multi-word sentence with an unknown subject (e.g. "婚礼请柬先别发，日期还没定。")
+  // requires positive R&D signals or active task anchor overlap!
+  if (hasExplicitEngStop && !PERSONAL_HELP_QUESTION_RE.test(s)) {
     return { revokeVerification: true, allowRawTextUpload: true, reason: 'release_stop_action' }
+  }
+  if (hasGenericHold && !PERSONAL_HELP_QUESTION_RE.test(s) && (sig.strongOps >= 1 || sig.systemHits >= 1 || hasActiveAnchor)) {
+    return { revokeVerification: true, allowRawTextUpload: true, reason: 'anchored_stop_hold_action' }
   }
 
   return { revokeVerification: false, allowRawTextUpload: false, reason: 'no_eng_revocation' }
@@ -327,24 +340,41 @@ export function segmentEpisodeByTopic(ep) {
     exchanges.push({ startIdx, turns: group, label })
   }
 
+  const existingRevocations = Array.isArray(ep?.localVerificationRevocations)
+    ? ep.localVerificationRevocations
+        .filter(r => r && typeof r === 'object')
+        .map(r => ({
+          ts: Number(r.ts || 0),
+          afterTurnCount: Number(r.afterTurnCount || 0),
+          reason: String(r.reason || 'revocation_signal_only_local_text'),
+        }))
+    : []
+
   const lastExchangeLabel = exchanges.length > 0 ? exchanges[exchanges.length - 1].label : 'unknown'
   const hasAnyNonRd = exchanges.some(ex => ex.label === 'non_rd' || ex.label === 'mixed_inseparable' || ex.label === 'revoke_local_only')
   if (!hasAnyNonRd) {
-    return { segments: [ep], droppedSegments: [], lastExchangeLabel }
+    return {
+      segments: [existingRevocations.length > 0 ? { ...ep, localVerificationRevocations: existingRevocations } : ep],
+      droppedSegments: [],
+      lastExchangeLabel,
+    }
   }
 
   const segments = []
   const droppedSegments = []
   let currentRdExchanges = []
-  let currentSegmentRevokedLocally = false
+  let currentSegmentRevocations = []
 
   const flushRdSegment = () => {
     if (currentRdExchanges.length === 0) {
-      currentSegmentRevokedLocally = false
+      currentSegmentRevocations = []
       return
     }
     const segTurns = currentRdExchanges.flatMap(ex => ex.turns)
     const segTextLower = segTurns.map(t => String(t.text || '')).join('\n').toLowerCase()
+    const segStartIdx = currentRdExchanges[0]?.startIdx ?? 0
+    const segEndIdx = (currentRdExchanges[currentRdExchanges.length - 1]?.startIdx ?? 0)
+      + (currentRdExchanges[currentRdExchanges.length - 1]?.turns?.length ?? 0)
 
     // Scope files/jira/exceptions/commitHints strictly to evidence belonging to THIS segment!
     const filterMentioned = (arr) => (Array.isArray(arr) ? arr : []).filter(item => {
@@ -362,6 +392,18 @@ export function segmentEpisodeByTopic(ep) {
     const segInspPaths = filterMentioned(ep.inspectedLocalPaths)
     const segCommits = filterMentioned(ep.commitHints)
 
+    // Preserve any inherited local revocation metadata overlapping this segment, adjusted to segment-local turn indices
+    const inheritedRevs = existingRevocations
+      .filter(r => r.afterTurnCount > segStartIdx && r.afterTurnCount <= segEndIdx)
+      .map(r => ({ ...r, afterTurnCount: Math.max(0, r.afterTurnCount - segStartIdx) }))
+    const mergedMap = new Map()
+    for (const r of [...inheritedRevs, ...currentSegmentRevocations]) {
+      mergedMap.set(`${r.ts}:${r.afterTurnCount}`, r)
+    }
+    const mergedRevs = [...mergedMap.values()]
+      .sort((a, b) => (a.ts - b.ts) || (a.afterTurnCount - b.afterTurnCount))
+      .slice(-16)
+
     segments.push({
       ...ep,
       turns: segTurns,
@@ -374,10 +416,10 @@ export function segmentEpisodeByTopic(ep) {
       inspectedLocalPaths: segInspPaths,
       commitHints: segCommits,
       topicSegmented: true,
-      ...(currentSegmentRevokedLocally ? { verificationRevokedByLocalSignal: true } : {}),
+      ...(mergedRevs.length > 0 ? { localVerificationRevocations: mergedRevs } : {}),
     })
     currentRdExchanges = []
-    currentSegmentRevokedLocally = false
+    currentSegmentRevocations = []
   }
 
   for (const ex of exchanges) {
@@ -388,9 +430,16 @@ export function segmentEpisodeByTopic(ep) {
         turnCount: ex.turns.length,
       })
     } else if (ex.label === 'revoke_local_only') {
-      // Preserve structured verification revocation on active R&D segment while keeping uncertain raw prose local!
+      // Preserve ordered structured verification revocation metadata (ts + turn position, zero raw prose!)
       if (currentRdExchanges.length > 0) {
-        currentSegmentRevokedLocally = true
+        const prevTurnsCount = currentRdExchanges.reduce((sum, x) => sum + x.turns.length, 0)
+        const lastPrevTurn = currentRdExchanges[currentRdExchanges.length - 1]?.turns?.slice(-1)?.[0]
+        const revTs = Number(ex.turns[0]?.ts || lastPrevTurn?.ts || 0)
+        currentSegmentRevocations.push({
+          ts: revTs,
+          afterTurnCount: prevTurnsCount,
+          reason: 'revocation_signal_only_local_text',
+        })
       }
       droppedSegments.push({
         reason: 'revocation_signal_only_local_text',
@@ -541,26 +590,47 @@ export function assessOutboxItemEligibility(item) {
   const excerptAnchors = extractAnchorTokens(nonCorrRdText)
 
   // Re-verify every humanCorrections / businessConstraints entry individually:
-  // if a legacy outbox item carries an unrelated personal correction (e.g. "你搞错了，我妈妈的寿宴..."), block it!
+  // if a legacy outbox item carries an unrelated personal correction, personal help question,
+  // or unanchored generic stop-hold ("婚礼请柬先别发..."), block it!
+  const isUnanchoredPersonalLine = (cleanStr) => {
+    const lineSig = countDistinctEngineeringSignals(cleanStr)
+    const hasAnchor = [...extractAnchorTokens(cleanStr)].some(tok => tok !== '__active_rd__' && excerptAnchors.has(tok))
+    if (PERSONAL_HELP_QUESTION_RE.test(cleanStr) && !UNAMBIGUOUS_ENG_SUBJECT_RE.test(cleanStr) && !EXPLICIT_ENG_STOP_ACTION_RE.test(cleanStr) && lineSig.strongOps === 0 && lineSig.systemHits === 0 && !hasAnchor) {
+      return 'outbox_unverified_non_rd_question'
+    }
+    if (GENERIC_STOP_HOLD_RE.test(cleanStr) && !PURE_SHORT_NEGATION_RE.test(cleanStr) && !UNAMBIGUOUS_ENG_SUBJECT_RE.test(cleanStr) && !CLAUSE_BOUNDARY_ENG_SUBJECT_RE.test(cleanStr) && !EXPLICIT_ENG_STOP_ACTION_RE.test(cleanStr) && lineSig.strongOps === 0 && lineSig.systemHits === 0 && !hasAnchor) {
+      return 'outbox_unverified_non_rd_stop_hold'
+    }
+    return ''
+  }
+
   for (const corr of [...(Array.isArray(item.humanCorrections) ? item.humanCorrections : []), ...(Array.isArray(item.businessConstraints) ? item.businessConstraints : [])]) {
     const cleanCorr = stripInjectedAndTemplateNoise(corr).replace(/^(?:研发纠正|业务边界\/红线)\s*[:：]\s*/i, '').trim()
     if (cleanCorr.length < 6) continue
-    if (NON_RD_PERSONAL_OR_PRESENTATION_RE.test(cleanCorr) || hasInseparableMixedPivot(cleanCorr)) {
+    if (NON_RD_PERSONAL_OR_PRESENTATION_RE.test(cleanCorr) || FAMILY_OR_HOUSEHOLD_RE.test(cleanCorr) || hasInseparableMixedPivot(cleanCorr)) {
       return { eligible: false, reason: 'outbox_mixed_personal_correction' }
     }
     if (GENERIC_CORRECTION_OPENER_RE.test(cleanCorr) && !isRdLinkedCorrection(cleanCorr, excerptAnchors)) {
       return { eligible: false, reason: 'outbox_unverified_non_rd_correction' }
+    }
+    const nonRdReason = isUnanchoredPersonalLine(cleanCorr)
+    if (nonRdReason) {
+      return { eligible: false, reason: nonRdReason }
     }
   }
   // Check individual excerpt lines/clauses for piggybacked non-R&D personal questions or corrections
   for (const line of rawExcerptLines) {
     const cleanLine = stripInjectedAndTemplateNoise(line).replace(/^(?:\[(?:用户|AI|助手|研发纠偏)\]|(?:用户|AI|助手|研发纠正)\s*[:：])\s*/i, '').trim()
     if (cleanLine.length < 8) continue
-    if (NON_RD_PERSONAL_OR_PRESENTATION_RE.test(cleanLine) || hasInseparableMixedPivot(cleanLine)) {
+    if (NON_RD_PERSONAL_OR_PRESENTATION_RE.test(cleanLine) || FAMILY_OR_HOUSEHOLD_RE.test(cleanLine) || hasInseparableMixedPivot(cleanLine)) {
       return { eligible: false, reason: 'outbox_mixed_inseparable_line' }
     }
     if (GENERIC_CORRECTION_OPENER_RE.test(cleanLine) && !isRdLinkedCorrection(cleanLine, excerptAnchors)) {
       return { eligible: false, reason: 'outbox_unverified_non_rd_correction_line' }
+    }
+    const nonRdReason = isUnanchoredPersonalLine(cleanLine)
+    if (nonRdReason) {
+      return { eligible: false, reason: `${nonRdReason}_line` }
     }
     if (TOPIC_PIVOT_RE.test(cleanLine)) {
       const lineSig = countDistinctEngineeringSignals(cleanLine)
