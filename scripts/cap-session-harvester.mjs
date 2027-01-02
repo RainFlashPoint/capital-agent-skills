@@ -962,11 +962,12 @@ export async function runHarvesterOnce({
     if (curPendingEpisode && curPendingEpisode.__needsLegacyRevocationReconcile) {
       const pStart = Number(curPendingEpisode.startTs || 0)
       const targetReadOffset = Number(sessionState?.readOffset || curOffset || 0)
+      let reconComplete = false
       if (!isZstSrc && pStart > 0 && targetReadOffset > 0 && existsSync(src.path)) {
         let reconOffset = 0
         let reconMeta = null
-        let reconComplete = false
         let reconGuard = 0
+        let enteredWindow = false
         const windowEvents = []
         try {
           while (reconGuard < 200 && reconOffset < targetReadOffset) {
@@ -978,11 +979,16 @@ export async function runHarvesterOnce({
               startOffset: reconOffset,
               maxBytesPerPass: remainingBytes,
               existingMeta: reconMeta,
+              allowCompleteTailWithoutNewline: true,
             })
             reconMeta = reconDelta?.meta || reconMeta
             for (const ev of (Array.isArray(reconDelta?.events) ? reconDelta.events : [])) {
               const ts = parseEventTsMs(ev)
               if (Number.isFinite(ts) && ts >= pStart) {
+                enteredWindow = true
+                windowEvents.push(ev)
+              } else if (enteredWindow && (!Number.isFinite(ts) || ts <= 0)) {
+                // Preserve timestamp-less events occurring after pStart (never silently drop a missing-ts correction!)
                 windowEvents.push(ev)
               }
             }
@@ -1022,6 +1028,10 @@ export async function runHarvesterOnce({
             }
           }
         } catch {}
+      }
+      // Fail-closed: NEVER proceed with incremental harvesting on a file whose legacy state could not be verified!
+      if (!reconComplete) {
+        continue
       }
     }
     let fileExtracted = 0
