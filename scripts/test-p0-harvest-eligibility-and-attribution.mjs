@@ -2410,3 +2410,317 @@ test('Rework R10 #2: all 6 R9-review rows + paired variants work cleanly WITHOUT
   assert.equal(uncertain.fmt.verificationLevel, 'L0_unverified', 'structured revocation signal MUST still downgrade L3 -> L0')
   assert.doesNotMatch(JSON.stringify(uncertain.fmt), /具体怎么安排细节/, 'uncertain raw prose MUST NOT enter excerpt or humanCorrections')
 })
+
+test('Rework R11 #1: legacy Outbox retry blocks pre-v2 content rules & "婚礼请柬先别发" is isolated while "上线包先别发" and standalone "先别发" revoke L3', async () => {
+  const baseTurns = [
+    { role: 'user', text: '排查 src/services/log-patrol.mjs 巡查超时根因并修复分页边界，上线验证一下。' },
+    { role: 'assistant', text: '已修复 src/services/log-patrol.mjs 分页偏移问题，node --test 70 passed, 0 failed，生产验证通过。' },
+  ]
+  const evalCase = (userMsg, aiMsg = '收到。') => {
+    const ep = {
+      turns: [...baseTurns, { role: 'user', text: userMsg }, { role: 'assistant', text: aiMsg }],
+      changedFiles: ['src/services/log-patrol.mjs'],
+      allChangedFiles: ['src/services/log-patrol.mjs'],
+    }
+    const seg = segmentEpisodeByTopic(ep)
+    const fmt = scoreAndFormatEpisode(seg.segments[0], {
+      sourceRepo: 'git.corp.example/fin/capital-agent-server',
+      primaryRepo: 'git.corp.example/fin/capital-agent-server',
+      repoRes: { allowed: true, modifiedRepositories: ['git.corp.example/fin/capital-agent-server'] },
+    })
+    return { seg, fmt }
+  }
+
+  // 1) "婚礼请柬先别发，日期还没定。" MUST be isolated locally and keep L3
+  const wedding = evalCase('婚礼请柬先别发，日期还没定。', '好的，等你确认日期。')
+  assert.equal(wedding.seg.droppedSegments.length, 1)
+  assert.ok(wedding.fmt)
+  assert.doesNotMatch(JSON.stringify(wedding.fmt), /婚礼|请柬|日期还没定/)
+  assert.notEqual(wedding.fmt.verificationLevel, 'L0_unverified')
+
+  // 2) "上线包先别发，测试还没验收。" and standalone "先别发" MUST revoke to L0_unverified
+  for (const rev of ['上线包先别发，测试还没验收。', '先别发']) {
+    const { seg, fmt } = evalCase(rev, '收到，暂缓发布。')
+    assert.equal(seg.droppedSegments.length, 0, `R&D stop MUST stay attached: ${rev}`)
+    assert.ok(fmt)
+    assert.equal(fmt.verificationLevel, 'L0_unverified', `R&D stop MUST revoke L3: ${rev}`)
+  }
+
+  // 3) Direct assessOutboxItemEligibility catches piggybacked personal question & unanchored stop-hold
+  const directVisa = assessOutboxItemEligibility({
+    excerpt: '排查 src/services/log-patrol.mjs 巡查超时。\n[用户] 签证线上验证失败了怎么办？',
+    humanCorrections: ['签证线上验证失败了怎么办？'],
+    changedFiles: ['src/services/log-patrol.mjs'],
+  })
+  assert.equal(directVisa.eligible, false)
+  const directWedding = assessOutboxItemEligibility({
+    excerpt: '排查 src/services/log-patrol.mjs 巡查超时。\n[用户] 婚礼请柬先别发，日期还没定。',
+    humanCorrections: ['婚礼请柬先别发，日期还没定。'],
+    changedFiles: ['src/services/log-patrol.mjs'],
+  })
+  assert.equal(directWedding.eligible, false)
+
+  // 4) Real Outbox retry after R9 network failure: pre-v2 Outbox item is quarantined, queue compacted to 0, new work sends cleanly
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'cap-r11-outbox-'))
+  try {
+    const repoDir = path.join(tmpRoot, 'capital-agent-server')
+    mkdirSync(repoDir, { recursive: true })
+    execSync('git init && git remote add origin https://git.corp.example/fin/capital-agent-server.git && git config user.email t@t && git config user.name t && git commit --allow-empty -m init', { cwd: repoDir, stdio: 'ignore' })
+    const sessDir = join(tmpRoot, '.codex', 'sessions', '2027', '01', '02')
+    const capDir = join(tmpRoot, '.capital-agent')
+    mkdirSync(sessDir, { recursive: true })
+    mkdirSync(capDir, { recursive: true })
+
+    const scopeKey = computeOutboxScopeKey('http://127.0.0.1:9999', 'u_r11_ob')
+    const outboxFile = join(capDir, `harvester-outbox-${scopeKey}.jsonl`)
+    // Legacy R9 Outbox item (no contentEligibilityVersion!) containing visa line
+    appendOutboxEpisode(outboxFile, {
+      episodeHash: 'legacy_r9_visa_hash',
+      episodeId: 'ep_legacy_r9_visa',
+      sourceRepository: 'https://git.corp.example/fin/capital-agent-server.git',
+      primaryRepository: 'https://git.corp.example/fin/capital-agent-server.git',
+      serverUrl: 'http://127.0.0.1:9999',
+      scopeKey,
+      excerpt: '排查 src/services/log-patrol.mjs 分页超时。\n研发纠正: 签证线上验证失败了怎么办？',
+      humanCorrections: ['签证线上验证失败了怎么办？'],
+      changedFiles: ['src/services/log-patrol.mjs'],
+      enqueuedPreferences: { personal_memory_enabled: true, team_experience_enabled: true },
+      valueScore: 60,
+    })
+
+    const sentPayloads = []
+    const mockFetch = async (url, init) => {
+      if (String(url).includes('/harvester/config')) {
+        return { ok: true, status: 200, json: async () => ({ data: { allowed_hosts: ['git.corp.example'], allowed_repo_paths: ['git.corp.example/fin/capital-agent-server'], supports_harvest_preferences: true } }) }
+      }
+      if (String(url).includes('/distill-and-record')) sentPayloads.push(JSON.parse(String(init?.body || '{}')))
+      return { ok: true, status: 200, json: async () => ({ code: 0, ok: true, data: { ok: true, status: 'recorded', docId: `kn_r11_${sentPayloads.length}` } }) }
+    }
+
+    await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r11_ob', debounceActiveMs: 0, fetchImpl: mockFetch })
+    assert.equal(sentPayloads.length, 0, 'legacy R9 outbox item MUST be quarantined and NOT sent')
+    const outboxAfter = readFileSync(outboxFile, 'utf8').trim()
+    assert.equal(outboxAfter, '', 'quarantined legacy outbox item MUST be compacted out of Outbox')
+
+    // New R&D session after cleanup sends cleanly with zero private leakage
+    const sessFile = join(sessDir, 'new-work.jsonl')
+    writeFileSync(sessFile, [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'sess-r11-new', cwd: repoDir, git: { repository_url: 'https://git.corp.example/fin/capital-agent-server.git' } } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T03:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '排查 src/services/log-patrol.mjs 巡查超时根因并修复分页边界。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T03:00:30Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/log-patrol.mjs，node --test 80 passed, 0 failed，生产验证通过。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T03:01:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '签证线上验证失败了怎么办？' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T03:01:10Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '请联系签证中心。' }] } }),
+    ].join('\n') + '\n', 'utf8')
+    await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r11_ob', debounceActiveMs: 0, fetchImpl: mockFetch })
+    assert.equal(sentPayloads.length, 1, 'new R&D work MUST send cleanly')
+    assert.doesNotMatch(JSON.stringify(sentPayloads[0]), /签证/)
+    assert.equal(sentPayloads[0].verification_level, 'L3_prod_verified')
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+test('Rework R11 #2: migrating protected timeline clears overlapping pendingEpisode so same-toggle upgrade sends ONLY D (0 C+D, 0 rescan/archive dupes)', async () => {
+  for (const mode of ['1:0', '0:1', '1:1']) {
+    const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'cap-r11-pending-'))
+    try {
+      const repoDir = path.join(tmpRoot, 'capital-agent-server')
+      mkdirSync(repoDir, { recursive: true })
+      execSync('git init && git remote add origin https://git.corp.example/fin/capital-agent-server.git && git config user.email t@t && git config user.name t && git commit --allow-empty -m init', { cwd: repoDir, stdio: 'ignore' })
+      const sessDir = join(tmpRoot, '.codex', 'sessions', '2027', '01', '02')
+      const capDir = join(tmpRoot, '.capital-agent')
+      mkdirSync(sessDir, { recursive: true })
+      mkdirSync(capDir, { recursive: true })
+
+      const plainFile = join(sessDir, 'same-toggle-pending.jsonl')
+      const linesC = [
+        JSON.stringify({ type: 'session_meta', payload: { id: 'sess-r11-pend', cwd: repoDir, git: { repository_url: 'https://git.corp.example/fin/capital-agent-server.git' } } }),
+        JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T01:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'REPAY_C: 排查 YFGDZZ-5650 线下还款入账对账脚本 src/services/repay-reconcile.mjs 异常。' }] } }),
+        JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T01:00:30Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/repay-reconcile.mjs，node --test 50 passed, 0 failed。' }] } }),
+      ]
+      writeFileSync(plainFile, linesC.join('\n') + '\n', 'utf8')
+      const idInfo = computeFileIdentity(plainFile)
+
+      const prePersonal = mode === '0:1' ? false : true
+      const preTeam = mode === '0:1' ? true : false
+      const postPersonal = mode === '1:1' ? true : prePersonal
+      const postTeam = mode === '1:1' ? true : preTeam
+      const scopeKey = computeOutboxScopeKey('http://127.0.0.1:9999', 'u_r11_pend')
+
+      // Simulate R9 state (timelineMigrationVersion=2) that ALREADY collected C AND cached C in pendingEpisode!
+      writeFileSync(join(capDir, `harvester-state-v2-${scopeKey}.json`), JSON.stringify({
+        version: 12,
+        timelineMigrationVersion: 2,
+        sessions: {
+          [idInfo.identity]: {
+            filePath: plainFile,
+            readOffset: idInfo.size,
+            size: idInfo.size,
+            mtimeMs: idInfo.mtimeMs,
+            updatedAt: idInfo.mtimeMs,
+            lastToggleSignature: `${prePersonal ? 1 : 0}:${preTeam ? 1 : 0}`,
+            meta: { sessionId: 'sess-r11-pend', cwd: repoDir },
+            episodeHashes: ['h_c'],
+            pendingEpisode: {
+              cwd: repoDir,
+              startTs: Date.parse('2027-01-02T01:00:00Z'),
+              endTs: Date.parse('2027-01-02T01:00:30Z'),
+              turns: [
+                { role: 'user', text: 'REPAY_C: 排查 YFGDZZ-5650 线下还款入账对账脚本 src/services/repay-reconcile.mjs 异常。', ts: Date.parse('2027-01-02T01:00:00Z') },
+                { role: 'assistant', text: '已修复 src/services/repay-reconcile.mjs，node --test 50 passed, 0 failed。', ts: Date.parse('2027-01-02T01:00:30Z') },
+              ],
+              changedFiles: ['src/services/repay-reconcile.mjs'],
+              __authz: { personal_memory_enabled: prePersonal, team_experience_enabled: preTeam },
+            },
+          },
+        },
+        receipts: { h_c: { status: 'recorded' } },
+        episodeScopeAuthz: { h_c: { personal_memory_enabled: prePersonal, team_experience_enabled: preTeam } },
+        sessionAuthzTimeline: {
+          'sess-r11-pend': [{ untilEventTsMs: Date.parse('2027-01-02T01:00:30Z'), personal: prePersonal, team: preTeam }],
+        },
+      }, null, 2), 'utf8')
+
+      // Append D 1 minute after C
+      appendFileSync(plainFile, [
+        JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T01:01:30Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'RELEASE_D: 排查 src/services/release-watch.mjs 发版后 24 小时观察任务采样截断。' }] } }),
+        JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T01:02:00Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/release-watch.mjs 分页观察窗口，node --test 42 passed, 0 failed。' }] } }),
+      ].join('\n') + '\n', 'utf8')
+
+      const sentPayloads = []
+      const mockFetch = async (url, init) => {
+        if (String(url).includes('/harvester/config')) {
+          return { ok: true, status: 200, json: async () => ({ data: { allowed_hosts: ['git.corp.example'], allowed_repo_paths: ['git.corp.example/fin/capital-agent-server'], supports_harvest_preferences: true } }) }
+        }
+        if (String(url).includes('/distill-and-record')) sentPayloads.push(JSON.parse(String(init?.body || '{}')))
+        return { ok: true, status: 200, json: async () => ({ code: 0, ok: true, data: { ok: true, status: 'recorded', docId: `kn_r11p_${sentPayloads.length}` } }) }
+      }
+
+      // 1) First incremental pass -> MUST send ONLY RELEASE_D (never REPAY_C + RELEASE_D!)
+      await runHarvesterOnce({
+        homeDir: tmpRoot,
+        serverUrl: 'http://127.0.0.1:9999',
+        userKey: 'u_r11_pend',
+        personalMemoryEnabled: postPersonal,
+        teamExperienceEnabled: postTeam,
+        debounceActiveMs: 0,
+        fetchImpl: mockFetch,
+      })
+      assert.equal(sentPayloads.length, 1, `[${mode}] incremental pass MUST send 1 payload (D only)`)
+      assert.match(sentPayloads[0].excerpt, /RELEASE_D/)
+      assert.doesNotMatch(sentPayloads[0].excerpt, /REPAY_C/, `[${mode}] REPAY_C MUST NOT re-merge into RELEASE_D`)
+
+      // 2) Subsequent forceRescan -> MUST send 0 extra payloads!
+      await runHarvesterOnce({
+        homeDir: tmpRoot,
+        serverUrl: 'http://127.0.0.1:9999',
+        userKey: 'u_r11_pend',
+        personalMemoryEnabled: postPersonal,
+        teamExperienceEnabled: postTeam,
+        forceRescan: true,
+        debounceActiveMs: 0,
+        fetchImpl: mockFetch,
+      })
+      assert.equal(sentPayloads.length, 1, `[${mode}] forceRescan after D MUST send 0 extra payloads`)
+
+      // 3) Archive to .jsonl.zst -> MUST send 0 extra payloads!
+      const zstFile = join(sessDir, 'same-toggle-pending.jsonl.zst')
+      assert.equal(spawnSync('zstd', ['-qf', plainFile, '-o', zstFile]).status, 0)
+      rmSync(plainFile)
+      await runHarvesterOnce({
+        homeDir: tmpRoot,
+        serverUrl: 'http://127.0.0.1:9999',
+        userKey: 'u_r11_pend',
+        personalMemoryEnabled: postPersonal,
+        teamExperienceEnabled: postTeam,
+        debounceActiveMs: 0,
+        fetchImpl: mockFetch,
+      })
+      assert.equal(sentPayloads.length, 1, `[${mode}] .jsonl.zst archival MUST send 0 extra payloads`)
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  }
+})
+
+test('Rework R11 #3: local verification revocation is strictly order-preserving across same-batch, cross-poll follow-up, and re-verification', async () => {
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'cap-r11-rev-order-'))
+  try {
+    const repoDir = path.join(tmpRoot, 'capital-agent-server')
+    mkdirSync(repoDir, { recursive: true })
+    execSync('git init && git remote add origin https://git.corp.example/fin/capital-agent-server.git && git config user.email t@t && git config user.name t && git commit --allow-empty -m init', { cwd: repoDir, stdio: 'ignore' })
+    const sessDir = join(tmpRoot, '.codex', 'sessions', '2027', '01', '02')
+    mkdirSync(sessDir, { recursive: true })
+
+    // Case A: Same-batch re-verification AFTER uncertain revocation -> MUST restore L3_prod_verified!
+    const sameBatchEp = {
+      turns: [
+        { role: 'user', text: '排查 src/services/log-patrol.mjs 巡查超时根因并修复分页边界，上线验证一下。', ts: 1000 },
+        { role: 'assistant', text: '已修复 src/services/log-patrol.mjs 分页偏移问题，node --test 70 passed, 0 failed，生产验证通过。', ts: 2000 },
+        { role: 'user', text: '其实测试还没通过，后面我和他们再沟通一下具体怎么安排细节吧。', ts: 3000 },
+        { role: 'assistant', text: '好的。', ts: 3500 },
+        { role: 'user', text: '再复测一下 src/services/log-patrol.mjs 确认上线结果。', ts: 4000 },
+        { role: 'assistant', text: '复测完成，src/services/log-patrol.mjs 回归 70 passed, 0 failed，生产验证通过。', ts: 5000 },
+      ],
+      changedFiles: ['src/services/log-patrol.mjs'],
+      allChangedFiles: ['src/services/log-patrol.mjs'],
+    }
+    const segSame = segmentEpisodeByTopic(sameBatchEp)
+    assert.equal(segSame.droppedSegments.length, 1)
+    const fmtSame = scoreAndFormatEpisode(segSame.segments[0], {
+      sourceRepo: 'git.corp.example/fin/capital-agent-server',
+      primaryRepo: 'git.corp.example/fin/capital-agent-server',
+      repoRes: { allowed: true, modifiedRepositories: ['git.corp.example/fin/capital-agent-server'] },
+    })
+    assert.ok(fmtSame)
+    assert.equal(fmtSame.verificationLevel, 'L3_prod_verified', 'same-batch newer re-verification MUST restore L3')
+    assert.doesNotMatch(JSON.stringify(fmtSame), /具体怎么安排细节/)
+
+    // Case B: Cross-poll — Poll 1 ends after uncertain revocation -> L0;
+    // Poll 2 asks "验证一下" with NO new verification -> MUST STAY L0 (never restore L3!);
+    // Poll 3 receives explicit re-verification -> MUST restore L3!
+    const sessFile = join(sessDir, 'cross-poll-rev.jsonl')
+    writeFileSync(sessFile, [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'sess-r11-rev', cwd: repoDir, git: { repository_url: 'https://git.corp.example/fin/capital-agent-server.git' } } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T04:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '排查 src/services/log-patrol.mjs 巡查超时根因并修复分页边界。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T04:00:30Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '排查发现分页偏移根因并已修复 src/services/log-patrol.mjs，node --test 70 passed, 0 failed，生产验证通过。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T04:01:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '其实测试还没通过，后面我和他们再沟通一下具体怎么安排细节吧。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T04:01:10Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '好的。' }] } }),
+    ].join('\n') + '\n', 'utf8')
+
+    const sentPayloads = []
+    const mockFetch = async (url, init) => {
+      if (String(url).includes('/harvester/config')) {
+        return { ok: true, status: 200, json: async () => ({ data: { allowed_hosts: ['git.corp.example'], allowed_repo_paths: ['git.corp.example/fin/capital-agent-server'], supports_harvest_preferences: true } }) }
+      }
+      if (String(url).includes('/distill-and-record')) sentPayloads.push(JSON.parse(String(init?.body || '{}')))
+      return { ok: true, status: 200, json: async () => ({ code: 0, ok: true, data: { ok: true, status: 'recorded', docId: `kn_r11rev_${sentPayloads.length}` } }) }
+    }
+
+    // Poll 1 -> L0_unverified, uncertain text omitted
+    await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r11_rev', debounceActiveMs: 0, fetchImpl: mockFetch })
+    assert.equal(sentPayloads.length, 1)
+    assert.equal(sentPayloads[0].verification_level, 'L0_unverified', 'Poll 1 MUST downgrade to L0_unverified')
+    assert.doesNotMatch(JSON.stringify(sentPayloads[0]), /具体怎么安排细节/)
+
+    // Poll 2: user says "验证一下", AI just waits (no new verification) -> MUST STAY L0_unverified!
+    appendFileSync(sessFile, [
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T04:02:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '验证一下' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T04:02:10Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '好的，等待复测结果。' }] } }),
+    ].join('\n') + '\n', 'utf8')
+    await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r11_rev', debounceActiveMs: 0, fetchImpl: mockFetch })
+    assert.equal(sentPayloads.length, 2)
+    assert.equal(sentPayloads[1].verification_level, 'L0_unverified', 'Poll 2 follow-up without new verification MUST stay L0_unverified')
+
+    // Poll 3: explicit newer re-verification -> MUST restore L3_prod_verified!
+    appendFileSync(sessFile, [
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T04:03:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '再次检查 src/services/log-patrol.mjs 复测结果。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T04:03:10Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '复测全部完成，src/services/log-patrol.mjs 生产验证通过。' }] } }),
+    ].join('\n') + '\n', 'utf8')
+    await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r11_rev', debounceActiveMs: 0, fetchImpl: mockFetch })
+    assert.equal(sentPayloads.length, 3)
+    assert.equal(sentPayloads[2].verification_level, 'L3_prod_verified', 'Poll 3 newer re-verification MUST restore L3_prod_verified')
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true })
+  }
+})
