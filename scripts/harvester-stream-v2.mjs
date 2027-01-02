@@ -549,6 +549,7 @@ export async function streamParseSessionDelta({
   existingMeta = null,
   maxBytesPerPass = 0, // 0 = read to EOF in streaming chunks
   maxEventsPerBatch = 12_000, // pause cleanly at byte boundary instead of dropping events!
+  allowCompleteTailWithoutNewline = false,
 } = {}) {
   const isZst = String(filePath || '').toLowerCase().endsWith('.jsonl.zst')
   const st = statSync(filePath)
@@ -893,7 +894,7 @@ export async function streamParseSessionDelta({
     const leftover = Buffer.concat(leftoverChunks, leftoverLen)
     const fileIdleMs = Date.now() - st.mtimeMs
     let consumed = false
-    if (eofReached && (isZst || fileIdleMs > 30_000) && leftover.length <= MAX_SINGLE_LINE_BYTES) {
+    if ((allowCompleteTailWithoutNewline || (eofReached && (isZst || fileIdleMs > 30_000))) && leftover.length <= MAX_SINGLE_LINE_BYTES) {
       const maybeText = leftover.toString('utf8').trim()
       if (maybeText.startsWith('{') && maybeText.endsWith('}')) {
         try {
