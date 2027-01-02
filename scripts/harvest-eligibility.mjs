@@ -340,7 +340,7 @@ export function segmentEpisodeByTopic(ep) {
     exchanges.push({ startIdx, turns: group, label })
   }
 
-  const existingRevocations = Array.isArray(ep?.localVerificationRevocations)
+  const existingRevocations = Array.isArray(ep?.localVerificationRevocations) && ep.localVerificationRevocations.length > 0
     ? ep.localVerificationRevocations
         .filter(r => r && typeof r === 'object')
         .map(r => ({
@@ -348,7 +348,13 @@ export function segmentEpisodeByTopic(ep) {
           afterTurnCount: Number(r.afterTurnCount || 0),
           reason: String(r.reason || 'revocation_signal_only_local_text'),
         }))
-    : []
+    : (ep?.verificationRevokedByLocalSignal === true
+        ? [{
+            ts: Number(ep.endTs || turns[turns.length - 1]?.ts || 0),
+            afterTurnCount: turns.length,
+            reason: 'migrated_legacy_bool_revocation',
+          }]
+        : [])
 
   const lastExchangeLabel = exchanges.length > 0 ? exchanges[exchanges.length - 1].label : 'unknown'
   const hasAnyNonRd = exchanges.some(ex => ex.label === 'non_rd' || ex.label === 'mixed_inseparable' || ex.label === 'revoke_local_only')

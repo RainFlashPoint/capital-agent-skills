@@ -971,10 +971,8 @@ function makeEmptyEpisode(index, cwd = '', ts = 0) {
   }
 }
 
-function hydratePendingEpisode(raw, { maxTurns = 128 } = {}) {
-  if (!raw || typeof raw !== 'object' || !Array.isArray(raw.turns) || raw.turns.length === 0) return null
-  const trimmedCount = Math.max(0, raw.turns.length - maxTurns)
-  const localVerificationRevocations = Array.isArray(raw.localVerificationRevocations)
+function normalizeLegacyLocalRevocations(raw, trimmedCount = 0) {
+  const fromArray = Array.isArray(raw?.localVerificationRevocations)
     ? raw.localVerificationRevocations
         .filter(r => r && typeof r === 'object')
         .map(r => ({
@@ -984,6 +982,25 @@ function hydratePendingEpisode(raw, { maxTurns = 128 } = {}) {
         }))
         .slice(-16)
     : []
+  if (fromArray.length > 0) return fromArray
+  // Backward-compatible migration for R10 pendingEpisode carrying boolean verificationRevokedByLocalSignal=true:
+  // conservatively convert into an ordered revocation point covering the entire cached tail (zero private text!).
+  if (raw?.verificationRevokedByLocalSignal === true) {
+    const turnCount = Array.isArray(raw.turns) ? raw.turns.length : 0
+    const tailTs = Number(raw.endTs || raw.turns?.[turnCount - 1]?.ts || 0)
+    return [{
+      ts: tailTs,
+      afterTurnCount: Math.max(0, turnCount - trimmedCount),
+      reason: 'migrated_legacy_bool_revocation',
+    }]
+  }
+  return []
+}
+
+function hydratePendingEpisode(raw, { maxTurns = 128 } = {}) {
+  if (!raw || typeof raw !== 'object' || !Array.isArray(raw.turns) || raw.turns.length === 0) return null
+  const trimmedCount = Math.max(0, raw.turns.length - maxTurns)
+  const localVerificationRevocations = normalizeLegacyLocalRevocations(raw, trimmedCount)
   return {
     index: 0,
     cwd: String(raw.cwd || ''),
@@ -1008,16 +1025,7 @@ function hydratePendingEpisode(raw, { maxTurns = 128 } = {}) {
 function serializePendingEpisode(ep, { redactTurns = true, maxTurns = 32 } = {}) {
   if (!ep || !Array.isArray(ep.turns) || ep.turns.length === 0) return null
   const trimmedCount = Math.max(0, ep.turns.length - maxTurns)
-  const localVerificationRevocations = Array.isArray(ep.localVerificationRevocations)
-    ? ep.localVerificationRevocations
-        .filter(r => r && typeof r === 'object')
-        .map(r => ({
-          ts: Number(r.ts || 0),
-          afterTurnCount: Math.max(0, Number(r.afterTurnCount || 0) - trimmedCount),
-          reason: String(r.reason || 'revocation_signal_only_local_text'),
-        }))
-        .slice(-16)
-    : []
+  const localVerificationRevocations = normalizeLegacyLocalRevocations(ep, trimmedCount)
   return {
     cwd: String(ep.cwd || ''),
     startTs: Number(ep.startTs || 0),
@@ -1043,16 +1051,7 @@ function serializePendingEpisode(ep, { redactTurns = true, maxTurns = 32 } = {})
 function finalizeEpisodeShape(ep, idx) {
   const fullChanged = [...new Set(ep.allChangedFiles || ep.changedFiles || [])].slice(0, 500)
   const fullReferenced = [...new Set(ep.allReferencedFiles || ep.referencedFiles || [])].slice(0, 500)
-  const localVerificationRevocations = Array.isArray(ep.localVerificationRevocations)
-    ? ep.localVerificationRevocations
-        .filter(r => r && typeof r === 'object')
-        .map(r => ({
-          ts: Number(r.ts || 0),
-          afterTurnCount: Number(r.afterTurnCount || 0),
-          reason: String(r.reason || 'revocation_signal_only_local_text'),
-        }))
-        .slice(-16)
-    : []
+  const localVerificationRevocations = normalizeLegacyLocalRevocations(ep, 0)
   return {
     index: idx,
     cwd: ep.cwd,
@@ -1993,6 +1992,19 @@ export function loadV2State(statePath) {
           if (restrictedSids.has(sid)) {
             sess.pendingEpisode = null
           }
+        }
+      }
+
+      // Always upgrade any legacy R10 boolean verificationRevokedByLocalSignal=true on retained pendingEpisode
+      // into ordered localVerificationRevocations (covers both direct R10->R12 and R10->R11->R12 upgrades!)
+      for (const sess of Object.values(sessions)) {
+        const pe = sess?.pendingEpisode
+        if (pe && typeof pe === 'object' && pe.verificationRevokedByLocalSignal === true) {
+          const migrated = normalizeLegacyLocalRevocations(pe, 0)
+          if (migrated.length > 0) {
+            pe.localVerificationRevocations = migrated
+          }
+          delete pe.verificationRevokedByLocalSignal
         }
       }
 
