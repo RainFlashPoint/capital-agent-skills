@@ -1032,7 +1032,7 @@ export async function runHarvesterOnce({
         if (Number.isFinite(ts) && ts > batchMaxEventTsMs) batchMaxEventTsMs = ts
       }
 
-      if (curLastTurnTopicState === 'non_rd' && Array.isArray(filteredDeltaEvents) && filteredDeltaEvents.length > 0) {
+      if ((curLastTurnTopicState === 'non_rd' || curLastTurnTopicState === 'revoke_local_only') && Array.isArray(filteredDeltaEvents) && filteredDeltaEvents.length > 0) {
         const nextUserIdx = filteredDeltaEvents.findIndex(isUserTurnEvent)
         if (nextUserIdx === -1) {
           filteredDeltaEvents = []
@@ -1087,6 +1087,7 @@ export async function runHarvesterOnce({
       let lastRawEpLabel = ''
       let nextPendingEpisode = authzSlices.length === 0 ? curPendingEpisode : null
       let pendingSwitchedToNonRd = false
+      let pendingSwitchedToRevokeLocalOnly = false
 
       for (let sIdx = 0; sIdx < authzSlices.length; sIdx += 1) {
         const slice = authzSlices[sIdx]
@@ -1127,6 +1128,9 @@ export async function runHarvesterOnce({
             }
             if (sIdx === authzSlices.length - 1) nextPendingEpisode = null
           } else if (pendingSeg.segments.length > 0) {
+            if (sIdx === authzSlices.length - 1 && pendingSeg.lastExchangeLabel === 'revoke_local_only') {
+              pendingSwitchedToRevokeLocalOnly = true
+            }
             if (sIdx < authzSlices.length - 1 || !sliceMatchesCurrentToggle) {
               // Historical slice (narrower than current toggle or followed by a newer slice):
               // flush completed R&D segment under its OWN authz and NEVER persist it into nextPendingEpisode!
@@ -1292,6 +1296,10 @@ export async function runHarvesterOnce({
       curPendingEpisode = nextPendingEpisode
       if (pendingSwitchedToNonRd) {
         curLastTurnTopicState = 'non_rd'
+      } else if (pendingSwitchedToRevokeLocalOnly || lastRawEpLabel === 'revoke_local_only') {
+        curLastTurnTopicState = 'revoke_local_only'
+      } else if (authzSlices.length === 0 && (curLastTurnTopicState === 'non_rd' || curLastTurnTopicState === 'revoke_local_only')) {
+        // Delayed assistant-only pass dropped leading events: preserve topic guard until a real user turn arrives!
       } else if (curPendingEpisode) {
         curLastTurnTopicState = 'rd'
       } else if (lastRawEpLabel === 'non_rd' || lastRawEpLabel === 'mixed_inseparable') {
@@ -1376,6 +1384,7 @@ export async function runHarvesterOnce({
   summary.quarantinedWhitelistRevoked = 0
   summary.quarantinedSensitiveRisk = 0
   summary.quarantinedNonRd = 0
+  summary.quarantinedLegacyContentRules = 0
 
   const partialToggleDisabled = (personalMemoryEnabled !== teamExperienceEnabled)
   const serverSupportsPrefs = whitelist?.supports_harvest_preferences === true
@@ -1455,6 +1464,7 @@ export async function runHarvesterOnce({
     // topic segmentation & revocation isolation -> quarantine locally & exit auto-retry (zero raw private text stored).
     if (Number(rawItem.contentEligibilityVersion || 0) < CONTENT_ELIGIBILITY_VERSION) {
       summary.quarantinedNonRd += 1
+      summary.quarantinedLegacyContentRules += 1
       summary.skippedNonDev += 1
       summary.localRejectedReasons = summary.localRejectedReasons || {}
       summary.localRejectedReasons.legacy_content_rules_version = (summary.localRejectedReasons.legacy_content_rules_version || 0) + 1

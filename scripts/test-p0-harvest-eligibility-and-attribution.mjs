@@ -2724,3 +2724,196 @@ test('Rework R11 #3: local verification revocation is strictly order-preserving 
     rmSync(tmpRoot, { recursive: true, force: true })
   }
 })
+
+test('Rework R12 #1: delayed assistant reply echoing private detail after revoke_local_only is isolated while preserving L0 revocation & later recovery', async () => {
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'cap-r12-delayed-rev-'))
+  try {
+    const repoDir = path.join(tmpRoot, 'capital-agent-server')
+    mkdirSync(repoDir, { recursive: true })
+    execSync('git init && git remote add origin https://git.corp.example/fin/capital-agent-server.git && git config user.email t@t && git config user.name t && git commit --allow-empty -m init', { cwd: repoDir, stdio: 'ignore' })
+    const sessDir = join(tmpRoot, '.codex', 'sessions', '2027', '01', '02')
+    const capDir = join(tmpRoot, '.capital-agent')
+    mkdirSync(sessDir, { recursive: true })
+    mkdirSync(capDir, { recursive: true })
+
+    const sessFile = join(sessDir, 'delayed-revoke-reply.jsonl')
+    // Poll 1: R&D turn + assistant L3 + revoke_local_only user turn (NO assistant reply yet!)
+    writeFileSync(sessFile, [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'sess-r12-del', cwd: repoDir, git: { repository_url: 'https://git.corp.example/fin/capital-agent-server.git' } } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T05:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '排查日志巡查超时根因，修复 src/services/log-patrol.mjs 对失败窗口的重试，注意上线验收。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T05:00:30Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '排查发现重试根因并已经修复 src/services/log-patrol.mjs，node --test 70 passed，生产验证通过。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T05:01:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '其实测试还没通过，下午我得去接孩子放学，晚一点再和他们商量细节。' }] } }),
+    ].join('\n') + '\n', 'utf8')
+
+    const sentPayloads = []
+    const mockFetch = async (url, init) => {
+      if (String(url).includes('/harvester/config')) {
+        return { ok: true, status: 200, json: async () => ({ data: { allowed_hosts: ['git.corp.example'], allowed_repo_paths: ['git.corp.example/fin/capital-agent-server'], supports_harvest_preferences: true } }) }
+      }
+      if (String(url).includes('/distill-and-record')) sentPayloads.push(JSON.parse(String(init?.body || '{}')))
+      return { ok: true, status: 200, json: async () => ({ code: 0, ok: true, data: { ok: true, status: 'recorded', docId: `kn_r12_${sentPayloads.length}` } }) }
+    }
+
+    const scopeKey = computeOutboxScopeKey('http://127.0.0.1:9999', 'u_r12_del')
+    const stateFile = join(capDir, `harvester-state-v2-${scopeKey}.json`)
+
+    // Poll 1 -> L0_unverified, zero private detail
+    await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r12_del', debounceActiveMs: 0, fetchImpl: mockFetch })
+    assert.equal(sentPayloads.length, 1)
+    assert.equal(sentPayloads[0].verification_level, 'L0_unverified')
+    assert.doesNotMatch(JSON.stringify(sentPayloads[0]), /接孩子放学/)
+    assert.doesNotMatch(readFileSync(stateFile, 'utf8'), /接孩子放学/)
+
+    // Poll 2: delayed assistant reply repeating "接孩子放学" -> MUST be dropped (0 requests, 0 leakage in state)!
+    appendFileSync(sessFile, JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T05:01:10Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '好的，等你接孩子放学再讨论。' }] } }) + '\n', 'utf8')
+    await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r12_del', debounceActiveMs: 0, fetchImpl: mockFetch })
+    assert.equal(sentPayloads.length, 1, 'delayed assistant reply to revoke_local_only MUST NOT emit a request')
+    assert.doesNotMatch(readFileSync(stateFile, 'utf8'), /接孩子放学/, 'delayed assistant reply MUST NOT enter local state')
+
+    // Poll 3: user follows up "验证一下" (no new verification) -> MUST stay L0_unverified!
+    appendFileSync(sessFile, [
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T05:02:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '验证一下' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T05:02:10Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '收到，等你确认。' }] } }),
+    ].join('\n') + '\n', 'utf8')
+    await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r12_del', debounceActiveMs: 0, fetchImpl: mockFetch })
+    assert.equal(sentPayloads.length, 2)
+    assert.equal(sentPayloads[1].verification_level, 'L0_unverified', 'follow-up without new verification MUST stay L0')
+    assert.doesNotMatch(JSON.stringify(sentPayloads[1]), /接孩子放学/)
+
+    // Poll 4: explicit newer re-verification -> MUST restore L3_prod_verified!
+    appendFileSync(sessFile, [
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T05:03:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '复测一下 src/services/log-patrol.mjs 结果。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T05:03:10Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '复测全部通过，src/services/log-patrol.mjs 生产验证通过。' }] } }),
+    ].join('\n') + '\n', 'utf8')
+    await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r12_del', debounceActiveMs: 0, fetchImpl: mockFetch })
+    assert.equal(sentPayloads.length, 3)
+    assert.equal(sentPayloads[2].verification_level, 'L3_prod_verified', 'newer explicit re-verification MUST restore L3')
+    assert.doesNotMatch(JSON.stringify(sentPayloads[2]), /接孩子放学/)
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+test('Rework R12 #2: upgrading from R10 dual-enabled pendingEpisode (legacy boolean verificationRevokedByLocalSignal=true) preserves L0 on follow-up and restores L3 on re-verification for Codex & Claude', async () => {
+  for (const kind of ['codex', 'claude']) {
+    for (const hasLegacyBool of [true, false]) {
+      const tmpRoot = mkdtempSync(path.join(os.tmpdir(), `cap-r12-r10upg-${kind}-`))
+      try {
+        const repoDir = path.join(tmpRoot, 'capital-agent-server')
+        mkdirSync(repoDir, { recursive: true })
+        execSync('git init && git remote add origin https://git.corp.example/fin/capital-agent-server.git && git config user.email t@t && git config user.name t && git commit --allow-empty -m init', { cwd: repoDir, stdio: 'ignore' })
+        const capDir = join(tmpRoot, '.capital-agent')
+        mkdirSync(capDir, { recursive: true })
+
+        let sessFile
+        const sid = `sess-r12-upg-${kind}-${hasLegacyBool}`
+        if (kind === 'codex') {
+          const sessDir = join(tmpRoot, '.codex', 'sessions', '2027', '01', '02')
+          mkdirSync(sessDir, { recursive: true })
+          sessFile = join(sessDir, 'r10-dual.jsonl')
+          writeFileSync(sessFile, [
+            JSON.stringify({ type: 'session_meta', payload: { id: sid, cwd: repoDir, git: { repository_url: 'https://git.corp.example/fin/capital-agent-server.git' } } }),
+            JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T06:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '排查 src/services/log-patrol.mjs 巡查超时根因并修复。' }] } }),
+            JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T06:00:30Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '排查发现超时根因并已修复 src/services/log-patrol.mjs，node --test 70 passed，生产验证通过。' }] } }),
+          ].join('\n') + '\n', 'utf8')
+        } else {
+          const projDir = join(tmpRoot, '.claude', 'projects', 'capital-agent-server')
+          mkdirSync(projDir, { recursive: true })
+          sessFile = join(projDir, 'r10-dual.jsonl')
+          writeFileSync(sessFile, [
+            JSON.stringify({ type: 'user', sessionId: sid, cwd: repoDir, timestamp: '2027-01-02T06:00:00Z', message: { role: 'user', content: '排查 src/services/log-patrol.mjs 巡查超时根因并修复。' } }),
+            JSON.stringify({ type: 'assistant', sessionId: sid, cwd: repoDir, timestamp: '2027-01-02T06:00:30Z', message: { role: 'assistant', content: '排查发现超时根因并已修复 src/services/log-patrol.mjs，node --test 70 passed，生产验证通过。' } }),
+          ].join('\n') + '\n', 'utf8')
+        }
+        const idInfo = computeFileIdentity(sessFile)
+        const scopeKey = computeOutboxScopeKey('http://127.0.0.1:9999', 'u_r12_upg')
+
+        // Simulate R10 dual-enabled state (even if timelineMigrationVersion=4 was already opened!)
+        writeFileSync(join(capDir, `harvester-state-v2-${scopeKey}.json`), JSON.stringify({
+          version: 12,
+          timelineMigrationVersion: 4,
+          sessions: {
+            [idInfo.identity]: {
+              filePath: sessFile,
+              readOffset: idInfo.size,
+              size: idInfo.size,
+              mtimeMs: idInfo.mtimeMs,
+              updatedAt: idInfo.mtimeMs,
+              lastToggleSignature: '1:1',
+              meta: { sessionId: sid, cwd: repoDir, repoUrl: 'https://git.corp.example/fin/capital-agent-server.git' },
+              episodeHashes: ['h_r10_poll1'],
+              pendingEpisode: {
+                cwd: repoDir,
+                startTs: Date.parse('2027-01-02T06:00:00Z'),
+                endTs: Date.parse('2027-01-02T06:00:30Z'),
+                turns: [
+                  { role: 'user', text: '排查 src/services/log-patrol.mjs 巡查超时根因并修复。', ts: Date.parse('2027-01-02T06:00:00Z') },
+                  { role: 'assistant', text: '排查发现超时根因并已修复 src/services/log-patrol.mjs，node --test 70 passed，生产验证通过。', ts: Date.parse('2027-01-02T06:00:30Z') },
+                ],
+                changedFiles: ['src/services/log-patrol.mjs'],
+                ...(hasLegacyBool ? { verificationRevokedByLocalSignal: true } : {}),
+                __authz: { personal_memory_enabled: true, team_experience_enabled: true },
+              },
+            },
+          },
+          receipts: { h_r10_poll1: { status: 'recorded' } },
+          sessionAuthzTimeline: {
+            [sid]: [{ untilEventTsMs: Date.parse('2027-01-02T06:00:30Z'), personal: true, team: true }],
+          },
+        }, null, 2), 'utf8')
+
+        const sentPayloads = []
+        const mockFetch = async (url, init) => {
+          if (String(url).includes('/harvester/config')) {
+            return { ok: true, status: 200, json: async () => ({ data: { allowed_hosts: ['git.corp.example'], allowed_repo_paths: ['git.corp.example/fin/capital-agent-server'], supports_harvest_preferences: true } }) }
+          }
+          if (String(url).includes('/distill-and-record')) sentPayloads.push(JSON.parse(String(init?.body || '{}')))
+          return { ok: true, status: 200, json: async () => ({ code: 0, ok: true, data: { ok: true, status: 'recorded', docId: `kn_r12u_${sentPayloads.length}` } }) }
+        }
+
+        // Follow-up "验证一下" with NO new verification
+        if (kind === 'codex') {
+          appendFileSync(sessFile, [
+            JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T06:02:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '验证一下' }] } }),
+            JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T06:02:10Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '收到，等你确认。' }] } }),
+          ].join('\n') + '\n', 'utf8')
+        } else {
+          appendFileSync(sessFile, [
+            JSON.stringify({ type: 'user', sessionId: sid, cwd: repoDir, timestamp: '2027-01-02T06:02:00Z', message: { role: 'user', content: '验证一下' } }),
+            JSON.stringify({ type: 'assistant', sessionId: sid, cwd: repoDir, timestamp: '2027-01-02T06:02:10Z', message: { role: 'assistant', content: '收到，等你确认。' } }),
+          ].join('\n') + '\n', 'utf8')
+        }
+
+        await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r12_upg', debounceActiveMs: 0, fetchImpl: mockFetch })
+        assert.equal(sentPayloads.length, 1)
+        if (hasLegacyBool) {
+          assert.equal(sentPayloads[0].verification_level, 'L0_unverified', `[${kind}] R10 bool revocation MUST stay L0 on follow-up`)
+        } else {
+          assert.equal(sentPayloads[0].verification_level, 'L3_prod_verified', `[${kind}] control without revocation MUST keep L3`)
+        }
+
+        // Empty poll -> 0 new sends
+        await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r12_upg', debounceActiveMs: 0, fetchImpl: mockFetch })
+        assert.equal(sentPayloads.length, 1)
+
+        // Next poll: explicit newer re-verification -> MUST restore L3!
+        if (kind === 'codex') {
+          appendFileSync(sessFile, [
+            JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T06:03:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '复测一下 src/services/log-patrol.mjs 确认上线结果。' }] } }),
+            JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T06:03:10Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '复测完成，src/services/log-patrol.mjs 生产验证通过。' }] } }),
+          ].join('\n') + '\n', 'utf8')
+        } else {
+          appendFileSync(sessFile, [
+            JSON.stringify({ type: 'user', sessionId: sid, cwd: repoDir, timestamp: '2027-01-02T06:03:00Z', message: { role: 'user', content: '复测一下 src/services/log-patrol.mjs 确认上线结果。' } }),
+            JSON.stringify({ type: 'assistant', sessionId: sid, cwd: repoDir, timestamp: '2027-01-02T06:03:10Z', message: { role: 'assistant', content: '复测完成，src/services/log-patrol.mjs 生产验证通过。' } }),
+          ].join('\n') + '\n', 'utf8')
+        }
+        await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r12_upg', debounceActiveMs: 0, fetchImpl: mockFetch })
+        assert.equal(sentPayloads.length, 2)
+        assert.equal(sentPayloads[1].verification_level, 'L3_prod_verified', `[${kind}] newer re-verification MUST restore L3`)
+      } finally {
+        rmSync(tmpRoot, { recursive: true, force: true })
+      }
+    }
+  }
+})
