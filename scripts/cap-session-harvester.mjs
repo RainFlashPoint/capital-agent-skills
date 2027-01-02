@@ -952,6 +952,47 @@ export async function runHarvesterOnce({
     const toggleScopeChanged = Boolean(sessionState?.lastToggleSignature && sessionState.lastToggleSignature !== currentToggleSignature)
     let curPendingEpisode = (forceRescan || wasTruncated || toggleScopeChanged) ? null : (sessionState?.pendingEpisode || null)
     let curLastTurnTopicState = (forceRescan || wasTruncated) ? 'unknown' : (sessionState?.lastTurnTopicState || 'unknown')
+
+    // One-time read-only local metadata reconciliation for pre-v2 pendingEpisode (e.g. R10 -> R11 -> R13 where R11
+    // dropped R10's boolean revocation): inspect ONLY local events in [pending.startTs, pending.endTs] to recover
+    // ordered localVerificationRevocations without re-sending historical episodes or storing any private text!
+    if (curPendingEpisode && curPendingEpisode.__needsLegacyRevocationReconcile) {
+      delete curPendingEpisode.__needsLegacyRevocationReconcile
+      const pStart = Number(curPendingEpisode.startTs || 0)
+      const pEnd = Number(curPendingEpisode.endTs || 0)
+      if (!isZstSrc && pStart > 0 && pEnd >= pStart && existsSync(src.path)) {
+        try {
+          const reconDelta = await streamParseSessionDelta({
+            filePath: src.path,
+            kind: src.kind,
+            startOffset: 0,
+            existingMeta: null,
+          })
+          const windowEvents = (Array.isArray(reconDelta?.events) ? reconDelta.events : []).filter(ev => {
+            const ts = parseEventTsMs(ev)
+            return Number.isFinite(ts) && ts >= pStart && ts <= pEnd
+          })
+          if (windowEvents.length > 0) {
+            const reconAgg = aggregateEventsIncremental(windowEvents, {
+              initialCwd: curPendingEpisode.cwd || curMeta?.cwd || '',
+              initialPendingEpisode: null,
+              isIntermediateBatch: false,
+            })
+            const reconCandidate = reconAgg.pendingEpisode || (reconAgg.episodes.length > 0 ? reconAgg.episodes[reconAgg.episodes.length - 1] : null)
+            if (reconCandidate && Array.isArray(reconCandidate.turns) && reconCandidate.turns.length > 0) {
+              const reconSeg = segmentEpisodeByTopic(reconCandidate)
+              const lastSeg = reconSeg.segments.length > 0 ? reconSeg.segments[reconSeg.segments.length - 1] : null
+              if (lastSeg && Array.isArray(lastSeg.localVerificationRevocations) && lastSeg.localVerificationRevocations.length > 0) {
+                curPendingEpisode.localVerificationRevocations = lastSeg.localVerificationRevocations
+              }
+              if (reconSeg.lastExchangeLabel === 'revoke_local_only' && curLastTurnTopicState !== 'non_rd') {
+                curLastTurnTopicState = 'revoke_local_only'
+              }
+            }
+          }
+        } catch {}
+      }
+    }
     let fileExtracted = 0
     let fileOutsideWhitelist = 0
     const fileHashes = []
@@ -1294,14 +1335,18 @@ export async function runHarvesterOnce({
 
       curMeta = delta.meta
       curPendingEpisode = nextPendingEpisode
+      // Determine tail topic state strictly by chronological recency:
+      // a newer pendingEpisode ALWAYS takes precedence over an earlier finished episode's lastRawEpLabel!
       if (pendingSwitchedToNonRd) {
         curLastTurnTopicState = 'non_rd'
-      } else if (pendingSwitchedToRevokeLocalOnly || lastRawEpLabel === 'revoke_local_only') {
+      } else if (pendingSwitchedToRevokeLocalOnly) {
         curLastTurnTopicState = 'revoke_local_only'
       } else if (authzSlices.length === 0 && (curLastTurnTopicState === 'non_rd' || curLastTurnTopicState === 'revoke_local_only')) {
         // Delayed assistant-only pass dropped leading events: preserve topic guard until a real user turn arrives!
       } else if (curPendingEpisode) {
         curLastTurnTopicState = 'rd'
+      } else if (lastRawEpLabel === 'revoke_local_only') {
+        curLastTurnTopicState = 'revoke_local_only'
       } else if (lastRawEpLabel === 'non_rd' || lastRawEpLabel === 'mixed_inseparable') {
         curLastTurnTopicState = 'non_rd'
       } else if (lastRawEpLabel === 'rd') {

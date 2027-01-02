@@ -1,22 +1,21 @@
 {
   "schema": "cap-team-handoff/v1",
   "repository": "remote:github.com/RainFlashPoint/capital-agent-skills",
-  "branch": "fix/p0-governance-rework-r12",
-  "baseCommit": "102313efca655e53df28aaf941692366ba2ea661",
-  "sourceCommit": "cde4b912153a65e07af99de801674c4eedb77dd5",
-  "sourceTree": "8729ed35b06e855f1994e5dd055af781f359b3c8",
+  "branch": "fix/p0-governance-rework-r13",
+  "baseCommit": "15ee1c9d533c4a1f958ba969a4b446e03076027a",
+  "sourceCommit": "d95bee2f83ddc2c3512b23f0073de2f2009fb845",
+  "sourceTree": "6c4edd32df7a8c30ed6c21054ee5507d38c3e599",
   "changedFiles": [
     "scripts/cap-session-harvester.mjs",
-    "scripts/harvest-eligibility.mjs",
     "scripts/harvester-stream-v2.mjs",
     "scripts/test-p0-harvest-eligibility-and-attribution.mjs"
   ],
-  "intent": "Round-12 Skills-only closure: isolate delayed assistant replies following a revoke_local_only user turn until the next real user turn (preserving ordered localVerificationRevocations without leaking echoed private details), migrate legacy R10 boolean verificationRevokedByLocalSignal=true into ordered localVerificationRevocations on load/hydrate/segment, and surface quarantinedLegacyContentRules explicitly in summary.",
-  "decisions": "Track curLastTurnTopicState=revoke_local_only when pendingEpisode ends on revoke_local_only and drop leading non-user events on the next pass without clearing pendingEpisode or overwriting revoke_local_only on empty filteredDeltaEvents; add normalizeLegacyLocalRevocations() in loadV2State, hydratePendingEpisode, serializePendingEpisode, finalizeEpisodeShape, and segmentEpisodeByTopic.",
+  "intent": "Round-13 Skills-only session-state handoff closure: restore revoke_local_only reply isolation on R10/R11->R13 upgrade when pendingEpisode ends on a local revocation, perform one-time read-only local metadata reconciliation on pre-v2 pendingEpisode to recover R11-dropped revocations without re-sending history, and prioritize newer pendingEpisode topic state over finished episode lastRawEpLabel.",
+  "decisions": "Introduce pendingStateVersion=2 in loadV2State without touching timelineMigrationVersion=4; restore lastTurnTopicState=revoke_local_only when migrated/existing lastRev.afterTurnCount>=turns.length; flag pre-v2 pendingEpisode with __needsLegacyRevocationReconcile for one-time local [startTs,endTs] metadata-only scan; evaluate curPendingEpisode before finished lastRawEpLabel when saving curLastTurnTopicState.",
   "nextActions": "Verify 7/7 green CI and merge to main; Server remains untouched at 7ccb445 and 157 stays frozen.",
-  "verification": "Local node --test 85 passed, 0 failed across all P0-1/P0-2/R3-R12 scenarios including delayed revoke_local_only assistant reply isolation and R10->R12 dual-enabled Codex/Claude bool-revocation upgrade.",
-  "invalidatesOn": "Any subsequent edit to scripts/harvest-eligibility.mjs, scripts/harvester-stream-v2.mjs, or scripts/cap-session-harvester.mjs.",
+  "verification": "Local node --test 88 passed, 0 failed across all P0-1/P0-2/R3-R13 scenarios including Codex/Claude R10/R11->R13 delayed private reply isolation, R10->R11->R13 dropped revocation recovery, and 50m-later BIND_B delayed R&D reply.",
+  "invalidatesOn": "Any subsequent edit to scripts/harvester-stream-v2.mjs or scripts/cap-session-harvester.mjs.",
   "verificationStatus": "pending-verification",
   "nonTransferable": "Task / Session / authorization / Gate / Delivery / Outbox / PASS",
-  "summarySha256": "275ba2f24765cb49876ff7811a0387c646041b080d2dc8afb2cc85f440732c7b"
+  "summarySha256": "ad950e2d693eeca800d7ddae9a5074c37b88fdf4a622f28506287250a26210e8"
 }
