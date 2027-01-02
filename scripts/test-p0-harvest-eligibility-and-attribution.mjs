@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { execSync } from 'node:child_process'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { execSync, spawnSync } from 'node:child_process'
+import { appendFileSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import path, { join } from 'node:path'
 import os, { tmpdir } from 'node:os'
 
@@ -9,6 +9,7 @@ import {
   aggregateEventsIntoEpisodes,
   appendOutboxEpisode,
   assessOutboxItemEligibility,
+  computeFileIdentity,
   computeOutboxScopeKey,
   resolveEpisodeRepositories,
   scoreAndFormatEpisode,
@@ -2248,4 +2249,164 @@ test('Rework R9 #3: all 7 R8-review verification-revocation & personal-possessiv
     assert.ok(fmt)
     assert.equal(fmt.verificationLevel, 'L0_unverified', `R&D revocation MUST downgrade to L0_unverified: ${rev}`)
   }
+})
+
+test('Rework R10 #1: multi-version upgrade (v5->v7/v8/v9 with continued work C) fails closed on pre-upgrade A+B+C, harvests ONLY new D, and forceRescan/archive never leaks A+B', async () => {
+  for (const dirMode of ['1:0->0:1->1:0', '0:1->1:0->0:1']) {
+    for (const legacyVer of [1, 2]) {
+      const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'cap-r10-cont-upg-'))
+      try {
+        const repoDir = path.join(tmpRoot, 'capital-agent-server')
+        mkdirSync(repoDir, { recursive: true })
+        execSync('git init && git remote add origin https://git.corp.example/fin/capital-agent-server.git && git config user.email t@t && git config user.name t && git commit --allow-empty -m init', { cwd: repoDir, stdio: 'ignore' })
+
+        const sessDir = join(tmpRoot, '.codex', 'sessions', '2027', '01', '02')
+        const capDir = join(tmpRoot, '.capital-agent')
+        mkdirSync(sessDir, { recursive: true })
+        mkdirSync(capDir, { recursive: true })
+
+        const plainFile = join(sessDir, 'cont-upgrade.jsonl')
+        const baseLines = [
+          JSON.stringify({ type: 'session_meta', payload: { id: 'sess-r10-cont', cwd: repoDir, git: { repository_url: 'https://git.corp.example/fin/capital-agent-server.git' } } }),
+          JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T01:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'LOG_A: 排查 src/services/log-patrol.mjs 巡查超时根因并修复。' }] } }),
+          JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T01:00:30Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/log-patrol.mjs，node --test 70 passed, 0 failed。' }] } }),
+          JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T01:01:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'BIND_B: 排查 src/services/bind-card-import.mjs 绑卡协议导入失败。' }] } }),
+          JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T01:01:30Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/bind-card-import.mjs，node --test 35 passed, 0 failed。' }] } }),
+          JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T01:02:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'REPAY_C: 排查 YFGDZZ-5650 线下还款入账对账脚本 src/services/repay-reconcile.mjs 异常。' }] } }),
+          JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T01:02:30Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/repay-reconcile.mjs，node --test 50 passed, 0 failed。' }] } }),
+        ]
+        writeFileSync(plainFile, baseLines.join('\n') + '\n', 'utf8')
+        const idInfo = computeFileIdentity(plainFile)
+
+        const firstIsPersonal = dirMode === '1:0->0:1->1:0'
+        const scopeKey = computeOutboxScopeKey('http://127.0.0.1:9999', 'u_r10_cont')
+        // Simulate exact R9 review state: v5 produced A & B (opposite scopes), v7/v8/v9 collapsed A+B into seg1 and added C as seg2!
+        // Notice nonDisabledSegs.length === 2 === distinctHashSigs.size, which bypassed R9's counting heuristic!
+        writeFileSync(join(capDir, `harvester-state-v2-${scopeKey}.json`), JSON.stringify({
+          version: 12,
+          timelineMigrationVersion: legacyVer,
+          sessions: {
+            [idInfo.identity]: {
+              filePath: plainFile,
+              readOffset: idInfo.size,
+              size: idInfo.size,
+              mtimeMs: idInfo.mtimeMs,
+              updatedAt: idInfo.mtimeMs,
+              lastToggleSignature: firstIsPersonal ? '1:0' : '0:1',
+              meta: { sessionId: 'sess-r10-cont', cwd: repoDir },
+              episodeHashes: ['h_a', 'h_b', 'h_c'],
+            },
+          },
+          receipts: { h_a: { status: 'recorded' }, h_b: { status: 'recorded' }, h_c: { status: 'recorded' } },
+          episodeScopeAuthz: {
+            h_a: { personal_memory_enabled: firstIsPersonal, team_experience_enabled: !firstIsPersonal },
+            h_b: { personal_memory_enabled: !firstIsPersonal, team_experience_enabled: firstIsPersonal },
+            h_c: { personal_memory_enabled: firstIsPersonal, team_experience_enabled: !firstIsPersonal },
+          },
+          sessionAuthzTimeline: {
+            'sess-r10-cont': [
+              { untilEventTsMs: Date.parse('2027-01-02T01:01:30Z'), personal: !firstIsPersonal, team: firstIsPersonal },
+              { untilEventTsMs: Date.parse('2027-01-02T01:02:30Z'), personal: firstIsPersonal, team: !firstIsPersonal },
+            ],
+          },
+        }, null, 2), 'utf8')
+
+        const sentPayloads = []
+        const mockFetch = async (url, init) => {
+          if (String(url).includes('/harvester/config')) {
+            return { ok: true, status: 200, json: async () => ({ data: { allowed_hosts: ['git.corp.example'], allowed_repo_paths: ['git.corp.example/fin/capital-agent-server'], supports_harvest_preferences: true } }) }
+          }
+          if (String(url).includes('/distill-and-record')) sentPayloads.push(JSON.parse(String(init?.body || '{}')))
+          return { ok: true, status: 200, json: async () => ({ code: 0, ok: true, data: { ok: true, status: 'recorded', docId: `kn_r10_${sentPayloads.length}` } }) }
+        }
+
+        // 1) Upgrade to v10 with BOTH toggles ON -> forceRescan with no new messages MUST send 0!
+        await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r10_cont', forceRescan: true, debounceActiveMs: 0, fetchImpl: mockFetch })
+        assert.equal(sentPayloads.length, 0, `[${dirMode} v${legacyVer}] forceRescan MUST send 0 for unproven pre-v10 history`)
+
+        // 2) Append brand-new post-upgrade task D -> normal incremental pass sends ONLY D!
+        const linesD = [
+          JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T01:05:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'RELEASE_D: 排查 src/services/release-watch.mjs 发版后 24 小时观察任务采样截断。' }] } }),
+          JSON.stringify({ type: 'response_item', timestamp: '2027-01-02T01:05:30Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/release-watch.mjs 分页观察窗口，node --test 42 passed, 0 failed。' }] } }),
+        ]
+        appendFileSync(plainFile, linesD.join('\n') + '\n', 'utf8')
+        await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r10_cont', debounceActiveMs: 0, fetchImpl: mockFetch })
+        assert.equal(sentPayloads.length, 1, `[${dirMode} v${legacyVer}] incremental pass MUST send ONLY new task D`)
+        assert.match(sentPayloads[0].excerpt, /RELEASE_D/)
+        assert.doesNotMatch(sentPayloads[0].excerpt, /LOG_A|BIND_B|REPAY_C/)
+
+        // 3) Run forceRescan AFTER D -> MUST NOT re-send A+B or duplicate D!
+        await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r10_cont', forceRescan: true, debounceActiveMs: 0, fetchImpl: mockFetch })
+        assert.equal(sentPayloads.length, 1, `[${dirMode} v${legacyVer}] forceRescan after D MUST send 0 extra payloads`)
+
+        // 4) Archive to .jsonl.zst -> MUST NOT re-send A+B+C!
+        const zstFile = join(sessDir, 'cont-upgrade.jsonl.zst')
+        const zstRes = spawnSync('zstd', ['-qf', plainFile, '-o', zstFile])
+        assert.equal(zstRes.status, 0)
+        rmSync(plainFile)
+        await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r10_cont', debounceActiveMs: 0, fetchImpl: mockFetch })
+        assert.equal(sentPayloads.length, 1, `[${dirMode} v${legacyVer}] .jsonl.zst archival MUST NOT leak pre-v10 A+B+C`)
+      } finally {
+        rmSync(tmpRoot, { recursive: true, force: true })
+      }
+    }
+  }
+})
+
+test('Rework R10 #2: all 6 R9-review rows + paired variants work cleanly WITHOUT "我的" heuristic or private-noun blacklists', () => {
+  const baseTurns = [
+    { role: 'user', text: '排查 src/services/log-patrol.mjs 巡查超时根因并修复分页边界，上线验证一下。' },
+    { role: 'assistant', text: '已修复 src/services/log-patrol.mjs 分页偏移问题，node --test 70 passed, 0 failed，生产验证通过。' },
+  ]
+  const evalCase = (userMsg, aiMsg = '收到。') => {
+    const ep = {
+      turns: [...baseTurns, { role: 'user', text: userMsg }, { role: 'assistant', text: aiMsg }],
+      changedFiles: ['src/services/log-patrol.mjs'],
+      allChangedFiles: ['src/services/log-patrol.mjs'],
+    }
+    const seg = segmentEpisodeByTopic(ep)
+    const fmt = scoreAndFormatEpisode(seg.segments[0], {
+      sourceRepo: 'git.corp.example/fin/capital-agent-server',
+      primaryRepo: 'git.corp.example/fin/capital-agent-server',
+      repoRes: { allowed: true, modifiedRepositories: ['git.corp.example/fin/capital-agent-server'] },
+    })
+    return { seg, fmt }
+  }
+
+  // Personal non-R&D questions (both WITH and WITHOUT "我的", including unseen noun "护照"):
+  for (const priv of [
+    '我的签证线上验证失败了怎么办？',
+    '签证线上验证失败了怎么办？',
+    '护照线上核验没通过怎么办？',
+  ]) {
+    const { seg, fmt } = evalCase(priv, '请核对材料后重新提交。')
+    assert.equal(seg.droppedSegments.length, 1, `non-R&D question MUST be isolated locally: ${priv}`)
+    assert.ok(fmt)
+    assert.doesNotMatch(JSON.stringify(fmt), /签证|护照|重新/)
+    assert.notEqual(fmt.verificationLevel, 'L0_unverified', `non-R&D question MUST NOT downgrade R&D L3: ${priv}`)
+  }
+
+  // Genuine R&D revocations (both WITH and WITHOUT "我的" / "我的意思是"):
+  for (const rev of [
+    '线上还没验证，先不要发。',
+    '验收没通过',
+    '我的CI没通过，先不要发。',
+    'CI没通过，先不要发。',
+    '我的意思是，生产还没验证，先不要发。',
+    '生产还没验证，先不要发。',
+  ]) {
+    const { seg, fmt } = evalCase(rev, '收到，撤回上线结论。')
+    assert.equal(seg.droppedSegments.length, 0, `R&D revocation MUST stay attached: ${rev}`)
+    assert.ok(fmt)
+    assert.equal(fmt.verificationLevel, 'L0_unverified', `R&D revocation MUST downgrade to L0_unverified: ${rev}`)
+  }
+
+  // Separated decision proof: uncertain clause-boundary negation without proven R&D text revokes L3 -> L0
+  // via structured local signal while keeping raw natural-language prose strictly local!
+  const uncertain = evalCase('其实测试还没通过，后面我和他们再沟通一下具体怎么安排细节吧。', '好的。')
+  assert.equal(uncertain.seg.droppedSegments.length, 1, 'uncertain prose stays local')
+  assert.equal(uncertain.seg.droppedSegments[0].reason, 'revocation_signal_only_local_text')
+  assert.ok(uncertain.fmt)
+  assert.equal(uncertain.fmt.verificationLevel, 'L0_unverified', 'structured revocation signal MUST still downgrade L3 -> L0')
+  assert.doesNotMatch(JSON.stringify(uncertain.fmt), /具体怎么安排细节/, 'uncertain raw prose MUST NOT enter excerpt or humanCorrections')
 })

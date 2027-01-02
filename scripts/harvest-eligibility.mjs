@@ -33,33 +33,88 @@ const NON_RD_PERSONAL_OR_PRESENTATION_RE = /(?:年度述职|述职报告|述职\
 // Explicit short contextual follow-ups that legitimately continue an active R&D topic
 const SHORT_RD_CONTINUATION_RE = /^(?:继续|好的|可以|行|认可|同意|通过|没问题|上线|合并|发版|再看看|再试试|验证一下|跑一下|改一下|处理一下|修一下|不对[，,。!！\s]*(?:先别改|再看看|换个思路|不是这样|你漏了|重新看)?|先别改|先别动|这个不对|还有问题吗|没有别的问题了)[？?。!！\s]*$/i
 
-// Structural first-person / family possessive subject detector (ZERO private-noun blacklists!):
-// If the user explicitly talks about "我的<non-engineering-noun>" (e.g. "我的签证...", "我的驾照...", "我妈妈的...")
-// without naming a concrete engineering artifact, it is structurally a personal-life topic, NOT an R&D verification negation.
-const ENGINEERING_POSSESSIVE_OBJECT_RE = /^(?:代码|PR|MR|CR|分支|提交|单测|接口|服务|脚本|配置|工单|任务|环境|本地|日志|数据库|构建|发布|部署|仓库|测试|项目|代码库|流水线|容器|节点|集群|模块|页面|组件|表格|按钮|SQL|API|Outbox|Harvester)/i
-function hasPersonalNonRdPossessiveSubject(cleanText) {
-  const s = String(cleanText || '').trim()
-  if (!s) return false
-  if (/(?:我(?:妈|爸|姐|妹|弟|哥|老婆|老公|孩子|儿子|女儿)|家里|家人的)/.test(s)) return true
-  for (const m of s.matchAll(/我的([\u4e00-\u9fa5A-Za-z0-9_-]{1,10})/g)) {
-    const obj = String(m[1] || '').trim()
-    if (obj && !ENGINEERING_POSSESSIVE_OBJECT_RE.test(obj)) return true
-  }
-  return false
-}
+// Family / personal-life relation guard (no open-ended private-noun keyword list, no "我的" possessive heuristic!)
+const FAMILY_OR_HOUSEHOLD_RE = /(?:我(?:妈|爸|姐|妹|弟|哥|老婆|老公|孩子|儿子|女儿)|妈妈的|爸爸的|家里的|家人的)/
 
-// Explicit engineering / release verification negation continuing an active R&D cluster:
-// MUST pair negation/failure with a concrete engineering/release/test/CI/ticket subject (and NOT a personal possessive subject!).
-const EXPLICIT_VERIFICATION_NEGATION_RE = /(?:(?:生产|线上|测试|单测|回归|CI|PR|MR|CR|代码评审|构建|发布|上线|发版|工单|用例|脚本|代码|补丁|接口|环境)[^。！？!?\n]{0,12}(?:(?:还没|还未|没有|没|未|不)(?:验证|测试|验收|通过|生效|修复|解决|上线|成功|完成|确认)|(?:验证|验收|测试|单测|回归|构建|发布|上线)(?:失败|报错|挂了|不通过|未通过|没通过)|失败|报错|不通过|未通过|没通过)|(?:还没|还未|没有|没|未)(?:验证|验收|通过)(?:测试|单测|回归|CI|用例)|别上线|暂停上线|回滚|不要关单|误关|漏查|不能直接(?:上线|发版|合入|关闭|关单))/i
-export const PURE_SHORT_NEGATION_RE = /^(?:(?:你搞错了|搞错了|不对|错了)[，,。\s]*)?(?:(?:验证|验收|测试|单测|回归|生产|线上)?(?:没通过|未通过|没有通过|没过|失败了?|还没验证|未验证|还没验收|未验收)|(?:先)?(?:别发|不要发|先不要发|别改|先别改|先别动|暂停|回滚|再看看|重新查|换个思路))(?:[，,。\s]*(?:先)?(?:别发|不要发|先不要发|别改|先别改|再看看))?[，,。!！\s]*$/i
+// New-topic help-seeking question phrasing (e.g. "...怎么办？", "...什么时候能重新申请？")
+const PERSONAL_HELP_QUESTION_RE = /(?:怎么办|怎么弄|怎么搞|怎么约|什么时候能(?:约|重新申请|办|去)|去哪里|怎么重新申请)[？?。!！\s]*$/
+
+// Unambiguous engineering/release subjects paired directly with a negation/failure predicate in the same clause
+// (works naturally after discourse fillers like "我的意思是，生产还没验证，先不要发。" or "我的CI没通过，先不要发。")
+const UNAMBIGUOUS_ENG_SUBJECT_RE = /(?:生产|单测|单元测试|回归|(?<![A-Za-z0-9_])(?:CI|PR|MR|CR|pipeline)(?![A-Za-z0-9_])|代码评审|流水线|构建|发版|上线|部署|发布|工单|用例|脚本|代码|补丁|接口|服务|后端|前端|数据库|测试环境|预发|灰度)/i
+const UNAMBIGUOUS_ENG_REVOCATION_RE = /(?:(?:生产|单测|单元测试|回归|(?<![A-Za-z0-9_])(?:CI|PR|MR|CR|pipeline)(?![A-Za-z0-9_])|代码评审|流水线|构建|发版|上线|部署|发布|工单|用例|脚本|代码|补丁|接口|服务|测试环境|预发|灰度)[^。！？!?\n，,]{0,12}(?:(?:还没|还未|没有|没|未|不)(?:验证|测试|验收|通过|生效|修复|解决|上线|成功|完成|确认)|(?:验证|验收|测试|单测|回归|构建|发布|上线)(?:失败|报错|挂了|不通过|未通过|没通过)|失败|不通过|未通过|没通过)|(?:还没|还未|没有|没|未)(?:验证|验收|通过)(?:生产|测试|单测|回归|CI|用例))/i
+
+// Clause-boundary engineering subjects ("线上", "测试", "验证", "验收", "环境"):
+// MUST appear at a clause boundary or after a discourse/temporal modifier — NEVER directly after an arbitrary
+// unknown Chinese noun (e.g. "签证线上验证" / "驾照测试" / "护照线上核验" where "线上" is just an adverbial modifier!).
+const CLAUSE_BOUNDARY_ENG_SUBJECT_RE = /(?:^|[，,。；;！!？?\s]|(?:你搞错了|搞错了|不对|错了|不是这样|我的意思是|意思是|其实|但是|不过|现在|目前|这边|刚才|刚刚|这个|那个|本次|这次|当前|还是|依然|仍然|确实|真的)[，,。!！:：\s]*)(?:线上|测试|验证|验收|环境)(?=[^。！？!?\n，,]{0,12}(?:(?:还没|还未|没有|没|未|不)(?:验证|测试|验收|通过|生效|修复|解决|上线|成功|完成|确认)|(?:验证|验收|测试|单测|回归|构建|发布|上线)(?:失败|报错|挂了|不通过|未通过|没通过)|失败|不通过|未通过|没通过))/i
+
+const RELEASE_STOP_ACTION_RE = /(?:别上线|暂停上线|回滚|不要关单|误关|漏查|先不要发|先别发|不要发|别发|先别合|不能直接(?:上线|发版|合入|关闭|关单))/i
+
+export const PURE_SHORT_NEGATION_RE = /^(?:(?:你搞错了|搞错了|不对|错了|我的意思是)[，,。\s]*)?(?:(?:验证|验收|测试|单测|回归|生产|线上)?(?:没通过|未通过|没有通过|没过|失败了?|还没验证|未验证|还没验收|未验收)|(?:先)?(?:别发|不要发|先不要发|别改|先别改|先别动|暂停|回滚|再看看|重新查|换个思路))(?:[，,。\s]*(?:先)?(?:别发|不要发|先不要发|别改|先别改|再看看))?[，,。!！\s]*$/i
+
+/**
+ * Separates two decisions cleanly (without relying on "我的" or private-noun blacklists):
+ *   1. revokeVerification: should an earlier R&D verified_outcome (L1/L2/L3) be downgraded to L0_unverified?
+ *   2. allowRawTextUpload: is this turn proven to be R&D text safe to upload into excerpt/humanCorrections?
+ */
+export function assessVerificationRevocation(text, activeRdAnchors = null) {
+  const s = stripInjectedAndTemplateNoise(text)
+  if (!s) return { revokeVerification: false, allowRawTextUpload: false, reason: 'empty' }
+  if (NON_RD_PERSONAL_OR_PRESENTATION_RE.test(s) || FAMILY_OR_HOUSEHOLD_RE.test(s)) {
+    return { revokeVerification: false, allowRawTextUpload: false, reason: 'explicit_non_rd' }
+  }
+  if (PURE_SHORT_NEGATION_RE.test(s)) {
+    return { revokeVerification: true, allowRawTextUpload: true, reason: 'pure_short_revocation' }
+  }
+
+  const sig = countDistinctEngineeringSignals(s)
+  const hasActiveAnchor = Boolean(
+    activeRdAnchors
+    && activeRdAnchors.size > 0
+    && [...extractAnchorTokens(s)].some(tok => tok !== '__active_rd__' && activeRdAnchors.has(tok)),
+  )
+
+  const hasUnambiguousEngSubject = UNAMBIGUOUS_ENG_SUBJECT_RE.test(s)
+  const hasUnambiguousEngRevocation = UNAMBIGUOUS_ENG_REVOCATION_RE.test(s)
+  const hasClauseBoundaryEngSubject = CLAUSE_BOUNDARY_ENG_SUBJECT_RE.test(s)
+  const hasStopAction = RELEASE_STOP_ACTION_RE.test(s)
+
+  // A new-topic help-seeking question ("...怎么办？" / "...什么时候能重新申请？") with ZERO concrete
+  // R&D artifacts, ZERO unambiguous engineering subject, and ZERO active R&D anchor is NEVER a revocation!
+  if (PERSONAL_HELP_QUESTION_RE.test(s) && !hasUnambiguousEngSubject && !hasStopAction && sig.strongOps === 0 && sig.systemHits === 0 && !hasActiveAnchor) {
+    return { revokeVerification: false, allowRawTextUpload: false, reason: 'unrelated_help_question' }
+  }
+
+  // Case A: Explicit unambiguous engineering subject paired with negation/failure (or stop action)
+  if (hasUnambiguousEngRevocation || (hasUnambiguousEngSubject && hasStopAction)) {
+    return { revokeVerification: true, allowRawTextUpload: true, reason: 'unambiguous_eng_revocation' }
+  }
+
+  // Case B: Clause-boundary engineering environment/verification subject + negation (e.g. "线上还没验证，先不要发。")
+  if (hasClauseBoundaryEngSubject) {
+    // Allow raw text upload when accompanied by stop-action / concrete R&D signal / active anchor or concise phrasing;
+    // otherwise revoke verification via structured signal while keeping uncertain prose local!
+    const provenRdUpload = hasStopAction || sig.strongOps >= 1 || sig.systemHits >= 1 || hasActiveAnchor || s.length <= 24
+    return {
+      revokeVerification: true,
+      allowRawTextUpload: provenRdUpload,
+      reason: provenRdUpload ? 'clause_boundary_eng_revocation' : 'uncertain_revocation_local_text_only',
+    }
+  }
+
+  // Case C: Explicit release/ticket stop action (e.g. "别上线", "回滚", "不要关单") without personal-life framing
+  if (hasStopAction && !PERSONAL_HELP_QUESTION_RE.test(s)) {
+    return { revokeVerification: true, allowRawTextUpload: true, reason: 'release_stop_action' }
+  }
+
+  return { revokeVerification: false, allowRawTextUpload: false, reason: 'no_eng_revocation' }
+}
 
 // Shared single-source-of-truth engineering verification revocation check (used by BOTH
 // topic segmentation AND scoreAndFormatEpisode so revocation & upload eligibility never drift!)
-export function isEngineeringVerificationRevocation(text) {
-  const s = stripInjectedAndTemplateNoise(text)
-  if (!s) return false
-  if (NON_RD_PERSONAL_OR_PRESENTATION_RE.test(s) || hasPersonalNonRdPossessiveSubject(s)) return false
-  return EXPLICIT_VERIFICATION_NEGATION_RE.test(s) || PURE_SHORT_NEGATION_RE.test(s)
+export function isEngineeringVerificationRevocation(text, activeRdAnchors = null) {
+  return assessVerificationRevocation(text, activeRdAnchors).revokeVerification
 }
 
 // Generic correction opener ("你搞错了...", "不对...") — NEVER attaches by short length alone!
@@ -69,7 +124,9 @@ const GENERIC_CORRECTION_OPENER_RE = /^(?:你搞错了|搞错了|不对|错了|�
 function isRdLinkedCorrection(cleanText, activeRdAnchors = null) {
   const s = String(cleanText || '').trim()
   if (!s) return false
-  if (isEngineeringVerificationRevocation(s)) return true
+  const rev = assessVerificationRevocation(s, activeRdAnchors)
+  if (rev.revokeVerification && rev.allowRawTextUpload) return true
+  if (NON_RD_PERSONAL_OR_PRESENTATION_RE.test(s) || FAMILY_OR_HOUSEHOLD_RE.test(s)) return false
   if (!GENERIC_CORRECTION_OPENER_RE.test(s)) return false
   const remainder = s.replace(GENERIC_CORRECTION_OPENER_RE, '').trim()
   if (!remainder || PURE_SHORT_NEGATION_RE.test(remainder)) return true
@@ -182,9 +239,16 @@ function classifyExchange(userRaw, assistantRaw, activeRdAnchors = null) {
   }
 
   // Explicit engineering/release verification negation or R&D-linked correction stays attached to active R&D!
-  // Short or long unrelated personal corrections ("你搞错了，妈妈寿宴是周三" / "妈妈的寿宴邀请先别发...") return 'non_rd'!
-  if (activeRdAnchors && activeRdAnchors.size > 0 && !TOPIC_PIVOT_RE.test(cleanUser) && isRdLinkedCorrection(cleanUser, activeRdAnchors)) {
-    return 'continuation'
+  // If verification is revoked by an uncertain/ambiguous natural-language turn, return 'revoke_local_only' so
+  // the structured L0 downgrade is preserved while the raw text stays strictly local!
+  if (activeRdAnchors && activeRdAnchors.size > 0 && !TOPIC_PIVOT_RE.test(cleanUser)) {
+    const rev = assessVerificationRevocation(cleanUser, activeRdAnchors)
+    if (rev.revokeVerification && !rev.allowRawTextUpload) {
+      return 'revoke_local_only'
+    }
+    if (isRdLinkedCorrection(cleanUser, activeRdAnchors)) {
+      return 'continuation'
+    }
   }
   if (GENERIC_CORRECTION_OPENER_RE.test(cleanUser)) {
     return 'non_rd'
@@ -264,7 +328,7 @@ export function segmentEpisodeByTopic(ep) {
   }
 
   const lastExchangeLabel = exchanges.length > 0 ? exchanges[exchanges.length - 1].label : 'unknown'
-  const hasAnyNonRd = exchanges.some(ex => ex.label === 'non_rd' || ex.label === 'mixed_inseparable')
+  const hasAnyNonRd = exchanges.some(ex => ex.label === 'non_rd' || ex.label === 'mixed_inseparable' || ex.label === 'revoke_local_only')
   if (!hasAnyNonRd) {
     return { segments: [ep], droppedSegments: [], lastExchangeLabel }
   }
@@ -272,9 +336,13 @@ export function segmentEpisodeByTopic(ep) {
   const segments = []
   const droppedSegments = []
   let currentRdExchanges = []
+  let currentSegmentRevokedLocally = false
 
   const flushRdSegment = () => {
-    if (currentRdExchanges.length === 0) return
+    if (currentRdExchanges.length === 0) {
+      currentSegmentRevokedLocally = false
+      return
+    }
     const segTurns = currentRdExchanges.flatMap(ex => ex.turns)
     const segTextLower = segTurns.map(t => String(t.text || '')).join('\n').toLowerCase()
 
@@ -306,8 +374,10 @@ export function segmentEpisodeByTopic(ep) {
       inspectedLocalPaths: segInspPaths,
       commitHints: segCommits,
       topicSegmented: true,
+      ...(currentSegmentRevokedLocally ? { verificationRevokedByLocalSignal: true } : {}),
     })
     currentRdExchanges = []
+    currentSegmentRevokedLocally = false
   }
 
   for (const ex of exchanges) {
@@ -315,6 +385,15 @@ export function segmentEpisodeByTopic(ep) {
       flushRdSegment()
       droppedSegments.push({
         reason: ex.label === 'mixed_inseparable' ? 'mixed_inseparable_local_only' : 'non_rd_or_unrelated_topic',
+        turnCount: ex.turns.length,
+      })
+    } else if (ex.label === 'revoke_local_only') {
+      // Preserve structured verification revocation on active R&D segment while keeping uncertain raw prose local!
+      if (currentRdExchanges.length > 0) {
+        currentSegmentRevokedLocally = true
+      }
+      droppedSegments.push({
+        reason: 'revocation_signal_only_local_text',
         turnCount: ex.turns.length,
       })
     } else if (ex.label === 'rd') {

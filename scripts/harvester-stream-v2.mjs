@@ -1351,6 +1351,12 @@ export function scoreAndFormatEpisode(ep, {
     }
   }
 
+  // If topic segmentation recorded a local structured revocation signal (without uploading uncertain raw text),
+  // downgrade bestVerified to L0_unverified so unverified claims never promote!
+  if (ep.verificationRevokedByLocalSignal && bestVerified.rank > 0) {
+    bestVerified = { level: 'L0_unverified', rank: 0, evidence: '' }
+  }
+
   // Compute deterministic L0 value score (zero LLM cost)
   let valueScore = 0
   const scoreReasons = []
@@ -1868,17 +1874,12 @@ export function loadV2State(statePath) {
       const sessionAuthzTimeline = parsed.sessionAuthzTimeline && typeof parsed.sessionAuthzTimeline === 'object' ? parsed.sessionAuthzTimeline : {}
 
       const timelineMigrationVersion = Number(parsed.timelineMigrationVersion || 0)
-      // Upgrade migration (v5/v6/v7 -> v8/v9): fail-closed reconciliation of sessionAuthzTimeline!
-      // NEVER blindly trust a pre-v9 (timelineMigrationVersion < 2) timeline that collapsed conflicting
-      // v5 scopes (1:0 A -> 0:1 B) into a single segment OR skipped post-disabled restricted history!
-      const isTrustedV2Timeline = timelineMigrationVersion >= 2
-      const hasTrustedPreexistingTimeline = new Set(
-        isTrustedV2Timeline
-          ? Object.entries(sessionAuthzTimeline)
-              .filter(([, arr]) => Array.isArray(arr) && arr.length > 0)
-              .map(([sid]) => sid)
-          : [],
-      )
+      // Upgrade migration (v5/v6/v7/v8/v9 -> v10, timelineMigrationVersion >= 3):
+      // Strict conservative fail-closed cutoff for ANY pre-v10 session with restricted/mixed history!
+      // Older versions could collapse conflicting historical scopes (e.g. v5 1:0 A + 0:1 B -> v7/v8/v9 2-segment timeline
+      // after appending C) in ways that segment-count heuristics cannot prove. Never guess or re-upload unproven legacy
+      // segments; protect all pre-upgrade history up to cutoffMs while allowing genuinely new post-upgrade events!
+      const isTrustedV3Timeline = timelineMigrationVersion >= 3
       for (const [sid, rec] of Object.entries(disabledSessions)) {
         const untilMs = Number(rec?.disabledUntilMs || 0)
         if (sid && untilMs > 0) {
@@ -1889,60 +1890,65 @@ export function loadV2State(statePath) {
           }
         }
       }
-      for (const sess of Object.values(sessions)) {
-        const sid = String(sess?.meta?.sessionId || '').trim()
-        if (!sid || hasTrustedPreexistingTimeline.has(sid)) continue
-        const existingSegs = Array.isArray(sessionAuthzTimeline[sid]) ? sessionAuthzTimeline[sid] : []
-        const coveredUntilMs = existingSegs.length > 0 ? Number(existingSegs[existingSegs.length - 1].untilEventTsMs || 0) : 0
-        const legacyWatermarkMs = Math.max(Number(sess?.mtimeMs || 0), Number(sess?.updatedAt || 0))
-        if (!legacyWatermarkMs) continue
+      if (!isTrustedV3Timeline) {
+        const watermarkBySid = new Map()
+        const restrictedSids = new Set()
 
-        const sig = String(sess?.lastToggleSignature || '').trim()
-        const sigValid = /^[01]:[01]$/.test(sig)
-        const hashes = Array.isArray(sess?.episodeHashes) ? sess.episodeHashes : []
-        const distinctHashSigs = new Set()
-        for (const h of hashes) {
-          const a = episodeScopeAuthz[h]
-          if (a && typeof a === 'object') {
-            distinctHashSigs.add(`${a.personal_memory_enabled === true ? 1 : 0}:${a.team_experience_enabled === true ? 1 : 0}`)
+        for (const [sid, rec] of Object.entries(disabledSessions)) {
+          const untilMs = Number(rec?.disabledUntilMs || 0)
+          if (sid && untilMs > 0) {
+            restrictedSids.add(sid)
+            watermarkBySid.set(sid, Math.max(watermarkBySid.get(sid) || 0, untilMs))
           }
         }
-        const nonDisabledSegs = existingSegs.filter(s => s.personal || s.team)
-        const hasConflictingCollapsedLegacy = (
-          distinctHashSigs.size > 1
-          && nonDisabledSegs.length < distinctHashSigs.size
-        ) || (
-          sigValid && distinctHashSigs.size > 0 && !distinctHashSigs.has(sig) && nonDisabledSegs.length <= 1
-        )
-        const hasRestrictedHistory = (
-          coveredUntilMs > 0
-          || (sigValid && sig !== '1:1')
-          || [...distinctHashSigs].some(s => s !== '1:1')
-        )
 
-        if (hasConflictingCollapsedLegacy) {
-          // A v7-era timeline collapsed multiple conflicting v5 scopes (e.g. 1:0 A + 0:1 B) into 1 segment:
-          // replace pre-watermark segments with fail-closed (false, false) while preserving any strictly newer segments!
-          const afterWatermark = existingSegs.filter(s => Number(s.untilEventTsMs || 0) > legacyWatermarkMs)
+        for (const [sid, segs] of Object.entries(sessionAuthzTimeline)) {
+          if (!sid || !Array.isArray(segs) || segs.length === 0) continue
+          const maxSegMs = segs.reduce((mx, s) => Math.max(mx, Number(s?.untilEventTsMs || 0)), 0)
+          if (maxSegMs > 0) watermarkBySid.set(sid, Math.max(watermarkBySid.get(sid) || 0, maxSegMs))
+          if (segs.some(s => !s?.personal || !s?.team)) {
+            restrictedSids.add(sid)
+          }
+        }
+
+        for (const sess of Object.values(sessions)) {
+          const sid = String(sess?.meta?.sessionId || '').trim()
+          if (!sid) continue
+          const legacyWatermarkMs = Math.max(Number(sess?.mtimeMs || 0), Number(sess?.updatedAt || 0))
+          if (legacyWatermarkMs > 0) {
+            watermarkBySid.set(sid, Math.max(watermarkBySid.get(sid) || 0, legacyWatermarkMs))
+          }
+          const sig = String(sess?.lastToggleSignature || '').trim()
+          const sigValid = /^[01]:[01]$/.test(sig)
+          const hashes = Array.isArray(sess?.episodeHashes) ? sess.episodeHashes : []
+          const distinctHashSigs = new Set()
+          for (const h of hashes) {
+            const a = episodeScopeAuthz[h]
+            if (a && typeof a === 'object') {
+              distinctHashSigs.add(`${a.personal_memory_enabled === true ? 1 : 0}:${a.team_experience_enabled === true ? 1 : 0}`)
+            }
+          }
+          if (
+            (sigValid && sig !== '1:1')
+            || distinctHashSigs.size > 1
+            || [...distinctHashSigs].some(s => s !== '1:1')
+          ) {
+            restrictedSids.add(sid)
+          }
+        }
+
+        for (const sid of restrictedSids) {
+          const cutoffMs = watermarkBySid.get(sid) || 0
+          if (cutoffMs <= 0) continue
           sessionAuthzTimeline[sid] = [
-            { untilEventTsMs: legacyWatermarkMs, personal: false, team: false, migratedLegacy: true },
-            ...afterWatermark,
+            { untilEventTsMs: cutoffMs, personal: false, team: false, migratedLegacy: true },
           ]
-        } else if (hasRestrictedHistory && legacyWatermarkMs > coveredUntilMs) {
-          // Fail-closed for any legacy pre-v9 session with restricted history up to legacyWatermarkMs
-          // (never permanently bans genuinely new post-upgrade events with ts > legacyWatermarkMs!)
-          recordSessionAuthzRange(sessionAuthzTimeline, sid, {
-            untilEventTsMs: legacyWatermarkMs,
-            personal: false,
-            team: false,
-            migratedLegacy: true,
-          })
         }
       }
 
       return {
         version: HARVESTER_V2_VERSION,
-        timelineMigrationVersion: 2,
+        timelineMigrationVersion: 3,
         sessions,
         receipts,
         disabledFloors,
@@ -1957,7 +1963,7 @@ export function loadV2State(statePath) {
   } catch {}
   return {
     version: HARVESTER_V2_VERSION,
-    timelineMigrationVersion: 2,
+    timelineMigrationVersion: 3,
     sessions: {},
     receipts: {},
     disabledFloors: {},
