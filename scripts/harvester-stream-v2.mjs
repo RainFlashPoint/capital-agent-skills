@@ -17,15 +17,19 @@ import {
 import { basename, dirname } from 'node:path'
 import * as zlib from 'node:zlib'
 import {
+  PURE_SHORT_NEGATION_RE,
   assessEnterpriseRdEligibility,
   assessOutboxItemEligibility,
+  isEngineeringVerificationRevocation,
   segmentEpisodeByTopic,
   stripInjectedAndTemplateNoise,
 } from './harvest-eligibility.mjs'
 
 export {
+  PURE_SHORT_NEGATION_RE,
   assessEnterpriseRdEligibility,
   assessOutboxItemEligibility,
+  isEngineeringVerificationRevocation,
   segmentEpisodeByTopic,
   stripInjectedAndTemplateNoise,
 }
@@ -161,7 +165,7 @@ export function parseEventTsMs(ev) {
 // ── Session-level logical authorization timeline (zero conversation text stored) ──
 // Records non-overlapping historical toggle regimes [{ untilEventTsMs, personal, team }] so
 // forceRescan and .jsonl.zst archive replay ALWAYS split & intersect by the original segment authz!
-export function recordSessionAuthzRange(timelineMap, sessionId, { untilEventTsMs, personal, team }) {
+export function recordSessionAuthzRange(timelineMap, sessionId, { untilEventTsMs, personal, team, migratedLegacy = false }) {
   const sid = String(sessionId || '').trim()
   if (!sid || !Number.isFinite(untilEventTsMs) || untilEventTsMs <= 0) return
   const list = Array.isArray(timelineMap[sid]) ? timelineMap[sid] : []
@@ -177,10 +181,10 @@ export function recordSessionAuthzRange(timelineMap, sessionId, { untilEventTsMs
     timelineMap[sid] = list
     return
   }
-  if (last && last.personal === p && last.team === t) {
+  if (last && last.personal === p && last.team === t && Boolean(last.migratedLegacy) === Boolean(migratedLegacy)) {
     last.untilEventTsMs = untilEventTsMs
   } else {
-    list.push({ untilEventTsMs, personal: p, team: t })
+    list.push({ untilEventTsMs, personal: p, team: t, ...(migratedLegacy ? { migratedLegacy: true } : {}) })
   }
   timelineMap[sid] = list
 }
@@ -655,7 +659,7 @@ export async function streamParseSessionDelta({
       const role = obj.type === 'user' ? 'user' : (obj.type === 'assistant' ? 'assistant' : '')
       if (!role) return
       const text = stripBoilerplateText(extractMessageText(obj.message?.content))
-      if (!text || text.length < 4) return
+      if (!text || (text.length < 4 && !(role === 'user' && PURE_SHORT_NEGATION_RE.test(text)))) return
       pushEvent({
         kind: role === 'user' ? 'user_turn' : 'assistant_turn',
         role,
@@ -718,7 +722,7 @@ export async function streamParseSessionDelta({
         if (role === 'assistant' && p.phase === 'commentary' && !p.channel) return
         const rawText = p.type === 'agent_message' ? String(p.message || p.text || '') : extractMessageText(p.content)
         const text = stripBoilerplateText(rawText)
-        if (!text || text.length < 4) return
+        if (!text || (text.length < 4 && !(role === 'user' && PURE_SHORT_NEGATION_RE.test(text)))) return
         // Skip massive machine-pasted dumps from user (>5000 chars with no short guidance)
         if (role === 'user' && text.length > 5000 && !HUMAN_CORRECTION_RE.test(text.slice(0, 600))) return
         pushEvent({
@@ -1313,10 +1317,12 @@ export function scoreAndFormatEpisode(ep, {
       const isCorrection = !isAutomationTpl && HUMAN_CORRECTION_RE.test(txt) && txt.length >= 10
       const isBizRule = !isAutomationTpl && BUSINESS_CONSTRAINT_RE.test(txt) && txt.length >= 12
       // If a later user turn refutes or corrects an earlier AI verification claim, revoke verified_outcome!
-      if (bestVerified.rank > 0 && (isCorrection || NEGATED_VERIFIED_RE.test(txt) || USER_REFUTE_VERIFIED_RE.test(txt))) {
+      // Shares isEngineeringVerificationRevocation() with topic segmentation so revocation never drifts!
+      const isEngRevocation = !isAutomationTpl && isEngineeringVerificationRevocation(txt)
+      if (bestVerified.rank > 0 && (isCorrection || isEngRevocation || NEGATED_VERIFIED_RE.test(txt) || USER_REFUTE_VERIFIED_RE.test(txt))) {
         bestVerified = { level: 'L0_unverified', rank: 0, evidence: '' }
       }
-      if (isCorrection) {
+      if (isCorrection || (isEngRevocation && txt.length >= 6)) {
         const nextAi = turns[i + 1]?.role === 'assistant' ? String(turns[i + 1].text || '').slice(0, 320) : ''
         humanCorrections.push({ user: txt.slice(0, 700), aiFollowup: nextAi })
       }
@@ -1861,8 +1867,22 @@ export function loadV2State(statePath) {
       const episodeScopeAuthz = parsed.episodeScopeAuthz && typeof parsed.episodeScopeAuthz === 'object' ? parsed.episodeScopeAuthz : {}
       const sessionAuthzTimeline = parsed.sessionAuthzTimeline && typeof parsed.sessionAuthzTimeline === 'object' ? parsed.sessionAuthzTimeline : {}
 
-      // Upgrade migration (v5 -> v6/v7): hydrate sessionAuthzTimeline from legacy disabledSessions
-      // and legacy single-side session records so upgrading users NEVER lose historical restrictions!
+      // Upgrade migration (v5 -> v6/v7/v8): fail-closed hydration of sessionAuthzTimeline from legacy
+      // disabledSessions, sessions, and episodeScopeAuthz!
+      // Rules:
+      //   1. Only migrate sessions that did NOT already have an explicit sessionAuthzTimeline in the saved state.
+      //   2. Always import disabledSessions[sid] as (false, false) up to disabledUntilMs.
+      //   3. For any activity AFTER disabledUntilMs (up to legacyWatermarkMs = max(mtimeMs, updatedAt)):
+      //      - Inspect ALL episodeScopeAuthz[h] for sess.episodeHashes PLUS sess.lastToggleSignature.
+      //      - If ALL proven scopes agree on a SINGLE unambiguous (p, t) with zero conflicts -> record (p, t) up to legacyWatermarkMs.
+      //      - If scopes conflict (e.g. v5 had 1:0 A then 0:1 B!) OR historical hashes lack proven authz ->
+      //        FAIL-CLOSED: record (false, false) up to legacyWatermarkMs so unprovable legacy history stays local,
+      //        while genuinely NEW events appended AFTER upgrade (ts > legacyWatermarkMs) still harvest normally!
+      const hasPreexistingTimeline = new Set(
+        Object.entries(sessionAuthzTimeline)
+          .filter(([, arr]) => Array.isArray(arr) && arr.length > 0)
+          .map(([sid]) => sid),
+      )
       for (const [sid, rec] of Object.entries(disabledSessions)) {
         const untilMs = Number(rec?.disabledUntilMs || 0)
         if (sid && untilMs > 0) {
@@ -1875,35 +1895,33 @@ export function loadV2State(statePath) {
       }
       for (const sess of Object.values(sessions)) {
         const sid = String(sess?.meta?.sessionId || '').trim()
-        if (!sid || (Array.isArray(sessionAuthzTimeline[sid]) && sessionAuthzTimeline[sid].length > 0)) continue
+        if (!sid || hasPreexistingTimeline.has(sid)) continue
+        const existingSegs = Array.isArray(sessionAuthzTimeline[sid]) ? sessionAuthzTimeline[sid] : []
+        const coveredUntilMs = existingSegs.length > 0 ? Number(existingSegs[existingSegs.length - 1].untilEventTsMs || 0) : 0
+        const legacyWatermarkMs = Math.max(Number(sess?.mtimeMs || 0), Number(sess?.updatedAt || 0))
+        if (!legacyWatermarkMs || legacyWatermarkMs <= coveredUntilMs) continue
+
         const sig = String(sess?.lastToggleSignature || '').trim()
-        const boundaryMs = Math.max(Number(sess?.mtimeMs || 0), Number(sess?.updatedAt || 0))
-        if (!boundaryMs) continue
-        if (/^[01]:[01]$/.test(sig) && sig !== '1:1') {
-          recordSessionAuthzRange(sessionAuthzTimeline, sid, {
-            untilEventTsMs: boundaryMs,
-            personal: sig[0] === '1',
-            team: sig[2] === '1',
-          })
-        } else if (Array.isArray(sess?.episodeHashes) && sess.episodeHashes.length > 0) {
-          let anyNarrow = false
-          let p = true
-          let t = true
-          for (const h of sess.episodeHashes) {
+        const sigValid = /^[01]:[01]$/.test(sig)
+        const hashes = Array.isArray(sess?.episodeHashes) ? sess.episodeHashes : []
+        const hasRestrictedHistory = (
+          coveredUntilMs > 0
+          || (sigValid && sig !== '1:1')
+          || hashes.some(h => {
             const a = episodeScopeAuthz[h]
-            if (a && typeof a === 'object') {
-              if (a.personal_memory_enabled === false || a.team_experience_enabled === false) anyNarrow = true
-              p = p && (a.personal_memory_enabled === true)
-              t = t && (a.team_experience_enabled === true)
-            }
-          }
-          if (anyNarrow) {
-            recordSessionAuthzRange(sessionAuthzTimeline, sid, {
-              untilEventTsMs: boundaryMs,
-              personal: p,
-              team: t,
-            })
-          }
+            return a && (a.personal_memory_enabled === false || a.team_experience_enabled === false)
+          })
+        )
+        // Fail-closed for any legacy pre-timeline session with restricted or mixed history:
+        // keep already-processed pre-upgrade history local up to legacyWatermarkMs (never re-sent or widened on archive/rescan),
+        // while genuinely NEW post-upgrade events (ts > legacyWatermarkMs) continue harvesting normally!
+        if (hasRestrictedHistory) {
+          recordSessionAuthzRange(sessionAuthzTimeline, sid, {
+            untilEventTsMs: legacyWatermarkMs,
+            personal: false,
+            team: false,
+            migratedLegacy: true,
+          })
         }
       }
 
