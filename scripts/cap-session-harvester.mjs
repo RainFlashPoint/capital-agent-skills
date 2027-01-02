@@ -1042,11 +1042,19 @@ export async function runHarvesterOnce({
       }
 
       // Partition events by historical session authorization timeline BEFORE episode aggregation!
-      // If incremental read (curOffset > 0, not forceRescan) sees genuinely NEW post-upgrade events whose
-      // timestamp precedes a migratedLegacy mtimeMs/updatedAt watermark, clamp the migratedLegacy boundary
-      // to (firstNewEventTsMs - 1) so legacy history stays protected while genuinely new events harvest cleanly!
+      // ONLY clamp a migratedLegacy watermark when we can PROVE it is the EXACT same file identity (sessionState !== null,
+      // same headHash + same inode) continuing strictly past its own trusted readOffset (NEVER when a copied/restored
+      // file with a new inode only inherited a path-based disabledFloor!).
       const timelineForSession = deltaSid ? v2State.sessionAuthzTimeline?.[deltaSid] : null
-      if (!forceRescan && !isZstSrc && curOffset > 0 && Array.isArray(timelineForSession) && timelineForSession.length > 0 && Array.isArray(filteredDeltaEvents) && filteredDeltaEvents.length > 0) {
+      const sameFileTrustedAppend = Boolean(
+        !forceRescan
+        && !isZstSrc
+        && sessionState
+        && Number(sessionState.readOffset || 0) > 0
+        && curOffset >= Number(sessionState.readOffset || 0)
+        && String(sessionState.meta?.sessionId || '').trim() === deltaSid,
+      )
+      if (sameFileTrustedAppend && Array.isArray(timelineForSession) && timelineForSession.length > 0 && Array.isArray(filteredDeltaEvents) && filteredDeltaEvents.length > 0) {
         const firstNewTs = parseEventTsMs(filteredDeltaEvents[0])
         if (Number.isFinite(firstNewTs) && firstNewTs > 1) {
           for (const seg of timelineForSession) {
