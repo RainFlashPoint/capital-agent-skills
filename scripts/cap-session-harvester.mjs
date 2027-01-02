@@ -1042,9 +1042,20 @@ export async function runHarvesterOnce({
       }
 
       // Partition events by historical session authorization timeline BEFORE episode aggregation!
-      // Ensures disabled-period events are dropped (including in .jsonl.zst archives), AND stage-1 / stage-2
-      // segments under different toggles NEVER merge into one episode on forceRescan or .jsonl.zst replay!
+      // If incremental read (curOffset > 0, not forceRescan) sees genuinely NEW post-upgrade events whose
+      // timestamp precedes a migratedLegacy mtimeMs/updatedAt watermark, clamp the migratedLegacy boundary
+      // to (firstNewEventTsMs - 1) so legacy history stays protected while genuinely new events harvest cleanly!
       const timelineForSession = deltaSid ? v2State.sessionAuthzTimeline?.[deltaSid] : null
+      if (!forceRescan && !isZstSrc && curOffset > 0 && Array.isArray(timelineForSession) && timelineForSession.length > 0 && Array.isArray(filteredDeltaEvents) && filteredDeltaEvents.length > 0) {
+        const firstNewTs = parseEventTsMs(filteredDeltaEvents[0])
+        if (Number.isFinite(firstNewTs) && firstNewTs > 1) {
+          for (const seg of timelineForSession) {
+            if (seg.migratedLegacy && seg.untilEventTsMs >= firstNewTs) {
+              seg.untilEventTsMs = firstNewTs - 1
+            }
+          }
+        }
+      }
       const authzSlices = partitionEventsBySessionAuthz(
         filteredDeltaEvents,
         timelineForSession,

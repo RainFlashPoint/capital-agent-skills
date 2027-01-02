@@ -1856,3 +1856,198 @@ test('Rework R7 #5: private "不对，我的签证审核没通过..." is blocked
   assert.equal(fmtUnv.verificationLevel, 'L0_unverified', '"不对，生产还没验证，先不要发" MUST downgrade to L0_unverified')
   assert.ok((fmtUnv.humanCorrections || []).length >= 1)
 })
+
+
+// ---------------------------------------------------------------------------
+// Round 8 Rework Adversarial Tests (Legacy v5 multi-scope conflict & 0:0->1:0->1:1 upgrade,
+// Unified verification revocation vs raw text upload across all 6 reviewer rows)
+// ---------------------------------------------------------------------------
+
+test('Rework R8 #1: legacy v5 state with multiple scopes (1:0 A -> 0:1 B AND 0:0 A -> 1:0 B -> upgrade -> C) NEVER leaks across channels on archival/rescan while C harvests cleanly', async (t) => {
+  const hasZstd = execSync('which zstd || true', { encoding: 'utf8' }).trim()
+  if (!hasZstd) {
+    t.skip('zstd binary not installed')
+    return
+  }
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'cap-r8-v5-multi-'))
+  try {
+    const repoDir = path.join(tmpRoot, 'capital-agent-server')
+    mkdirSync(repoDir, { recursive: true })
+    execSync('git init && git remote add origin https://git.corp.example/fin/capital-agent-server.git && git config user.email t@t && git config user.name t && git commit --allow-empty -m init', { cwd: repoDir, stdio: 'ignore' })
+
+    const sessDir = join(tmpRoot, '.codex', 'sessions', '2027', '01', '01')
+    const archDir = join(tmpRoot, '.codex', 'archived_sessions')
+    const capDir = join(tmpRoot, '.capital-agent')
+    mkdirSync(sessDir, { recursive: true })
+    mkdirSync(archDir, { recursive: true })
+    mkdirSync(capDir, { recursive: true })
+
+    // Case 1: v5 had 1:0 A -> 0:1 B -> compressed to .jsonl.zst -> upgrade to v8 with 1:1 (NO new messages)
+    const plainMixed = join(tmpRoot, 'v5-mixed-ab.jsonl')
+    writeFileSync(plainMixed, [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'sess-v5-mixed-ab', cwd: repoDir, git: { repository_url: 'https://git.corp.example/fin/capital-agent-server.git' } } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T01:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'LOG_A_V5: 排查 src/services/log-patrol.mjs 巡查超时并修复分页边界。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T01:00:30Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/log-patrol.mjs 分页偏移死循环，node --test 70 passed, 0 failed。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T01:01:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'BIND_B_V5: 排查 src/services/bind-card-import.mjs 绑卡协议导入失败与幂等校验。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T01:01:30Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/bind-card-import.mjs 幂等校验，node --test 35 passed, 0 failed。' }] } }),
+    ].join('\n') + '\n', 'utf8')
+    execSync(`zstd -q -f "${plainMixed}" -o "${join(archDir, 'v5-mixed-ab.jsonl.zst')}"`)
+    rmSync(plainMixed)
+
+    // Case 2: v5 had 0:0 A -> 1:0 B on plain file -> upgrade to v8 with 1:1 -> append C -> normal scan -> archive!
+    const plainStep = join(sessDir, 'v5-step-abc.jsonl')
+    const stepLinesAB = [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'sess-v5-step-abc', cwd: repoDir, git: { repository_url: 'https://git.corp.example/fin/capital-agent-server.git' } } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T01:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'STEP_A_DISABLED: 排查 src/services/log-patrol.mjs 巡查超时并修复分页边界。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T01:00:30Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/log-patrol.mjs，node --test 70 passed, 0 failed。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T01:01:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'STEP_B_PERSONAL: 排查 src/services/bind-card-import.mjs 绑卡协议导入失败。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T01:01:30Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/bind-card-import.mjs，node --test 35 passed, 0 failed。' }] } }),
+    ]
+    writeFileSync(plainStep, stepLinesAB.join('\n') + '\n', 'utf8')
+    const stepOffsetAfterB = Buffer.byteLength(stepLinesAB.join('\n') + '\n')
+    const stepId = (await import('./harvester-stream-v2.mjs')).computeFileIdentity(plainStep)
+
+    // Plant realistic v5 state JSON (NO sessionAuthzTimeline!)
+    const scopeKey = computeOutboxScopeKey('http://127.0.0.1:9999', 'u_r8_upg')
+    writeFileSync(join(capDir, `harvester-state-v2-${scopeKey}.json`), JSON.stringify({
+      version: 12,
+      sessions: {
+        'legacy_mixed_id:1': {
+          filePath: '/tmp/old-v5-mixed-ab.jsonl',
+          readOffset: 900,
+          lastToggleSignature: '0:1',
+          mtimeMs: Date.parse('2027-01-01T01:02:00Z'),
+          updatedAt: Date.parse('2027-01-01T01:02:00Z'),
+          meta: { sessionId: 'sess-v5-mixed-ab', cwd: repoDir },
+          episodeHashes: ['hash_a_10', 'hash_b_01'],
+        },
+        [stepId.identity]: {
+          filePath: plainStep,
+          readOffset: stepOffsetAfterB,
+          lastToggleSignature: '1:0',
+          mtimeMs: Date.parse('2027-01-01T01:02:00Z'),
+          updatedAt: Date.parse('2027-01-01T01:02:00Z'),
+          meta: { sessionId: 'sess-v5-step-abc', cwd: repoDir, repoUrl: 'https://git.corp.example/fin/capital-agent-server.git' },
+          episodeHashes: ['hash_step_b_10'],
+        },
+      },
+      receipts: {
+        hash_a_10: { status: 'recorded' },
+        hash_b_01: { status: 'recorded' },
+        hash_step_b_10: { status: 'recorded' },
+      },
+      disabledSessions: {
+        'sess-v5-step-abc': { disabledUntilMs: Date.parse('2027-01-01T01:00:45Z') },
+      },
+      episodeScopeAuthz: {
+        hash_a_10: { personal_memory_enabled: true, team_experience_enabled: false },
+        hash_b_01: { personal_memory_enabled: false, team_experience_enabled: true },
+        hash_step_b_10: { personal_memory_enabled: true, team_experience_enabled: false },
+      },
+    }, null, 2), 'utf8')
+
+    // Append genuinely NEW C to plainStep AFTER upgrade!
+    const stepLinesABC = [
+      ...stepLinesAB,
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T01:05:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'STEP_C_NEW_BOTH: 排查 YFGDZZ-5650 线下还款入账对账脚本 src/services/repay-reconcile.mjs 异常。' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T01:05:30Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '已修复 src/services/repay-reconcile.mjs 入账状态校验，node --test 50 passed, 0 failed。' }] } }),
+    ]
+    writeFileSync(plainStep, stepLinesABC.join('\n') + '\n', 'utf8')
+
+    const sentPayloads = []
+    const mockFetch = async (url, init) => {
+      if (String(url).includes('/harvester/config')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: {
+              allowed_hosts: ['git.corp.example'],
+              allowed_repo_paths: ['git.corp.example/fin/capital-agent-server'],
+              supports_harvest_preferences: true,
+            },
+          }),
+        }
+      }
+      if (String(url).includes('/distill-and-record')) sentPayloads.push(JSON.parse(String(init?.body || '{}')))
+      return { ok: true, status: 200, json: async () => ({ code: 0, ok: true, data: { ok: true, status: 'recorded', docId: `kn_r8_${sentPayloads.length}` } }) }
+    }
+
+    // Pass 1 under v8 (1:1): v5-mixed-ab.jsonl.zst MUST send 0; v5-step-abc.jsonl MUST send ONLY C!
+    const r1 = await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r8_upg', debounceActiveMs: 0, fetchImpl: mockFetch })
+    assert.notEqual(r1.skipped, true)
+    assert.equal(sentPayloads.length, 1, 'ONLY genuinely new STEP_C_NEW_BOTH MUST be sent')
+    assert.match(sentPayloads[0].excerpt, /STEP_C_NEW_BOTH/)
+    assert.doesNotMatch(JSON.stringify(sentPayloads), /LOG_A_V5|BIND_B_V5|STEP_A_DISABLED|STEP_B_PERSONAL/)
+    assert.deepEqual(sentPayloads[0].harvest_preferences, { personal_memory_enabled: true, team_experience_enabled: true })
+
+    // Pass 2: Archive plainStep to .jsonl.zst and rescan -> MUST NOT send B+C or duplicate C!
+    execSync(`zstd -q -f "${plainStep}" -o "${join(archDir, 'v5-step-abc.jsonl.zst')}"`)
+    rmSync(plainStep)
+    const r2 = await runHarvesterOnce({ homeDir: tmpRoot, serverUrl: 'http://127.0.0.1:9999', userKey: 'u_r8_upg', debounceActiveMs: 0, fetchImpl: mockFetch })
+    assert.notEqual(r2.skipped, true)
+    assert.equal(sentPayloads.length, 1, 'archiving upgraded session MUST NOT merge B+C or re-send')
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+test('Rework R8 #2: all 6 verification-revocation vs private-correction rows pass with unified judgment (including 3-char "没通过")', async () => {
+  const baseTurns = [
+    { role: 'user', text: '排查 src/services/log-patrol.mjs 巡查超时根因并修复分页边界，上线验证一下。' },
+    { role: 'assistant', text: '已修复 src/services/log-patrol.mjs 分页偏移问题，node --test 70 passed, 0 failed，线上验证通过。' },
+  ]
+  const evalCase = (userMsg, aiMsg = '收到。') => {
+    const ep = {
+      turns: [...baseTurns, { role: 'user', text: userMsg }, { role: 'assistant', text: aiMsg }],
+      changedFiles: ['src/services/log-patrol.mjs'],
+      allChangedFiles: ['src/services/log-patrol.mjs'],
+    }
+    const seg = segmentEpisodeByTopic(ep)
+    const fmt = scoreAndFormatEpisode(seg.segments[0], {
+      sourceRepo: 'git.corp.example/fin/capital-agent-server',
+      primaryRepo: 'git.corp.example/fin/capital-agent-server',
+      repoRes: { allowed: true, modifiedRepositories: ['git.corp.example/fin/capital-agent-server'] },
+    })
+    return { seg, fmt }
+  }
+
+  // Private cases: blocked, 0 private text, L3 preserved
+  for (const priv of [
+    '不对，我的签证审核没通过，什么时候能重新申请？',
+    '不对，我的签证还没通过线上审核，什么时候能重新申请？',
+  ]) {
+    const { seg, fmt } = evalCase(priv, '请核对材料清单后重新申请。')
+    assert.equal(seg.droppedSegments.length, 1, `private msg MUST be dropped: ${priv}`)
+    assert.ok(fmt)
+    assert.doesNotMatch(JSON.stringify(fmt), /签证|重新申请/)
+    assert.notEqual(fmt.verificationLevel, 'L0_unverified', `private msg MUST NOT downgrade R&D L3: ${priv}`)
+  }
+
+  // Real engineering verification revocations: retained & downgraded to L0_unverified
+  for (const rev of [
+    '不对，生产还没验证，先不要发。',
+    '生产还没验收，先不要发。',
+    '不对，生产验证失败，先不要发。',
+    '没通过',
+  ]) {
+    const { seg, fmt } = evalCase(rev, '收到，撤回上线结论。')
+    assert.equal(seg.droppedSegments.length, 0, `real R&D revocation MUST stay attached: ${rev}`)
+    assert.ok(fmt)
+    assert.equal(fmt.verificationLevel, 'L0_unverified', `real R&D revocation MUST downgrade to L0_unverified: ${rev}`)
+  }
+
+  // Also verify streamParseSessionDelta does NOT drop 3-char "没通过" at text.length < 4!
+  const tmpFile = path.join(os.tmpdir(), `cap-r8-3char-${Date.now()}.jsonl`)
+  try {
+    writeFileSync(tmpFile, [
+      JSON.stringify({ type: 'session_meta', payload: { id: 's-3char', cwd: '/tmp' } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2027-01-01T01:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '没通过' }] } }),
+    ].join('\n') + '\n', 'utf8')
+    const d = await streamParseSessionDelta({ filePath: tmpFile, kind: 'codex', startOffset: 0 })
+    assert.equal(d.events.length, 1, '3-char "没通过" MUST be preserved by streamParseSessionDelta')
+    assert.equal(d.events[0].text, '没通过')
+  } finally {
+    rmSync(tmpFile, { force: true })
+  }
+})
